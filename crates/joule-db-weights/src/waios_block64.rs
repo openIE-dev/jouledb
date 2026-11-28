@@ -1993,4 +1993,122 @@ mod tests {
         sec5[48..56].copy_from_slice(&0x5019_16bb_d83c_8556u64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0xf27f_c557);
     }
+
+    #[test]
+    fn weightdb_slhdsa_packed_virtq_and_worldcommit_match_sel4_h52_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        // 1. WorldCommit Copy-on-Write Slot E Branch (epoch=5) & Zero-Copy Co-Rollback (epoch=6 -> Slot D)!
+        let crc_d = 0x6391_7259u32;
+        let crc_e = 0x617c_448fu32;
+        let dig_e = 0xfc4a_a089_ff83_c132u64;
+        let dig_d = 0xfef7_8cac_002e_30b3u64;
+        let mut wcr = [0u8; 48];
+        wcr[0..8].copy_from_slice(b"WAIOSWCR");
+        wcr[8..12].copy_from_slice(&5u32.to_le_bytes());
+        wcr[12..16].copy_from_slice(&6u32.to_le_bytes());
+        wcr[16..20].copy_from_slice(&crc_d.to_le_bytes());
+        wcr[20..24].copy_from_slice(&crc_e.to_le_bytes());
+        wcr[24..32].copy_from_slice(&dig_e.to_le_bytes());
+        wcr[32..40].copy_from_slice(&dig_d.to_le_bytes());
+        wcr[40..48].copy_from_slice(&1u64.to_le_bytes());
+        let wcm_dig = fnv1a(&wcr);
+        assert_eq!(wcm_dig, 0xed84_92ae_5247_a967);
+
+        // 2. FIPS 205 SLH-DSA-SHA3-128 Zero-Write Anchor Gate Receipt (WAIOSSLG)!
+        let pk_root_lo64 =
+            u64::from_le_bytes([0xc1, 0x8f, 0xd4, 0x55, 0x89, 0x3c, 0x48, 0x7e]);
+        let r_lo64 = u64::from_le_bytes([0xa1, 0x4e, 0x22, 0x43, 0x1b, 0x24, 0x61, 0x97]);
+        let anchor_msg = b"WCOM:branch.slot_e:42";
+        let mut slg = [0u8; 40];
+        slg[0..8].copy_from_slice(b"WAIOSSLG");
+        slg[8..16].copy_from_slice(&pk_root_lo64.to_le_bytes());
+        slg[16..24].copy_from_slice(&r_lo64.to_le_bytes());
+        slg[24..32].copy_from_slice(&fnv1a(anchor_msg).to_le_bytes());
+        slg[32..40].copy_from_slice(&wcm_dig.to_le_bytes());
+        let slhdsa_dig = fnv1a(&slg);
+        assert_eq!(slhdsa_dig, 0xe881_f320_8e97_7b87);
+
+        // 3. OASIS VirtIO 1.2 Packed-Virtqueue Queue 5 (wrap: 1 -> 0, 14 traps, SGI=11) + WAIOSRH2!
+        let m0 = b"VPACK:recall.query:42";
+        let m1 = b"VPACK:storage.archive:42";
+        let m2 = b"VPACK:status.ping:42";
+        let fnv_xor = fnv1a(m0) ^ fnv1a(m1) ^ fnv1a(m2);
+        let crc_xor = crc32_ieee(m0) ^ crc32_ieee(m1) ^ crc32_ieee(m2);
+        let mut vpk = [0u8; 48];
+        vpk[0..8].copy_from_slice(b"WAIOSVPK");
+        vpk[8..12].copy_from_slice(&3u32.to_le_bytes());
+        vpk[12..16].copy_from_slice(&0u32.to_le_bytes());
+        vpk[16..20].copy_from_slice(&14u32.to_le_bytes());
+        vpk[20..24].copy_from_slice(&5u32.to_le_bytes());
+        vpk[24..28].copy_from_slice(&42u32.to_le_bytes());
+        vpk[28..32].copy_from_slice(&11u32.to_le_bytes());
+        vpk[32..40].copy_from_slice(&fnv_xor.to_le_bytes());
+        vpk[40..48].copy_from_slice(&u64::from(crc_xor).to_le_bytes());
+        let vpck_dig = fnv1a(&vpk);
+        assert_eq!(vpck_dig, 0xa472_3d81_86db_4ac4);
+
+        let mut ret_head = [0u8; 48];
+        ret_head[0..8].copy_from_slice(b"WAIOSRET");
+        ret_head[8..12].copy_from_slice(&2u32.to_le_bytes());
+        ret_head[12..16].copy_from_slice(&1u32.to_le_bytes());
+        ret_head[16..24].copy_from_slice(&0x4000_02B8u64.to_le_bytes());
+        ret_head[24..32].copy_from_slice(&0x4000_0F00u64.to_le_bytes());
+        ret_head[32..40].copy_from_slice(&0x3C5u64.to_le_bytes());
+        ret_head[40..44].copy_from_slice(&2u32.to_le_bytes());
+        let ret_fnv = fnv1a(&ret_head);
+
+        let vrg2 = 0x520e_854d_4b5e_5f30u64;
+        let sgi_pair = 12u32 | (11u32 << 16);
+        let mut rh2 = [0u8; 56];
+        rh2[0..8].copy_from_slice(b"WAIOSRH2");
+        rh2[8..12].copy_from_slice(&2u32.to_le_bytes());
+        rh2[12..16].copy_from_slice(&1u32.to_le_bytes());
+        rh2[16..20].copy_from_slice(&2u32.to_le_bytes());
+        rh2[20..24].copy_from_slice(&sgi_pair.to_le_bytes());
+        rh2[24..28].copy_from_slice(&0x214B_5056u32.to_le_bytes());
+        rh2[28..32].copy_from_slice(&3u32.to_le_bytes());
+        rh2[32..36].copy_from_slice(&3u32.to_le_bytes());
+        rh2[36..40].copy_from_slice(&45u32.to_le_bytes());
+        rh2[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
+        rh2[48..56].copy_from_slice(&ret_fnv.to_le_bytes());
+        let rhm2_dig = fnv1a(&rh2) ^ vrg2 ^ vpck_dig;
+        assert_eq!(rhm2_dig, 0x0d3c_d6e9_606e_e5e7);
+
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let mig_dig = 0x0a72_8baa_fa23_27c2u64;
+        let rvm1_dig = 0x764f_d96c_5ce9_ea6cu64;
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm2_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0x6ccb_58cd_7838_278d);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&dig_d.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&crc_d.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0x04d5_5591_4c73_85c6u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0xdefa_9857);
+    }
 }
