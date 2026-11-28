@@ -1767,6 +1767,14 @@ pub struct WorldExecReceipt {
     pub files_modified: Vec<String>,
     pub files_deleted: Vec<String>,
     pub new_vfs_root: String,
+    #[serde(default)]
+    pub wasm_cache_hit: bool,
+    #[serde(default)]
+    pub host_sql_ops: usize,
+    #[serde(default)]
+    pub host_ledger_ops: usize,
+    #[serde(default)]
+    pub host_outbox_ops: usize,
 }
 
 struct EphemeralSandboxDir(std::path::PathBuf);
@@ -1782,6 +1790,18 @@ impl Drop for EphemeralSandboxDir {
 /// files atomically back into `world`'s Copy-on-Write `JouleAgentFs` + `JouleSpace` `OpLog`.
 pub fn exec_in_world(
     world_rt: &WorldRuntime,
+    world: &str,
+    req: &WorldExecReq,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    exec_in_world_with_executor(world_rt, None, world, req)
+}
+
+/// Like [`exec_in_world`], additionally binding an optional [`crate::query::QueryExecutor`] so
+/// in-process `.wasm` modules can invoke `jouledb_env` transactional SQL & `FinancialLedger` syscalls
+/// directly against `world`'s isolated CoW branch!
+pub fn exec_in_world_with_executor(
+    world_rt: &WorldRuntime,
+    executor: Option<&dyn crate::query::QueryExecutor>,
     world: &str,
     req: &WorldExecReq,
 ) -> Result<WorldExecReceipt, QueryErrorResponse> {
@@ -1811,8 +1831,9 @@ pub fn exec_in_world(
                     "WASI module '{norm_wasm}' not found in world '{world}'"
                 ))
             })?;
-        return crate::wasi_vm::execute_wasi_module(
+        return crate::wasi_vm::execute_wasi_module_with_executor(
             world_rt,
+            executor,
             world,
             &norm_wasm,
             &bytes,
@@ -2003,6 +2024,10 @@ pub fn exec_in_world(
         files_modified,
         files_deleted,
         new_vfs_root,
+        wasm_cache_hit: false,
+        host_sql_ops: 0,
+        host_ledger_ops: 0,
+        host_outbox_ops: 0,
     })
 }
 
@@ -2090,10 +2115,13 @@ pub fn world_mount_router(state: WorldHttpState) -> Router {
                  Path(world): Path<String>,
                  Json(req): Json<WorldExecReq>| async move {
                     let rt = st.world_rt.clone();
-                    let res = tokio::task::spawn_blocking(move || exec_in_world(&rt, &world, &req))
-                        .await
-                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
-                        .and_then(|r| r);
+                    let ex = st.executor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        exec_in_world_with_executor(&rt, Some(&*ex), &world, &req)
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
                     match res {
                         Ok(receipt) => (
                             StatusCode::OK,

@@ -76,14 +76,19 @@ impl AlpCodec {
             if v.is_finite() && (v * scale).abs() < (i64::MAX as f64) * 0.25 {
                 let s = (v * scale).round() as i64;
                 let recon = (s as f64) / scale;
-                let ulp_diff = (v.to_bits() as i128) - (recon.to_bits() as i128);
-                if let Some(crumb) = match ulp_diff {
-                    0 => Some(0u8),
-                    1 => Some(1u8),
-                    -1 => Some(2u8),
-                    2 => Some(3u8),
-                    _ => None,
-                } {
+                let vb = v.to_bits();
+                let rb = recon.to_bits();
+                let crumb_opt = if vb == rb {
+                    Some(0u8)
+                } else {
+                    match (vb as i128) - (rb as i128) {
+                        1 => Some(1u8),
+                        -1 => Some(2u8),
+                        2 => Some(3u8),
+                        _ => None,
+                    }
+                };
+                if let Some(crumb) = crumb_opt {
                     if crumb != 0 {
                         any_nonzero_crumb = true;
                     }
@@ -119,6 +124,12 @@ impl AlpCodec {
             8
         };
 
+        let crumb_len = if any_nonzero_crumb {
+            values.len().div_ceil(4)
+        } else {
+            0
+        };
+        out.reserve(14 + values.len() * (width as usize) + crumb_len + patches.len() * 12);
         out.push(best_exp as u8);
         let flags_width = width | if any_nonzero_crumb { 0x80 } else { 0 };
         out.push(flags_width);

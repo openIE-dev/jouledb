@@ -488,10 +488,20 @@ where
 
                 // ReadyForQuery with current transaction status
                 write_ready_for_query(&mut writer, conn_state.transaction_status).await?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                let rbuf = reader.buffer();
+                let next_complete = if rbuf.len() >= 5 {
+                    let nlen =
+                        u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
+                    nlen >= 4 && rbuf.len() >= 1 + nlen
+                } else {
+                    false
+                };
+                if !next_complete {
+                    writer
+                        .flush()
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                }
             }
 
             b'P' => {
@@ -945,10 +955,20 @@ where
                     conn_state.transaction_status = b'I';
                 }
                 write_ready_for_query(&mut writer, conn_state.transaction_status).await?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                let rbuf = reader.buffer();
+                let next_complete = if rbuf.len() >= 5 {
+                    let nlen =
+                        u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
+                    nlen >= 4 && rbuf.len() >= 1 + nlen
+                } else {
+                    false
+                };
+                if !next_complete {
+                    writer
+                        .flush()
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                }
             }
 
             b'C' => {

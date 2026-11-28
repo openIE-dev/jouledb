@@ -430,8 +430,8 @@ impl AmorphicTableStorage {
         } else {
             0
         };
-        let mut agg_guard = if maintain_eq_agg {
-            Some(self.eq_agg_cache.write().unwrap_or_else(|p| p.into_inner()))
+        let agg_meta_guard = if maintain_eq_agg {
+            self.eq_agg_meta.read().ok()
         } else {
             None
         };
@@ -441,17 +441,15 @@ impl AmorphicTableStorage {
         } else {
             None
         };
-        let apply_eq_delta = |idx: &mut EqIntAggIndex,
-                              tbl: &str,
-                              eq_c: &str,
+        let apply_eq_delta = |spec_id: u32,
                               agg_c: &str,
                               eq_k: i64,
                               d_row: i64,
                               val: Option<&AmorphicValue>| {
-            if let Some(bmap) =
-                idx.buckets
-                    .get_mut(&(tbl.to_string(), eq_c.to_string(), agg_c.to_string()))
-                && let Some(b) = bmap.get_mut(&eq_k)
+            let mut sh_guard = self.eq_agg_shards[eq_row_shard_idx(eq_k)]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(b) = sh_guard.get_mut(&(spec_id, eq_k))
                 && b.epoch == cur_epoch
                 && b.exact
             {
@@ -476,17 +474,17 @@ impl AmorphicTableStorage {
             match rop {
                 PreparedRamOp::Insert(id, fields) => {
                     if let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD) {
-                        if let Some(ref mut idx) = agg_guard
-                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        if let Some(ref areg) = agg_meta_guard
+                            && let Some(specs) = areg.by_table.get(tbl)
                         {
-                            for (eq_c, agg_c) in &specs {
-                                if let Some(AmorphicValue::Int(ek)) = fields.get(eq_c) {
-                                    let av = if agg_c.is_empty() {
+                            for spec in specs {
+                                if let Some(AmorphicValue::Int(ek)) = fields.get(&spec.eq_col) {
+                                    let av = if spec.agg_col.is_empty() {
                                         None
                                     } else {
-                                        fields.get(agg_c)
+                                        fields.get(&spec.agg_col)
                                     };
-                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, 1, av);
+                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek, 1, av);
                                 }
                             }
                         }
@@ -534,36 +532,43 @@ impl AmorphicTableStorage {
                     let _ = guard.apply_oltp_ram_insert(id, fields);
                 }
                 PreparedRamOp::Update(id, updates) => {
-                    if (agg_guard.is_some() || row_meta_guard.is_some())
+                    if (agg_meta_guard.is_some() || row_meta_guard.is_some())
                         && let Some(old_rec) = guard.get(id)
                         && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
                     {
-                        if let Some(ref mut idx) = agg_guard
-                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        if let Some(ref areg) = agg_meta_guard
+                            && let Some(specs) = areg.by_table.get(tbl)
                         {
-                            for (eq_c, agg_c) in &specs {
-                                let touches_eq = updates.contains_key(eq_c);
-                                let touches_agg = !agg_c.is_empty() && updates.contains_key(agg_c);
+                            for spec in specs {
+                                let touches_eq = updates.contains_key(&spec.eq_col);
+                                let touches_agg =
+                                    !spec.agg_col.is_empty() && updates.contains_key(&spec.agg_col);
                                 if !touches_eq && !touches_agg {
                                     continue;
                                 }
-                                let old_eq = old_rec.get(eq_c);
-                                let old_av = if agg_c.is_empty() {
+                                let old_eq = old_rec.get(&spec.eq_col);
+                                let old_av = if spec.agg_col.is_empty() {
                                     None
                                 } else {
-                                    old_rec.get(agg_c)
+                                    old_rec.get(&spec.agg_col)
                                 };
                                 if let Some(AmorphicValue::Int(ek_old)) = old_eq {
-                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_old, -1, old_av);
+                                    apply_eq_delta(
+                                        spec.spec_id,
+                                        &spec.agg_col,
+                                        *ek_old,
+                                        -1,
+                                        old_av,
+                                    );
                                 }
-                                let new_eq = updates.get(eq_c).or(old_eq);
-                                let new_av = if agg_c.is_empty() {
+                                let new_eq = updates.get(&spec.eq_col).or(old_eq);
+                                let new_av = if spec.agg_col.is_empty() {
                                     None
                                 } else {
-                                    updates.get(agg_c).or(old_av)
+                                    updates.get(&spec.agg_col).or(old_av)
                                 };
                                 if let Some(AmorphicValue::Int(ek_new)) = new_eq {
-                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_new, 1, new_av);
+                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek_new, 1, new_av);
                                 }
                             }
                         }
@@ -647,21 +652,21 @@ impl AmorphicTableStorage {
                     let _ = guard.apply_oltp_ram_update(id, updates);
                 }
                 PreparedRamOp::Delete(id) => {
-                    if (agg_guard.is_some() || row_meta_guard.is_some())
+                    if (agg_meta_guard.is_some() || row_meta_guard.is_some())
                         && let Some(old_rec) = guard.get(id)
                         && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
                     {
-                        if let Some(ref mut idx) = agg_guard
-                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        if let Some(ref areg) = agg_meta_guard
+                            && let Some(specs) = areg.by_table.get(tbl)
                         {
-                            for (eq_c, agg_c) in &specs {
-                                if let Some(AmorphicValue::Int(ek)) = old_rec.get(eq_c) {
-                                    let av = if agg_c.is_empty() {
+                            for spec in specs {
+                                if let Some(AmorphicValue::Int(ek)) = old_rec.get(&spec.eq_col) {
+                                    let av = if spec.agg_col.is_empty() {
                                         None
                                     } else {
-                                        old_rec.get(agg_c)
+                                        old_rec.get(&spec.agg_col)
                                     };
-                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, -1, av);
+                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek, -1, av);
                                 }
                             }
                         }
@@ -686,7 +691,7 @@ impl AmorphicTableStorage {
                 }
             }
         }
-        drop(agg_guard);
+        drop(agg_meta_guard);
         drop(row_meta_guard);
         if !invalidate_row_specs.is_empty()
             && let Ok(mut reg) = self.eq_row_meta.write()

@@ -424,7 +424,17 @@ impl WorldRuntime {
         }
         let permitted = pol.allowed_sql_tables.iter().any(|tbl| {
             let tl = tbl.trim().to_ascii_lowercase();
-            !tl.is_empty() && lower.contains(&tl)
+            if tl.is_empty() {
+                return false;
+            }
+            if lower.contains(&tl) {
+                return true;
+            }
+            // Granting `"jouledb_ledger"` also authorizes native `LEDGER ...` DDL/DML and `SELECT ledger_transfer(...)`
+            tl == "jouledb_ledger"
+                && (lower.starts_with("ledger ")
+                    || lower.contains("ledger_transfer(")
+                    || lower.contains("ledger_transfer_batch("))
         });
         if !permitted {
             return Err(sqlstate_err(
@@ -2382,6 +2392,7 @@ pub fn execute_world_sql(
             ))
         }
         ("WORLD", sub) => execute_world_subcommand(
+            main_executor,
             &main_executor.world_runtime_handle(),
             sub,
             &toks,
@@ -2397,6 +2408,7 @@ pub fn execute_world_sql(
 }
 
 fn execute_world_subcommand(
+    main_executor: &SimpleQueryExecutor,
     world_rt: &Arc<WorldRuntime>,
     sub: &str,
     toks: &[String],
@@ -2756,8 +2768,9 @@ fn execute_world_subcommand(
                     1,
                 ));
             }
-            let rec = crate::world_mount::exec_in_world(
+            let rec = crate::world_mount::exec_in_world_with_executor(
                 world_rt,
+                Some(main_executor),
                 &world,
                 &crate::world_mount::WorldExecReq {
                     program,

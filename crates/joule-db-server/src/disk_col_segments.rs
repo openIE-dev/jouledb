@@ -553,30 +553,96 @@ fn encode_int_values(vals: &[i64], nulls: &[bool]) -> EncodedCol {
         Vec::new()
     };
     let actual_has_nulls = !null_bytes.is_empty();
-    let mut payload = Vec::with_capacity(null_bytes.len() + len * width);
-    payload.extend_from_slice(&null_bytes);
-    match kind {
-        DiskColKind::I8 => {
-            for &x in vals {
-                payload.push(x as i8 as u8);
+    let raw_int_bytes = len * width;
+
+    // `FastLanes`-inspired Frame-of-Reference (`JFL1`) arbitrary `0..=56`-bit integer packing:
+    // Every `delta = (val - lo) as u64` fits inside a single branchless little-endian `u64`
+    // read/write (`shift 0..=7` + `bit_width 0..=56` <= 63 bits!).
+    let span_u128 = (hi as i128 - lo as i128) as u128;
+    let jfl_payload = if len >= 32 && span_u128 <= ((1u128 << 56) - 1) {
+        let span = span_u128 as u64;
+        let bit_width = (64 - span.leading_zeros()) as u8;
+        let jfl_body_bytes = if bit_width == 0 {
+            13usize
+        } else {
+            13 + (len * (bit_width as usize)).div_ceil(8) + 8
+        };
+        // Engage `JFL1` bitpacking only when it yields `>= 2.0x` (`>= 50%`) byte savings
+        // (e.g. `64 -> 24`-bit `BIGINT` timestamps, constant `0`-bit columns, `3`-bit flags,
+        // or clustered `<= 15`-bit `INT` keys) so wide `17..26`-bit foreign keys stay zero-copy `I32`!
+        if jfl_body_bytes.saturating_add(64).saturating_mul(2) <= raw_int_bytes {
+            let mut p = Vec::with_capacity(null_bytes.len() + jfl_body_bytes);
+            p.extend_from_slice(&null_bytes);
+            p.extend_from_slice(b"JFL1");
+            p.push(bit_width);
+            p.extend_from_slice(&lo.to_le_bytes());
+            if bit_width > 0 {
+                let start_bs = p.len();
+                let bs_len = (len * (bit_width as usize)).div_ceil(8) + 8;
+                p.resize(start_bs + bs_len, 0u8);
+                let bs = &mut p[start_bs..];
+                let bw = bit_width as usize;
+                let mut bit_pos = 0usize;
+                for (i, &x) in vals.iter().enumerate() {
+                    let delta = if actual_has_nulls && nulls[i] {
+                        0u64
+                    } else {
+                        (x as i128 - lo as i128) as u64
+                    };
+                    let b = bit_pos >> 3;
+                    let s = (bit_pos & 7) as u32;
+                    let cur = u64::from_le_bytes([
+                        bs[b],
+                        bs[b + 1],
+                        bs[b + 2],
+                        bs[b + 3],
+                        bs[b + 4],
+                        bs[b + 5],
+                        bs[b + 6],
+                        bs[b + 7],
+                    ]);
+                    let next = cur | (delta << s);
+                    bs[b..b + 8].copy_from_slice(&next.to_le_bytes());
+                    bit_pos += bw;
+                }
+            }
+            Some(p)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let payload = if let Some(p) = jfl_payload {
+        p
+    } else {
+        let mut payload = Vec::with_capacity(null_bytes.len() + raw_int_bytes);
+        payload.extend_from_slice(&null_bytes);
+        match kind {
+            DiskColKind::I8 => {
+                for &x in vals {
+                    payload.push(x as i8 as u8);
+                }
+            }
+            DiskColKind::I16 => {
+                for &x in vals {
+                    payload.extend_from_slice(&(x as i16).to_le_bytes());
+                }
+            }
+            DiskColKind::I32 => {
+                for &x in vals {
+                    payload.extend_from_slice(&(x as i32).to_le_bytes());
+                }
+            }
+            _ => {
+                for &x in vals {
+                    payload.extend_from_slice(&x.to_le_bytes());
+                }
             }
         }
-        DiskColKind::I16 => {
-            for &x in vals {
-                payload.extend_from_slice(&(x as i16).to_le_bytes());
-            }
-        }
-        DiskColKind::I32 => {
-            for &x in vals {
-                payload.extend_from_slice(&(x as i32).to_le_bytes());
-            }
-        }
-        _ => {
-            for &x in vals {
-                payload.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-    }
+        payload
+    };
     let crc32 = crc32_bytes(&payload);
     EncodedCol {
         meta: ColSliceMeta {
@@ -994,56 +1060,158 @@ fn decode_col_payload(
                 Vec::new()
             };
             let body = &raw[null_bytes..];
-            let ints = match meta.kind {
-                DiskColKind::I8 => {
-                    if body.len() < seg_len {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "short i8 slice",
-                        ));
-                    }
-                    Ints::I8(body[..seg_len].iter().map(|&b| b as i8).collect())
+            let fixed_w = match meta.kind {
+                DiskColKind::I8 => 1usize,
+                DiskColKind::I16 => 2usize,
+                DiskColKind::I32 => 4usize,
+                _ => 8usize,
+            };
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
+                if body.len() < 13 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated JFL1 integer header",
+                    ));
                 }
-                DiskColKind::I16 => {
-                    if body.len() < seg_len * 2 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "short i16 slice",
-                        ));
-                    }
-                    let mut v = Vec::with_capacity(seg_len);
-                    for ch in body[..seg_len * 2].chunks_exact(2) {
-                        v.push(i16::from_le_bytes([ch[0], ch[1]]));
-                    }
-                    Ints::I16(v)
+                let bw = body[4] as usize;
+                if bw > 56 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid JFL1 bit_width (>56)",
+                    ));
                 }
-                DiskColKind::I32 => {
-                    if body.len() < seg_len * 4 {
+                let lo = i64::from_le_bytes([
+                    body[5], body[6], body[7], body[8], body[9], body[10], body[11], body[12],
+                ]);
+                if bw == 0 {
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(vec![lo as i8; seg_len]),
+                        DiskColKind::I16 => Ints::I16(vec![lo as i16; seg_len]),
+                        DiskColKind::I32 => Ints::I32(vec![lo as i32; seg_len]),
+                        _ => Ints::I64(vec![lo; seg_len]),
+                    }
+                } else {
+                    let bs = &body[13..];
+                    let need = (seg_len * bw).div_ceil(8) + 8;
+                    if bs.len() < need {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
-                            "short i32 slice",
+                            "short JFL1 bitstream",
                         ));
                     }
-                    let mut v = Vec::with_capacity(seg_len);
-                    for ch in body[..seg_len * 4].chunks_exact(4) {
-                        v.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                    let mask: u64 = (1u64 << bw) - 1;
+                    let mut bit_pos = 0usize;
+                    match meta.kind {
+                        DiskColKind::I8 => {
+                            let mut v = Vec::with_capacity(seg_len);
+                            for _ in 0..seg_len {
+                                let b = bit_pos >> 3;
+                                let s = (bit_pos & 7) as u32;
+                                let w = u64::from_le_bytes([
+                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
+                                    bs[b + 6], bs[b + 7],
+                                ]);
+                                v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i8);
+                                bit_pos += bw;
+                            }
+                            Ints::I8(v)
+                        }
+                        DiskColKind::I16 => {
+                            let mut v = Vec::with_capacity(seg_len);
+                            for _ in 0..seg_len {
+                                let b = bit_pos >> 3;
+                                let s = (bit_pos & 7) as u32;
+                                let w = u64::from_le_bytes([
+                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
+                                    bs[b + 6], bs[b + 7],
+                                ]);
+                                v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i16);
+                                bit_pos += bw;
+                            }
+                            Ints::I16(v)
+                        }
+                        DiskColKind::I32 => {
+                            let mut v = Vec::with_capacity(seg_len);
+                            for _ in 0..seg_len {
+                                let b = bit_pos >> 3;
+                                let s = (bit_pos & 7) as u32;
+                                let w = u64::from_le_bytes([
+                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
+                                    bs[b + 6], bs[b + 7],
+                                ]);
+                                v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i32);
+                                bit_pos += bw;
+                            }
+                            Ints::I32(v)
+                        }
+                        _ => {
+                            let mut v = Vec::with_capacity(seg_len);
+                            for _ in 0..seg_len {
+                                let b = bit_pos >> 3;
+                                let s = (bit_pos & 7) as u32;
+                                let w = u64::from_le_bytes([
+                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
+                                    bs[b + 6], bs[b + 7],
+                                ]);
+                                v.push(lo.wrapping_add(((w >> s) & mask) as i64));
+                                bit_pos += bw;
+                            }
+                            Ints::I64(v)
+                        }
                     }
-                    Ints::I32(v)
                 }
-                _ => {
-                    if body.len() < seg_len * 8 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "short i64 slice",
-                        ));
+            } else {
+                match meta.kind {
+                    DiskColKind::I8 => {
+                        if body.len() < seg_len {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "short i8 slice",
+                            ));
+                        }
+                        Ints::I8(body[..seg_len].iter().map(|&b| b as i8).collect())
                     }
-                    let mut v = Vec::with_capacity(seg_len);
-                    for ch in body[..seg_len * 8].chunks_exact(8) {
-                        v.push(i64::from_le_bytes([
-                            ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-                        ]));
+                    DiskColKind::I16 => {
+                        if body.len() < seg_len * 2 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "short i16 slice",
+                            ));
+                        }
+                        let mut v = Vec::with_capacity(seg_len);
+                        for ch in body[..seg_len * 2].chunks_exact(2) {
+                            v.push(i16::from_le_bytes([ch[0], ch[1]]));
+                        }
+                        Ints::I16(v)
                     }
-                    Ints::I64(v)
+                    DiskColKind::I32 => {
+                        if body.len() < seg_len * 4 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "short i32 slice",
+                            ));
+                        }
+                        let mut v = Vec::with_capacity(seg_len);
+                        for ch in body[..seg_len * 4].chunks_exact(4) {
+                            v.push(i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                        }
+                        Ints::I32(v)
+                    }
+                    _ => {
+                        if body.len() < seg_len * 8 {
+                            return Err(io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "short i64 slice",
+                            ));
+                        }
+                        let mut v = Vec::with_capacity(seg_len);
+                        for ch in body[..seg_len * 8].chunks_exact(8) {
+                            v.push(i64::from_le_bytes([
+                                ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
+                            ]));
+                        }
+                        Ints::I64(v)
+                    }
                 }
             };
             Ok(Col::Int(ints, nulls))

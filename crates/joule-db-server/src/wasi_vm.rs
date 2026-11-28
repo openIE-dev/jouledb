@@ -15,9 +15,12 @@
 #![deny(clippy::unwrap_used)]
 
 use crate::QueryErrorResponse;
+use crate::query::{QueryExecutor, QueryRequest};
 use crate::world_commit::WorldRuntime;
 use crate::world_mount::{WorldExecReceipt, WorldExecReq};
+use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Instant;
 
 const WASI_ERRNO_SUCCESS: i32 = 0;
@@ -114,6 +117,14 @@ enum HostSyscall {
     ClockTimeGet,
     RandomGet,
     ProcExit,
+    /// `jouledb_env.jdb_sql_query(sql_ptr, sql_len, out_ptr, out_cap, nwritten_ptr) -> errno`
+    JdbSqlQuery,
+    /// `jouledb_env.jdb_ledger_transfer(debit_ptr, debit_len, credit_ptr, credit_len, amount_minor_i64, idem_ptr, idem_len) -> errno`
+    JdbLedgerTransfer,
+    /// `jouledb_env.jdb_outbox_stage(idem_ptr, idem_len, uri_ptr, uri_len, payload_ptr, payload_len) -> errno`
+    JdbOutboxStage,
+    /// `jouledb_env.jdb_energy_remaining_uj() -> i64`
+    JdbEnergyRemainingUj,
 }
 
 #[derive(Clone, Debug)]
@@ -131,7 +142,26 @@ struct LocalFunc {
 #[derive(Clone, Debug)]
 enum FuncDef {
     Host { type_idx: usize, call: HostSyscall },
-    Local(LocalFunc),
+    Local(Arc<LocalFunc>),
+}
+
+struct CompiledWasmModule {
+    wasm_ver: u32,
+    types: Vec<FuncType>,
+    funcs: Vec<FuncDef>,
+    init_table_len: usize,
+    init_globals: Vec<Val>,
+    init_pages: usize,
+    max_pages: usize,
+    exports: BTreeMap<String, (u8, usize)>,
+    start_func: Option<usize>,
+    elem_segments: Vec<(usize, Vec<usize>)>,
+    data_segments: Vec<(usize, Vec<u8>)>,
+}
+
+fn wasm_module_cache() -> &'static RwLock<FxHashMap<[u8; 32], Arc<CompiledWasmModule>>> {
+    static CACHE: OnceLock<RwLock<FxHashMap<[u8; 32], Arc<CompiledWasmModule>>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(FxHashMap::default()))
 }
 
 struct OpenVfsFile {
@@ -149,9 +179,9 @@ enum VmTrap {
 
 struct WasiVm<'a> {
     world_rt: &'a WorldRuntime,
+    executor: Option<&'a dyn QueryExecutor>,
     world: &'a str,
-    types: Vec<FuncType>,
-    funcs: Vec<FuncDef>,
+    module: Arc<CompiledWasmModule>,
     table: Vec<Option<usize>>,
     globals: Vec<Val>,
     memory: Vec<u8>,
@@ -169,6 +199,9 @@ struct WasiVm<'a> {
     rng_state: u64,
     fuel_limit: u64,
     fuel_used: u64,
+    host_sql_ops: usize,
+    host_ledger_ops: usize,
+    host_outbox_ops: usize,
 }
 
 struct ByteCursor<'a> {
@@ -307,7 +340,10 @@ fn eval_const_expr(cur: &mut ByteCursor<'_>, globals: &[Val]) -> Result<Val, Str
 }
 
 fn resolve_host_import(module: &str, name: &str) -> Result<HostSyscall, String> {
-    if !matches!(module, "wasi_snapshot_preview1" | "wasi_unstable" | "env") {
+    if !matches!(
+        module,
+        "wasi_snapshot_preview1" | "wasi_unstable" | "env" | "jouledb_env" | "jouledb"
+    ) {
         return Err(format!("unsupported Wasm import module '{module}.{name}'"));
     }
     match name {
@@ -327,7 +363,11 @@ fn resolve_host_import(module: &str, name: &str) -> Result<HostSyscall, String> 
         "clock_time_get" => Ok(HostSyscall::ClockTimeGet),
         "random_get" => Ok(HostSyscall::RandomGet),
         "proc_exit" => Ok(HostSyscall::ProcExit),
-        _ => Err(format!("unsupported WASI import '{module}.{name}'")),
+        "jdb_sql_query" => Ok(HostSyscall::JdbSqlQuery),
+        "jdb_ledger_transfer" => Ok(HostSyscall::JdbLedgerTransfer),
+        "jdb_outbox_stage" => Ok(HostSyscall::JdbOutboxStage),
+        "jdb_energy_remaining_uj" => Ok(HostSyscall::JdbEnergyRemainingUj),
+        _ => Err(format!("unsupported WASI/JouleDB import '{module}.{name}'")),
     }
 }
 
@@ -834,6 +874,183 @@ impl<'a> WasiVm<'a> {
                 self.rng_state = s;
                 Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
             }
+            HostSyscall::JdbSqlQuery => {
+                if args.len() < 5 {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                }
+                let sql_ptr = args[0].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let sql_len = args[1].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let out_ptr = args[2].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let out_cap = args[3].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let nwritten_ptr = args[4].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let Ok(sql_bytes) = self.mem_slice(sql_ptr, sql_len) else {
+                    return Ok(Some(Val::I32(WASI_ERRNO_FAULT)));
+                };
+                let Ok(sql_str) = std::str::from_utf8(sql_bytes).map(str::to_string) else {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                };
+                if self.world_rt.check_sql_capability(self.world, &sql_str).is_err() {
+                    return Ok(Some(Val::I32(WASI_ERRNO_ACCES)));
+                }
+                let Some(exec) = self.executor else {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                };
+                let branch_id =
+                    (!self.world.eq_ignore_ascii_case("main")).then(|| self.world.to_string());
+                let qreq = QueryRequest {
+                    sql: sql_str,
+                    branch_id,
+                    ..Default::default()
+                };
+                match exec.execute(&qreq) {
+                    Ok(resp) => {
+                        self.host_sql_ops += 1;
+                        let json_bytes = serde_json::to_vec(&serde_json::json!({
+                            "columns": resp.columns,
+                            "rows": resp.rows,
+                            "affected_rows": resp.affected_rows,
+                        }))
+                        .unwrap_or_default();
+                        let take = json_bytes.len().min(out_cap as usize);
+                        if take > 0 {
+                            let Ok(dst) = self.mem_slice_mut(out_ptr, take as u32) else {
+                                return Ok(Some(Val::I32(WASI_ERRNO_FAULT)));
+                            };
+                            dst.copy_from_slice(&json_bytes[..take]);
+                        }
+                        self.write_u32_mem(nwritten_ptr, take as u32)?;
+                        Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
+                    }
+                    Err(err) => {
+                        let errno = if err.code == "42501" {
+                            WASI_ERRNO_ACCES
+                        } else {
+                            WASI_ERRNO_INVAL
+                        };
+                        Ok(Some(Val::I32(errno)))
+                    }
+                }
+            }
+            HostSyscall::JdbLedgerTransfer => {
+                if args.len() < 7 {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                }
+                let deb_ptr = args[0].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let deb_len = args[1].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let cred_ptr = args[2].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let cred_len = args[3].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let amount_minor = args[4].as_i64().map_err(VmTrap::Runtime)?;
+                let idem_ptr = args[5].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let idem_len = args[6].as_i32().map_err(VmTrap::Runtime)? as u32;
+
+                let read_str = |vm: &Self, p: u32, l: u32| -> Result<String, i32> {
+                    let s = vm.mem_slice(p, l).map_err(|_| WASI_ERRNO_FAULT)?;
+                    std::str::from_utf8(s)
+                        .map(str::to_string)
+                        .map_err(|_| WASI_ERRNO_INVAL)
+                };
+                let (debit, credit, idem) = match (
+                    read_str(self, deb_ptr, deb_len),
+                    read_str(self, cred_ptr, cred_len),
+                    read_str(self, idem_ptr, idem_len),
+                ) {
+                    (Ok(d), Ok(c), Ok(i)) => (d, c, i),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        return Ok(Some(Val::I32(e)));
+                    }
+                };
+                if amount_minor <= 0 {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                }
+                if self
+                    .world_rt
+                    .check_sql_capability(self.world, "SELECT jouledb_ledger ledger_transfer")
+                    .is_err()
+                {
+                    return Ok(Some(Val::I32(WASI_ERRNO_ACCES)));
+                }
+                let Some(exec) = self.executor else {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                };
+                let branch_id =
+                    (!self.world.eq_ignore_ascii_case("main")).then(|| self.world.to_string());
+                let qreq = QueryRequest {
+                    sql: "SELECT ledger_transfer($1, $2, $3, $4)".to_string(),
+                    args: vec![
+                        serde_json::json!(idem),
+                        serde_json::json!(debit),
+                        serde_json::json!(credit),
+                        serde_json::json!(amount_minor),
+                    ],
+                    branch_id,
+                    ..Default::default()
+                };
+                match exec.execute(&qreq) {
+                    Ok(_) => {
+                        self.host_ledger_ops += 1;
+                        Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
+                    }
+                    Err(err) => {
+                        let errno = if err.code == "42501" {
+                            WASI_ERRNO_ACCES
+                        } else {
+                            WASI_ERRNO_INVAL
+                        };
+                        Ok(Some(Val::I32(errno)))
+                    }
+                }
+            }
+            HostSyscall::JdbOutboxStage => {
+                if args.len() < 6 {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                }
+                let idem_ptr = args[0].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let idem_len = args[1].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let uri_ptr = args[2].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let uri_len = args[3].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let pay_ptr = args[4].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let pay_len = args[5].as_i32().map_err(VmTrap::Runtime)? as u32;
+
+                let read_str = |vm: &Self, p: u32, l: u32| -> Result<String, i32> {
+                    let s = vm.mem_slice(p, l).map_err(|_| WASI_ERRNO_FAULT)?;
+                    std::str::from_utf8(s)
+                        .map(str::to_string)
+                        .map_err(|_| WASI_ERRNO_INVAL)
+                };
+                let (idem, uri, payload_raw) = match (
+                    read_str(self, idem_ptr, idem_len),
+                    read_str(self, uri_ptr, uri_len),
+                    read_str(self, pay_ptr, pay_len),
+                ) {
+                    (Ok(i), Ok(u), Ok(p)) => (i, u, p),
+                    (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                        return Ok(Some(Val::I32(e)));
+                    }
+                };
+                let payload_val = serde_json::from_str::<serde_json::Value>(&payload_raw)
+                    .unwrap_or(serde_json::Value::String(payload_raw));
+                match self
+                    .world_rt
+                    .stage_outbox(self.world, &idem, "wasm-outbox", &uri, payload_val)
+                {
+                    Ok(_) => {
+                        self.host_outbox_ops += 1;
+                        Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
+                    }
+                    Err(err) => {
+                        let errno = if err.code == "42501" {
+                            WASI_ERRNO_ACCES
+                        } else {
+                            WASI_ERRNO_INVAL
+                        };
+                        Ok(Some(Val::I32(errno)))
+                    }
+                }
+            }
+            HostSyscall::JdbEnergyRemainingUj => {
+                let rem_fuel = self.fuel_limit.saturating_sub(self.fuel_used);
+                Ok(Some(Val::I64((rem_fuel / 1_000) as i64)))
+            }
         }
     }
 
@@ -846,6 +1063,7 @@ impl<'a> WasiVm<'a> {
             -4 => Ok((0, 1)),  // 0x7C f64
             idx if idx >= 0 => {
                 let ft = self
+                    .module
                     .types
                     .get(idx as usize)
                     .ok_or_else(|| VmTrap::Runtime("invalid block type index".into()))?;
@@ -860,22 +1078,25 @@ impl<'a> WasiVm<'a> {
             return Err(VmTrap::Runtime("Wasm call stack depth limit exceeded".into()));
         }
         let fdef = self
+            .module
             .funcs
             .get(func_idx)
             .cloned()
             .ok_or_else(|| VmTrap::Runtime(format!("function index {func_idx} out of bounds")))?;
         match fdef {
             FuncDef::Host { type_idx, call } => {
-                let ft = &self.types[type_idx];
-                if args.len() != ft.params.len() {
+                if args.len() != self.module.types[type_idx].params.len() {
                     return Err(VmTrap::Runtime("host call arg count mismatch".into()));
                 }
                 let out = self.exec_host(call, &args)?;
                 Ok(out.into_iter().collect())
             }
             FuncDef::Local(lf) => {
-                let ft = self.types[lf.type_idx].clone();
-                if args.len() != ft.params.len() {
+                let (nparams, nresults) = {
+                    let ft = &self.module.types[lf.type_idx];
+                    (ft.params.len(), ft.results.len())
+                };
+                if args.len() != nparams {
                     return Err(VmTrap::Runtime("local call arg count mismatch".into()));
                 }
                 let mut locals = args;
@@ -888,7 +1109,7 @@ impl<'a> WasiVm<'a> {
                     branch_pc: lf.code.len(),
                     end_pc: lf.code.len(),
                     stack_height: 0,
-                    arity: ft.results.len(),
+                    arity: nresults,
                     param_arity: 0,
                 }];
 
@@ -1047,6 +1268,7 @@ impl<'a> WasiVm<'a> {
                         0x10 => {
                             let callee = cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize;
                             let ctype_idx = match self
+                                .module
                                 .funcs
                                 .get(callee)
                                 .ok_or_else(|| VmTrap::Runtime("call idx OOB".into()))?
@@ -1054,7 +1276,7 @@ impl<'a> WasiVm<'a> {
                                 FuncDef::Host { type_idx, .. } => *type_idx,
                                 FuncDef::Local(l) => l.type_idx,
                             };
-                            let nparams = self.types[ctype_idx].params.len();
+                            let nparams = self.module.types[ctype_idx].params.len();
                             let mut cargs = Vec::with_capacity(nparams);
                             for _ in 0..nparams {
                                 cargs.push(pop_val(&mut stack)?);
@@ -1073,18 +1295,18 @@ impl<'a> WasiVm<'a> {
                                 .get(elem_idx)
                                 .and_then(|x| *x)
                                 .ok_or_else(|| VmTrap::Runtime("call_indirect uninitialized".into()))?;
-                            let actual_t = match &self.funcs[callee] {
+                            let actual_t = match &self.module.funcs[callee] {
                                 FuncDef::Host { type_idx, .. } => *type_idx,
                                 FuncDef::Local(l) => l.type_idx,
                             };
-                            if self.types[actual_t].params != self.types[expected_t].params
-                                || self.types[actual_t].results != self.types[expected_t].results
+                            if self.module.types[actual_t].params != self.module.types[expected_t].params
+                                || self.module.types[actual_t].results != self.module.types[expected_t].results
                             {
                                 return Err(VmTrap::Runtime(
                                     "call_indirect signature mismatch".into(),
                                 ));
                             }
-                            let nparams = self.types[expected_t].params.len();
+                            let nparams = self.module.types[expected_t].params.len();
                             let mut cargs = Vec::with_capacity(nparams);
                             for _ in 0..nparams {
                                 cargs.push(pop_val(&mut stack)?);
@@ -1540,8 +1762,8 @@ impl<'a> WasiVm<'a> {
                     }
                 }
 
-                let mut res = Vec::with_capacity(ft.results.len());
-                for _ in 0..ft.results.len() {
+                let mut res = Vec::with_capacity(nresults);
+                for _ in 0..nresults {
                     res.push(pop_val(&mut stack)?);
                 }
                 res.reverse();
@@ -1551,15 +1773,10 @@ impl<'a> WasiVm<'a> {
     }
 }
 
-/// Execute a `.wasm` binary inside `world`'s capability-scoped `WorldCommit` CoW VFS!
-pub fn execute_wasi_module(
-    world_rt: &WorldRuntime,
-    world: &str,
+fn compile_or_get_wasm_module(
     norm_wasm_path: &str,
     bytes: &[u8],
-    req: &WorldExecReq,
-    t0: Instant,
-) -> Result<WorldExecReceipt, QueryErrorResponse> {
+) -> Result<(Arc<CompiledWasmModule>, bool), QueryErrorResponse> {
     if bytes.len() < 8 || bytes[0..4] != [0x00, b'a', b's', b'm'] {
         return Err(QueryErrorResponse::execution_error(&format!(
             "invalid WebAssembly magic header in '{norm_wasm_path}'"
@@ -1572,6 +1789,13 @@ pub fn execute_wasi_module(
         )));
     }
 
+    let hash_key = *blake3::hash(bytes).as_bytes();
+    if let Ok(g) = wasm_module_cache().read()
+        && let Some(hit) = g.get(&hash_key)
+    {
+        return Ok((hit.clone(), true));
+    }
+
     let parse_err =
         |msg: String| QueryErrorResponse::execution_error(&format!("Wasm decode error: {msg}"));
 
@@ -1579,8 +1803,8 @@ pub fn execute_wasi_module(
     let mut types: Vec<FuncType> = Vec::new();
     let mut funcs: Vec<FuncDef> = Vec::new();
     let mut local_func_types: Vec<usize> = Vec::new();
-    let mut table: Vec<Option<usize>> = Vec::new();
-    let mut globals: Vec<Val> = Vec::new();
+    let mut init_table_len = 0usize;
+    let mut init_globals: Vec<Val> = Vec::new();
     let mut init_pages = 1usize;
     let mut max_pages = MAX_WASM_PAGES;
     let mut exports: BTreeMap<String, (u8, usize)> = BTreeMap::new();
@@ -1665,7 +1889,7 @@ pub fn execute_wasi_module(
                     if (flags & 1) != 0 {
                         let _max_n = sc.read_leb_u32().map_err(parse_err)?;
                     }
-                    table.resize(init_n, None);
+                    init_table_len = init_table_len.max(init_n);
                 }
             }
             5 => {
@@ -1685,8 +1909,8 @@ pub fn execute_wasi_module(
                 for _ in 0..cnt {
                     let _vt = sc.read_val_type().map_err(parse_err)?;
                     let _mut = sc.read_u8().map_err(parse_err)?;
-                    let init_v = eval_const_expr(&mut sc, &globals).map_err(parse_err)?;
-                    globals.push(init_v);
+                    let init_v = eval_const_expr(&mut sc, &init_globals).map_err(parse_err)?;
+                    init_globals.push(init_v);
                 }
             }
             7 => {
@@ -1705,7 +1929,7 @@ pub fn execute_wasi_module(
                 let cnt = sc.read_leb_u32().map_err(parse_err)?;
                 for _ in 0..cnt {
                     let _tbl_idx = sc.read_leb_u32().map_err(parse_err)?;
-                    let off = eval_const_expr(&mut sc, &globals)
+                    let off = eval_const_expr(&mut sc, &init_globals)
                         .and_then(Val::as_i32)
                         .map_err(parse_err)? as usize;
                     let n = sc.read_leb_u32().map_err(parse_err)? as usize;
@@ -1748,7 +1972,7 @@ pub fn execute_wasi_module(
                     if flags != 0 {
                         return Err(parse_err(format!("unsupported data segment mode {flags}")));
                     }
-                    let off = eval_const_expr(&mut sc, &globals)
+                    let off = eval_const_expr(&mut sc, &init_globals)
                         .and_then(Val::as_i32)
                         .map_err(parse_err)? as usize;
                     let dlen = sc.read_leb_u32().map_err(parse_err)? as usize;
@@ -1765,22 +1989,72 @@ pub fn execute_wasi_module(
             return Err(parse_err("function type index out of bounds".into()));
         }
         let (jump_end, jump_else) = compute_control_jumps(&code).map_err(parse_err)?;
-        funcs.push(FuncDef::Local(LocalFunc {
+        funcs.push(FuncDef::Local(Arc::new(LocalFunc {
             type_idx: tidx,
             locals,
             code,
             jump_end,
             jump_else,
-        }));
+        })));
     }
 
+    let compiled = Arc::new(CompiledWasmModule {
+        wasm_ver,
+        types,
+        funcs,
+        init_table_len,
+        init_globals,
+        init_pages,
+        max_pages,
+        exports,
+        start_func,
+        elem_segments,
+        data_segments,
+    });
+    if let Ok(mut g) = wasm_module_cache().write() {
+        if g.len() >= 128 {
+            g.clear();
+        }
+        g.insert(hash_key, compiled.clone());
+    }
+    Ok((compiled, false))
+}
+
+/// Execute a `.wasm` binary inside `world`'s capability-scoped `WorldCommit` CoW VFS!
+pub fn execute_wasi_module(
+    world_rt: &WorldRuntime,
+    world: &str,
+    norm_wasm_path: &str,
+    bytes: &[u8],
+    req: &WorldExecReq,
+    t0: Instant,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    execute_wasi_module_with_executor(world_rt, None, world, norm_wasm_path, bytes, req, t0)
+}
+
+/// Execute a `.wasm` binary inside `world` with optional `jouledb_env` SQL + Ledger + Outbox host ABI!
+pub fn execute_wasi_module_with_executor(
+    world_rt: &WorldRuntime,
+    executor: Option<&dyn QueryExecutor>,
+    world: &str,
+    norm_wasm_path: &str,
+    bytes: &[u8],
+    req: &WorldExecReq,
+    t0: Instant,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    let parse_err =
+        |msg: String| QueryErrorResponse::execution_error(&format!("Wasm decode error: {msg}"));
+    let (module, wasm_cache_hit) = compile_or_get_wasm_module(norm_wasm_path, bytes)?;
+    let wasm_ver = module.wasm_ver;
+
     // Locate entrypoint (`_start`, `main`, or `run`, or Wasm `start` section)
-    let entry_func = exports
+    let entry_func = module
+        .exports
         .get("_start")
-        .or_else(|| exports.get("main"))
-        .or_else(|| exports.get("run"))
+        .or_else(|| module.exports.get("main"))
+        .or_else(|| module.exports.get("run"))
         .and_then(|&(k, idx)| (k == 0x00).then_some(idx))
-        .or(start_func);
+        .or(module.start_func);
 
     let Some(entry_idx) = entry_func else {
         // Valid header-only / library `.wasm` module with no runnable entrypoint
@@ -1801,11 +2075,16 @@ pub fn execute_wasi_module(
             files_modified: Vec::new(),
             files_deleted: Vec::new(),
             new_vfs_root: vfs_root,
+            wasm_cache_hit,
+            host_sql_ops: 0,
+            host_ledger_ops: 0,
+            host_outbox_ops: 0,
         });
     };
 
-    let mut memory = vec![0u8; init_pages * WASM_PAGE_BYTES];
-    for (off, dbytes) in data_segments {
+    let max_pages = module.max_pages;
+    let mut memory = vec![0u8; module.init_pages * WASM_PAGE_BYTES];
+    for (off, dbytes) in &module.data_segments {
         let end = off
             .checked_add(dbytes.len())
             .ok_or_else(|| parse_err("data segment overflow".into()))?;
@@ -1816,18 +2095,20 @@ pub fn execute_wasi_module(
             }
             memory.resize(need_pages * WASM_PAGE_BYTES, 0);
         }
-        memory[off..end].copy_from_slice(&dbytes);
+        memory[*off..end].copy_from_slice(dbytes);
     }
 
-    for (off, fidxs) in elem_segments {
+    let mut table = vec![None; module.init_table_len];
+    for (off, fidxs) in &module.elem_segments {
         let need = off.saturating_add(fidxs.len());
         if need > table.len() {
             table.resize(need, None);
         }
-        for (i, fi) in fidxs.into_iter().enumerate() {
-            table[off + i] = Some(fi);
+        for (i, &fi) in fidxs.iter().enumerate() {
+            table[*off + i] = Some(fi);
         }
     }
+    let globals = module.init_globals.clone();
 
     // Build zero-ambient-authority guest argv + env
     let mut guest_args = Vec::new();
@@ -1871,11 +2152,24 @@ pub fn execute_wasi_module(
         fuel_limit = fuel_limit.min(tms.saturating_mul(25_000).max(1_000));
     }
 
+    if entry_idx >= module.funcs.len() {
+        return Err(parse_err("entry function index OOB".into()));
+    }
+    let entry_type_idx = match &module.funcs[entry_idx] {
+        FuncDef::Host { type_idx, .. } => *type_idx,
+        FuncDef::Local(l) => l.type_idx,
+    };
+    let entry_params: Vec<Val> = module.types[entry_type_idx]
+        .params
+        .iter()
+        .map(|&vt| Val::zero_of(vt))
+        .collect();
+
     let mut vm = WasiVm {
         world_rt,
+        executor,
         world,
-        types,
-        funcs,
+        module,
         table,
         globals,
         memory,
@@ -1892,21 +2186,10 @@ pub fn execute_wasi_module(
         rng_state: 0x9E37_79B9_7F4A_7C15,
         fuel_limit,
         fuel_used: 0,
+        host_sql_ops: 0,
+        host_ledger_ops: 0,
+        host_outbox_ops: 0,
     };
-
-    // Prepare entry arguments (`() -> ()` for `_start`, or `(argc, argv)` if `main(i32, i32)`)
-    if entry_idx >= vm.funcs.len() {
-        return Err(parse_err("entry function index OOB".into()));
-    }
-    let entry_type_idx = match &vm.funcs[entry_idx] {
-        FuncDef::Host { type_idx, .. } => *type_idx,
-        FuncDef::Local(l) => l.type_idx,
-    };
-    let entry_params: Vec<Val> = vm.types[entry_type_idx]
-        .params
-        .iter()
-        .map(|&vt| Val::zero_of(vt))
-        .collect();
 
     let exit_code = match vm.call_func(entry_idx, entry_params, 0) {
         Ok(vals) => match vals.first() {
@@ -1982,5 +2265,9 @@ pub fn execute_wasi_module(
         files_modified,
         files_deleted,
         new_vfs_root,
+        wasm_cache_hit,
+        host_sql_ops: vm.host_sql_ops,
+        host_ledger_ops: vm.host_ledger_ops,
+        host_outbox_ops: vm.host_outbox_ops,
     })
 }

@@ -862,13 +862,21 @@ pub(crate) struct EqIntBucketAgg {
     pub exact: bool,
 }
 
-#[derive(Default)]
-pub(crate) struct EqIntAggIndex {
-    /// Registered `(eq_col, agg_col)` pairs per `table` (`agg_col == ""` means `COUNT(*)`-only).
-    pub specs_by_table: HashMap<String, Vec<(String, String)>>,
-    /// Cached buckets keyed by `(table, eq_col, agg_col)` -> `(eq_int_val -> EqIntBucketAgg)`.
-    pub buckets: HashMap<(String, String, String), HashMap<i64, EqIntBucketAgg>>,
+#[derive(Clone)]
+pub(crate) struct EqAggSpec {
+    pub spec_id: u32,
+    pub eq_col: String,
+    pub agg_col: String,
 }
+
+#[derive(Default)]
+pub(crate) struct EqAggRegistry {
+    pub next_spec_id: u32,
+    /// Registered `(spec_id, eq_col, agg_col)` entries per `table` (`agg_col == ""` means `COUNT(*)`-only).
+    pub by_table: HashMap<String, Vec<EqAggSpec>>,
+}
+
+pub(crate) type EqAggShardMap = rustc_hash::FxHashMap<(u32, i64), EqIntBucketAgg>;
 
 pub struct AmorphicTableStorage {
     pub(crate) store: HoloLock,
@@ -877,8 +885,10 @@ pub struct AmorphicTableStorage {
     pub(crate) schema_cache: std::sync::RwLock<HashMap<String, CachedTableSchema>>,
     /// Fast flag set once at least one integer equality-aggregate bucket is cached.
     pub(crate) has_eq_agg_cache: std::sync::atomic::AtomicBool,
-    /// Exact algebraic `O(1)` equality-aggregate cache (`COUNT(*)`, `COUNT(c)`, `SUM(c)`, `AVG(c)`).
-    pub(crate) eq_agg_cache: std::sync::RwLock<EqIntAggIndex>,
+    /// Read-mostly metadata registry for 64-shard integer equality-aggregate specs.
+    pub(crate) eq_agg_meta: std::sync::RwLock<EqAggRegistry>,
+    /// 64-way sharded `(spec_id, int_key) -> EqIntBucketAgg` algebraic cache (`COUNT(*)`, `COUNT(c)`, `SUM(c)`, `AVG(c)`).
+    pub(crate) eq_agg_shards: Box<[std::sync::RwLock<EqAggShardMap>; EQ_ROW_SHARDS]>,
     /// Fast flag set once at least one 64-shard integer equality row index is seeded.
     pub(crate) has_eq_row_cache: std::sync::atomic::AtomicBool,
     /// Metadata registry for 64-shard lock-free OLTP point-equality row indexes (`WHERE col = int_val`).
@@ -944,7 +954,10 @@ impl AmorphicTableStorage {
             db_path,
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
-            eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
+            eq_agg_meta: std::sync::RwLock::new(EqAggRegistry::default()),
+            eq_agg_shards: Box::new(std::array::from_fn(|_| {
+                std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+            })),
             has_eq_row_cache: std::sync::atomic::AtomicBool::new(false),
             eq_row_meta: std::sync::RwLock::new(EqRowRegistry::default()),
             eq_row_shards: Box::new(std::array::from_fn(|_| {
@@ -967,7 +980,10 @@ impl AmorphicTableStorage {
             db_path: std::path::PathBuf::new(),
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
-            eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
+            eq_agg_meta: std::sync::RwLock::new(EqAggRegistry::default()),
+            eq_agg_shards: Box::new(std::array::from_fn(|_| {
+                std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+            })),
             has_eq_row_cache: std::sync::atomic::AtomicBool::new(false),
             eq_row_meta: std::sync::RwLock::new(EqRowRegistry::default()),
             eq_row_shards: Box::new(std::array::from_fn(|_| {
@@ -1237,7 +1253,8 @@ impl AmorphicTableStorage {
             .is_ok_and(|c| c.has_decimal)
     }
 
-    /// Return the out-of-core `.jcol` segmented handle for `table` if spilled to disk.
+    /// Return the out-of-core `.jcol` segmented handle for `table` if spilled to disk
+    /// AND no un-spilled single-row RAM delta records exist in `AmorphicStore` (`O(1)` index check).
     #[inline]
     pub fn disk_column_table(
         &self,
@@ -1246,7 +1263,19 @@ impl AmorphicTableStorage {
         if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             return None;
         }
-        self.disk_cols.read().ok()?.get(table).cloned()
+        let dt = self.disk_cols.read().ok()?.get(table).cloned()?;
+        if let Ok(store) = self.store.read_columns() {
+            let mut has_ram_delta = false;
+            let tag = AmorphicValue::String(table.to_string());
+            store.for_each_record_equal(TABLE_FIELD, &tag, |_| {
+                has_ram_delta = true;
+                false
+            });
+            if has_ram_delta {
+                return None;
+            }
+        }
+        Some(dt)
     }
 
     /// Columnar rows not yet row records (tests and diagnostics).
@@ -1268,6 +1297,26 @@ impl AmorphicTableStorage {
     #[inline]
     pub fn current_generation(&self) -> Option<(u64, usize)> {
         self.store.read_columns().ok().map(|s| s.generation())
+    }
+
+    /// Composite generation watermark covering both in-RAM `DurableAmorphicStore` and `.jcol` disk segments.
+    #[inline]
+    pub fn view_watermark(&self) -> Option<(u64, usize, u64, usize)> {
+        let (g, rows) = self.store.read_columns().ok()?.generation();
+        let non_ram = self.store.non_ram_epoch();
+        let disk_sig = if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            0usize
+        } else {
+            self.disk_cols
+                .read()
+                .ok()?
+                .values()
+                .fold(0usize, |acc, d| {
+                    acc.wrapping_add(d.total_rows)
+                        .wrapping_add((d.next_seq as usize).wrapping_mul(1_000_003))
+                })
+        };
+        Some((g, rows, non_ram, disk_sig))
     }
 
     /// Return `Some(cols)` ONLY if `col_cache` already holds a snapshot matching
@@ -1843,14 +1892,18 @@ impl AmorphicTableStorage {
             {
                 let cur_epoch = self.store.non_ram_epoch();
                 let agg_key_col = single_agg_col.unwrap_or("");
-                let hit_bucket = self.eq_agg_cache.read().ok().and_then(|idx| {
-                    idx.buckets
-                        .get(&(
-                            table.to_string(),
-                            eq_col.clone(),
-                            agg_key_col.to_string(),
-                        ))
-                        .and_then(|m| m.get(&eq_k).copied())
+                let spec_id_opt = self.eq_agg_meta.read().ok().and_then(|reg| {
+                    reg.by_table.get(table).and_then(|list| {
+                        list.iter()
+                            .find(|s| s.eq_col == eq_col && s.agg_col == agg_key_col)
+                            .map(|s| s.spec_id)
+                    })
+                });
+                let hit_bucket = spec_id_opt.and_then(|sid| {
+                    self.eq_agg_shards[eq_row_shard_idx(eq_k)]
+                        .read()
+                        .ok()
+                        .and_then(|sh| sh.get(&(sid, eq_k)).copied())
                 });
                 if let Some(b) = hit_bucket
                     && b.epoch == cur_epoch
@@ -1976,8 +2029,7 @@ impl AmorphicTableStorage {
                 && !accs.iter().any(|a| a.saw_float)
             {
                 let snap_epoch = self.store.non_ram_epoch();
-                let agg_key_col = single_agg_col.unwrap_or("").to_string();
-                // Extract `val_cnt` and `isum` from any column-referencing spec (or `row_cnt_total` when `COUNT(*)`-only).
+                let agg_key_str = single_agg_col.unwrap_or("");
                 let mut val_cnt = row_cnt_total;
                 let mut isum = 0i128;
                 for ((kind, _), acc) in agg_specs.iter().zip(accs.iter()) {
@@ -1993,30 +2045,57 @@ impl AmorphicTableStorage {
                         _ => {}
                     }
                 }
-                if let Ok(mut idx) = self.eq_agg_cache.write() {
-                    let specs = idx.specs_by_table.entry(table.to_string()).or_default();
-                    let pair = (eq_col.clone(), agg_key_col.clone());
-                    if !specs.contains(&pair) && specs.len() < 16 {
-                        specs.push(pair);
-                    }
-                    let bmap = idx
-                        .buckets
-                        .entry((table.to_string(), eq_col.clone(), agg_key_col))
-                        .or_default();
-                    if bmap.len() < 65_536 {
-                        bmap.insert(
-                            eq_k,
-                            EqIntBucketAgg {
-                                epoch: snap_epoch,
-                                row_cnt: row_cnt_total,
-                                val_cnt,
-                                isum,
-                                exact: true,
-                            },
-                        );
-                        self.has_eq_agg_cache
-                            .store(true, std::sync::atomic::Ordering::Release);
-                    }
+                let existing_sid = self.eq_agg_meta.read().ok().and_then(|reg| {
+                    reg.by_table.get(table).and_then(|list| {
+                        list.iter()
+                            .find(|s| s.eq_col == eq_col && s.agg_col == agg_key_str)
+                            .map(|s| s.spec_id)
+                    })
+                });
+                let resolved_sid = match existing_sid {
+                    Some(sid) => Some(sid),
+                    None => self.eq_agg_meta.write().ok().and_then(|mut reg| {
+                        if let Some(found) = reg.by_table.get(table).and_then(|list| {
+                            list.iter()
+                                .find(|s| s.eq_col == eq_col && s.agg_col == agg_key_str)
+                                .map(|s| s.spec_id)
+                        }) {
+                            return Some(found);
+                        }
+                        if reg
+                            .by_table
+                            .get(table)
+                            .is_some_and(|l| l.len() >= 16)
+                        {
+                            return None;
+                        }
+                        let next_id = reg.next_spec_id.saturating_add(1);
+                        reg.next_spec_id = next_id;
+                        let list = reg.by_table.entry(table.to_string()).or_default();
+                        list.push(EqAggSpec {
+                            spec_id: next_id,
+                            eq_col: eq_col.clone(),
+                            agg_col: agg_key_str.to_string(),
+                        });
+                        Some(next_id)
+                    }),
+                };
+                if let Some(sid) = resolved_sid
+                    && let Ok(mut sh) = self.eq_agg_shards[eq_row_shard_idx(eq_k)].write()
+                    && sh.len() < 65_536
+                {
+                    sh.insert(
+                        (sid, eq_k),
+                        EqIntBucketAgg {
+                            epoch: snap_epoch,
+                            row_cnt: row_cnt_total,
+                            val_cnt,
+                            isum,
+                            exact: true,
+                        },
+                    );
+                    self.has_eq_agg_cache
+                        .store(true, std::sync::atomic::Ordering::Release);
                 }
             }
             drop(store);

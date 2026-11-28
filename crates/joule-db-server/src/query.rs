@@ -511,6 +511,21 @@ pub struct SimpleQueryExecutor {
             >,
         >,
     >,
+    /// Generation-watermarked SQL `VIEW` expansion cache (`(watermark, query_sql, columns, rows)`)
+    /// so multi-reference analytical views (e.g. `TPC-H Q15` `revenue0`) scan underlying base tables once.
+    view_result_cache: Arc<
+        std::sync::Mutex<
+            rustc_hash::FxHashMap<
+                String,
+                (
+                    (u64, usize, u64, usize),
+                    String,
+                    Vec<String>,
+                    Vec<Vec<serde_json::Value>>,
+                ),
+            >,
+        >,
+    >,
     /// Lazily or eagerly initialized unified `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) substrate
     world_runtime: Arc<std::sync::OnceLock<Arc<crate::world_commit::WorldRuntime>>>,
 }
@@ -553,6 +568,7 @@ impl SimpleQueryExecutor {
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
             matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            view_result_cache: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
             world_runtime: Arc::new({
                 let lock = std::sync::OnceLock::new();
                 let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
@@ -596,6 +612,7 @@ impl SimpleQueryExecutor {
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
             matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            view_result_cache: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
             world_runtime: Arc::new(std::sync::OnceLock::new()),
         }
     }
@@ -765,6 +782,7 @@ impl SimpleQueryExecutor {
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
             matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            view_result_cache: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
             world_runtime: Arc::new({
                 let lock = std::sync::OnceLock::new();
                 let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
@@ -3952,8 +3970,24 @@ impl SimpleQueryExecutor {
             None => return Ok(None),
         };
 
+        let cacheable = params.is_empty() && session_id.is_none();
+        let cur_wm = if cacheable {
+            self.amorphic.view_watermark()
+        } else {
+            None
+        };
+        if let Some(wm) = cur_wm
+            && let Ok(guard) = self.view_result_cache.lock()
+            && let Some((cached_wm, cached_sql, cols, rows)) = guard.get(name)
+            && *cached_wm == wm
+            && *cached_sql == view_def.0
+        {
+            return Ok(Some((cols.clone(), rows.clone())));
+        }
+
         VIEW_DEPTH.with(|stack| stack.borrow_mut().push(name.to_string()));
 
+        let query_sql_key = view_def.0.clone();
         let result = (|| {
             let (query_sql, view_columns) = view_def;
 
@@ -3993,6 +4027,18 @@ impl SimpleQueryExecutor {
 
         // Always pop the view from the stack
         VIEW_DEPTH.with(|stack| stack.borrow_mut().pop());
+        if let (Some(wm), Ok(Some((cols, rows)))) = (cur_wm, &result)
+            && rows.len() <= 200_000
+            && let Ok(mut guard) = self.view_result_cache.lock()
+        {
+            if guard.len() >= 64 {
+                guard.clear();
+            }
+            guard.insert(
+                name.to_string(),
+                (wm, query_sql_key, cols.clone(), rows.clone()),
+            );
+        }
         result
     }
 
@@ -6893,6 +6939,9 @@ impl SimpleQueryExecutor {
                         view.or_replace,
                     )
                     .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                if let Ok(mut vc) = self.view_result_cache.lock() {
+                    vc.remove(&view.name);
+                }
 
                 Ok(QueryResponse {
                     columns: Vec::new(),
@@ -7036,6 +7085,9 @@ impl SimpleQueryExecutor {
             }
 
             SqlStatement::DropView { name, if_exists } => {
+                if let Ok(mut vc) = self.view_result_cache.lock() {
+                    vc.remove(name);
+                }
                 match self.amorphic.drop_view(name) {
                     Ok(_) => {}
                     Err(e) if *if_exists => {
@@ -11975,8 +12027,22 @@ impl SimpleQueryExecutor {
         let lookup = |tbl: &str| -> Option<Vec<String>> {
             if let Some(c) = local_ctes.get(tbl) {
                 Some(c.clone())
+            } else if let Some((vsql, vcols)) = self.amorphic.get_view(tbl) {
+                if let Some(cols) = vcols.filter(|c| !c.is_empty()) {
+                    return Some(cols);
+                }
+                let mut vp = SqlParser::new();
+                if let Ok(SqlStatement::Select(vq)) = vp.parse(&vsql) {
+                    return Some(
+                        vq.columns
+                            .iter()
+                            .map(|sc| sc.alias.clone().unwrap_or_else(|| sc.to_string()))
+                            .collect(),
+                    );
+                }
+                None
             } else {
-                self.amorphic.columns(tbl).ok()
+                self.amorphic.columns(tbl).ok().filter(|c| !c.is_empty())
             }
         };
         if let Some(ref f) = sub_sql.from {

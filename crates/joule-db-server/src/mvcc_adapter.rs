@@ -497,8 +497,11 @@ pub struct MvccTableStorage {
     /// Per-table set of `mvcc_record_id`s deleted via MVCC (so older snapshots still find them).
     mvcc_deleted_ids: std::sync::RwLock<HashMap<String, HashSet<u64>>>,
     has_any_deleted: std::sync::atomic::AtomicBool,
-    /// Per-(table, column) set of `mvcc_record_id`s whose `column` value was modified via MVCC.
-    mvcc_col_updated_ids: std::sync::RwLock<HashMap<(String, String), HashSet<u64>>>,
+    /// Per-(table, column) fast membership set (written ONCE per modified column name, never contended).
+    mvcc_updated_cols: std::sync::RwLock<rustc_hash::FxHashSet<(String, String)>>,
+    /// 64-way sharded `(table, column) -> mvcc_record_id` set so concurrent commits never serialize on a global write lock.
+    mvcc_col_updated_shards:
+        Box<[Mutex<HashMap<(String, String), rustc_hash::FxHashSet<u64>>>; SESSION_SHARDS]>,
     has_any_col_updated: std::sync::atomic::AtomicBool,
 }
 
@@ -510,6 +513,9 @@ impl MvccTableStorage {
         > = Box::new(std::array::from_fn(|_| Mutex::new(HashMap::new())));
         let table_id_shards: Box<[Mutex<HashMap<String, HashMap<u64, u64>>>; SESSION_SHARDS]> =
             Box::new(std::array::from_fn(|_| Mutex::new(HashMap::new())));
+        let mvcc_col_updated_shards: Box<
+            [Mutex<HashMap<(String, String), rustc_hash::FxHashSet<u64>>>; SESSION_SHARDS],
+        > = Box::new(std::array::from_fn(|_| Mutex::new(HashMap::new())));
         Self {
             tx_manager: MvccTransactionManager::new(),
             amorphic,
@@ -520,7 +526,8 @@ impl MvccTableStorage {
             table_id_shards,
             mvcc_deleted_ids: std::sync::RwLock::new(HashMap::new()),
             has_any_deleted: std::sync::atomic::AtomicBool::new(false),
-            mvcc_col_updated_ids: std::sync::RwLock::new(HashMap::new()),
+            mvcc_updated_cols: std::sync::RwLock::new(rustc_hash::FxHashSet::default()),
+            mvcc_col_updated_shards,
             has_any_col_updated: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -717,11 +724,18 @@ impl MvccTableStorage {
                         }
                     }
                     if self.has_any_col_updated.load(Ordering::Acquire) {
-                        let upd = crate::lock_util::read_lock(&self.mvcc_col_updated_ids);
-                        if let Some(ids) = upd.get(&(table.to_string(), eq_col)) {
-                            for &id in ids {
-                                if seen_ids.insert(id) {
-                                    candidate_mvcc_ids.push(id);
+                        let col_key = (table.to_string(), eq_col);
+                        let col_ever_updated = crate::lock_util::read_lock(&self.mvcc_updated_cols)
+                            .contains(&col_key);
+                        if col_ever_updated {
+                            for sh in self.mvcc_col_updated_shards.iter() {
+                                let upd = crate::lock_util::mutex_lock(sh);
+                                if let Some(ids) = upd.get(&col_key) {
+                                    for &id in ids {
+                                        if seen_ids.insert(id) {
+                                            candidate_mvcc_ids.push(id);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -976,20 +990,25 @@ impl MvccTableStorage {
             }
 
             if !updated_col_tracking.is_empty() {
-                let needs_write = {
-                    let upd = crate::lock_util::read_lock(&self.mvcc_col_updated_ids);
-                    updated_col_tracking.iter().any(|(tbl, col, mid)| {
-                        !upd.get(&(tbl.clone(), col.clone()))
-                            .is_some_and(|s| s.contains(mid))
-                    })
+                let need_new_col = {
+                    let cols = crate::lock_util::read_lock(&self.mvcc_updated_cols);
+                    updated_col_tracking
+                        .iter()
+                        .any(|(tbl, col, _)| !cols.contains(&(tbl.clone(), col.clone())))
                 };
-                if needs_write {
-                    let mut upd = crate::lock_util::write_lock(&self.mvcc_col_updated_ids);
-                    for (tbl, col, mid) in updated_col_tracking {
-                        upd.entry((tbl, col)).or_default().insert(mid);
+                if need_new_col {
+                    let mut cols = crate::lock_util::write_lock(&self.mvcc_updated_cols);
+                    for (tbl, col, _) in &updated_col_tracking {
+                        cols.insert((tbl.clone(), col.clone()));
                     }
-                    self.has_any_col_updated.store(true, Ordering::Release);
                 }
+                for (tbl, col, mid) in updated_col_tracking {
+                    let mut sh = crate::lock_util::mutex_lock(
+                        &self.mvcc_col_updated_shards[record_id_shard_idx(mid)],
+                    );
+                    sh.entry((tbl, col)).or_default().insert(mid);
+                }
+                self.has_any_col_updated.store(true, Ordering::Release);
             }
 
             Ok(pre_rewritten)
