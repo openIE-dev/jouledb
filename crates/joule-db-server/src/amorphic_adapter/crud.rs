@@ -422,13 +422,22 @@ impl AmorphicTableStorage {
         let maintain_eq_agg = self
             .has_eq_agg_cache
             .load(std::sync::atomic::Ordering::Acquire);
-        let cur_epoch = if maintain_eq_agg {
+        let maintain_eq_row = self
+            .has_eq_row_cache
+            .load(std::sync::atomic::Ordering::Acquire);
+        let cur_epoch = if maintain_eq_agg || maintain_eq_row {
             self.store.non_ram_epoch()
         } else {
             0
         };
         let mut agg_guard = if maintain_eq_agg {
             Some(self.eq_agg_cache.write().unwrap_or_else(|p| p.into_inner()))
+        } else {
+            None
+        };
+        let mut invalidate_row_specs: Vec<(String, u32)> = Vec::new();
+        let row_meta_guard = if maintain_eq_row {
+            self.eq_row_meta.read().ok()
         } else {
             None
         };
@@ -466,71 +475,210 @@ impl AmorphicTableStorage {
         for rop in prepared.ram_ops {
             match rop {
                 PreparedRamOp::Insert(id, fields) => {
-                    if let Some(ref mut idx) = agg_guard
-                        && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
-                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
-                    {
-                        for (eq_c, agg_c) in &specs {
-                            if let Some(AmorphicValue::Int(ek)) = fields.get(eq_c) {
-                                let av = if agg_c.is_empty() {
-                                    None
-                                } else {
-                                    fields.get(agg_c)
-                                };
-                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, 1, av);
+                    if let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD) {
+                        if let Some(ref mut idx) = agg_guard
+                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        {
+                            for (eq_c, agg_c) in &specs {
+                                if let Some(AmorphicValue::Int(ek)) = fields.get(eq_c) {
+                                    let av = if agg_c.is_empty() {
+                                        None
+                                    } else {
+                                        fields.get(agg_c)
+                                    };
+                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, 1, av);
+                                }
+                            }
+                        }
+                        if let Some(ref reg) = row_meta_guard
+                            && let Some(rspec_list) = reg.by_table.get(tbl)
+                        {
+                            let mut built_vals: Option<std::sync::Arc<Vec<AmorphicValue>>> = None;
+                            for rspec in rspec_list {
+                                if rspec.epoch != cur_epoch {
+                                    continue;
+                                }
+                                match fields.get(&rspec.eq_col) {
+                                    None | Some(AmorphicValue::Null) => {}
+                                    Some(AmorphicValue::Int(ek)) => {
+                                        let vals = built_vals
+                                            .get_or_insert_with(|| {
+                                                let mut v = Vec::with_capacity(rspec.columns.len());
+                                                for c in rspec.columns.iter() {
+                                                    v.push(
+                                                        fields
+                                                            .get(c)
+                                                            .cloned()
+                                                            .unwrap_or(AmorphicValue::Null),
+                                                    );
+                                                }
+                                                std::sync::Arc::new(v)
+                                            })
+                                            .clone();
+                                        let mut sh_guard = self.eq_row_shards
+                                            [eq_row_shard_idx(*ek)]
+                                            .write()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        sh_guard
+                                            .entry((rspec.spec_id, *ek))
+                                            .or_default()
+                                            .push((id, vals));
+                                    }
+                                    Some(_) => {
+                                        invalidate_row_specs.push((tbl.clone(), rspec.spec_id));
+                                    }
+                                }
                             }
                         }
                     }
                     let _ = guard.apply_oltp_ram_insert(id, fields);
                 }
                 PreparedRamOp::Update(id, updates) => {
-                    if let Some(ref mut idx) = agg_guard
+                    if (agg_guard.is_some() || row_meta_guard.is_some())
                         && let Some(old_rec) = guard.get(id)
                         && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
-                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
                     {
-                        for (eq_c, agg_c) in &specs {
-                            let touches_eq = updates.contains_key(eq_c);
-                            let touches_agg = !agg_c.is_empty() && updates.contains_key(agg_c);
-                            if !touches_eq && !touches_agg {
-                                continue;
+                        if let Some(ref mut idx) = agg_guard
+                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        {
+                            for (eq_c, agg_c) in &specs {
+                                let touches_eq = updates.contains_key(eq_c);
+                                let touches_agg = !agg_c.is_empty() && updates.contains_key(agg_c);
+                                if !touches_eq && !touches_agg {
+                                    continue;
+                                }
+                                let old_eq = old_rec.get(eq_c);
+                                let old_av = if agg_c.is_empty() {
+                                    None
+                                } else {
+                                    old_rec.get(agg_c)
+                                };
+                                if let Some(AmorphicValue::Int(ek_old)) = old_eq {
+                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_old, -1, old_av);
+                                }
+                                let new_eq = updates.get(eq_c).or(old_eq);
+                                let new_av = if agg_c.is_empty() {
+                                    None
+                                } else {
+                                    updates.get(agg_c).or(old_av)
+                                };
+                                if let Some(AmorphicValue::Int(ek_new)) = new_eq {
+                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_new, 1, new_av);
+                                }
                             }
-                            let old_eq = old_rec.get(eq_c);
-                            let old_av = if agg_c.is_empty() {
-                                None
-                            } else {
-                                old_rec.get(agg_c)
-                            };
-                            if let Some(AmorphicValue::Int(ek_old)) = old_eq {
-                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_old, -1, old_av);
-                            }
-                            let new_eq = updates.get(eq_c).or(old_eq);
-                            let new_av = if agg_c.is_empty() {
-                                None
-                            } else {
-                                updates.get(agg_c).or(old_av)
-                            };
-                            if let Some(AmorphicValue::Int(ek_new)) = new_eq {
-                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_new, 1, new_av);
+                        }
+                        if let Some(ref reg) = row_meta_guard
+                            && let Some(rspec_list) = reg.by_table.get(tbl)
+                        {
+                            let mut built_vals: Option<std::sync::Arc<Vec<AmorphicValue>>> = None;
+                            for rspec in rspec_list {
+                                if rspec.epoch != cur_epoch {
+                                    continue;
+                                }
+                                let old_eq = old_rec.get(&rspec.eq_col);
+                                let new_eq = updates.get(&rspec.eq_col).or(old_eq);
+                                let new_vals = built_vals
+                                    .get_or_insert_with(|| {
+                                        let mut v = Vec::with_capacity(rspec.columns.len());
+                                        for c in rspec.columns.iter() {
+                                            v.push(
+                                                updates
+                                                    .get(c)
+                                                    .or_else(|| old_rec.get(c))
+                                                    .cloned()
+                                                    .unwrap_or(AmorphicValue::Null),
+                                            );
+                                        }
+                                        std::sync::Arc::new(v)
+                                    })
+                                    .clone();
+                                match (old_eq, new_eq) {
+                                    (Some(AmorphicValue::Int(ok)), Some(AmorphicValue::Int(nk)))
+                                        if ok == nk =>
+                                    {
+                                        let mut sh_guard = self.eq_row_shards
+                                            [eq_row_shard_idx(*ok)]
+                                            .write()
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        let entries =
+                                            sh_guard.entry((rspec.spec_id, *ok)).or_default();
+                                        if let Some(slot) =
+                                            entries.iter_mut().find(|(rid, _)| *rid == id)
+                                        {
+                                            slot.1 = new_vals;
+                                        } else {
+                                            entries.push((id, new_vals));
+                                        }
+                                    }
+                                    _ => {
+                                        if let Some(AmorphicValue::Int(ok)) = old_eq {
+                                            let mut sh_guard = self.eq_row_shards
+                                                [eq_row_shard_idx(*ok)]
+                                                .write()
+                                                .unwrap_or_else(|p| p.into_inner());
+                                            if let Some(entries) =
+                                                sh_guard.get_mut(&(rspec.spec_id, *ok))
+                                            {
+                                                entries.retain(|(rid, _)| *rid != id);
+                                            }
+                                        }
+                                        match new_eq {
+                                            None | Some(AmorphicValue::Null) => {}
+                                            Some(AmorphicValue::Int(nk)) => {
+                                                let mut sh_guard = self.eq_row_shards
+                                                    [eq_row_shard_idx(*nk)]
+                                                    .write()
+                                                    .unwrap_or_else(|p| p.into_inner());
+                                                sh_guard
+                                                    .entry((rspec.spec_id, *nk))
+                                                    .or_default()
+                                                    .push((id, new_vals));
+                                            }
+                                            Some(_) => {
+                                                invalidate_row_specs
+                                                    .push((tbl.clone(), rspec.spec_id));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                     let _ = guard.apply_oltp_ram_update(id, updates);
                 }
                 PreparedRamOp::Delete(id) => {
-                    if let Some(ref mut idx) = agg_guard
+                    if (agg_guard.is_some() || row_meta_guard.is_some())
                         && let Some(old_rec) = guard.get(id)
                         && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
-                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
                     {
-                        for (eq_c, agg_c) in &specs {
-                            if let Some(AmorphicValue::Int(ek)) = old_rec.get(eq_c) {
-                                let av = if agg_c.is_empty() {
-                                    None
-                                } else {
-                                    old_rec.get(agg_c)
-                                };
-                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, -1, av);
+                        if let Some(ref mut idx) = agg_guard
+                            && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                        {
+                            for (eq_c, agg_c) in &specs {
+                                if let Some(AmorphicValue::Int(ek)) = old_rec.get(eq_c) {
+                                    let av = if agg_c.is_empty() {
+                                        None
+                                    } else {
+                                        old_rec.get(agg_c)
+                                    };
+                                    apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, -1, av);
+                                }
+                            }
+                        }
+                        if let Some(ref reg) = row_meta_guard
+                            && let Some(rspec_list) = reg.by_table.get(tbl)
+                        {
+                            for rspec in rspec_list {
+                                if rspec.epoch == cur_epoch
+                                    && let Some(AmorphicValue::Int(ok)) = old_rec.get(&rspec.eq_col)
+                                {
+                                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(*ok)]
+                                        .write()
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    if let Some(entries) = sh_guard.get_mut(&(rspec.spec_id, *ok)) {
+                                        entries.retain(|(rid, _)| *rid != id);
+                                    }
+                                }
                             }
                         }
                     }
@@ -539,6 +687,16 @@ impl AmorphicTableStorage {
             }
         }
         drop(agg_guard);
+        drop(row_meta_guard);
+        if !invalidate_row_specs.is_empty()
+            && let Ok(mut reg) = self.eq_row_meta.write()
+        {
+            for (tbl, sid) in invalidate_row_specs {
+                if let Some(list) = reg.by_table.get_mut(&tbl) {
+                    list.retain(|s| s.spec_id != sid);
+                }
+            }
+        }
         let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
         drop(guard);
 
@@ -580,8 +738,14 @@ impl AmorphicTableStorage {
         ) {
             return Ok(None);
         }
-        let store = self.store.read().map_err(lock_error)?;
-        let schema = self.cached_schema_with_store(&store, table)?;
+        let schema = if let Ok(sc) = self.schema_cache.read()
+            && let Some(hit) = sc.get(table)
+        {
+            hit.clone()
+        } else {
+            let store = self.store.read_columns().map_err(lock_error)?;
+            self.cached_schema_with_store(&store, table)?
+        };
         if !schema.columns.iter().any(|c| c == col) {
             return Ok(None);
         }
@@ -613,7 +777,34 @@ impl AmorphicTableStorage {
         } else if matches!(val, AstValue::Int(_)) {
             return Ok(None);
         }
-        let amorphic_val = ast_to_amorphic(coerced_val.as_ref().unwrap_or(val));
+
+        let eff_val = coerced_val.as_ref().unwrap_or(val);
+
+        // Lock-free 64-shard OLTP candidate lookup (`0` `self.store.read()` contention!)
+        if let AstValue::Int(eq_k) = *eff_val
+            && !self.store.has_cols_pending()
+        {
+            let cur_epoch = self.store.non_ram_epoch();
+            if let Some(spec) = self.active_eq_row_spec(table, col, cur_epoch)
+                && let Ok(shard) = self.eq_row_shards[eq_row_shard_idx(eq_k)].read()
+            {
+                let mut rows = Vec::new();
+                if let Some(entries) = shard.get(&(spec.spec_id, eq_k)) {
+                    rows.reserve(entries.len());
+                    for (rid, vals) in entries {
+                        let ast_vals: Vec<AstValue> =
+                            vals.iter().map(amorphic_to_ast).collect();
+                        rows.push((*rid, RowData::new((*spec.columns).clone(), ast_vals)));
+                    }
+                }
+                drop(shard);
+                return Ok(Some(rows));
+            }
+        }
+
+        let store = self.store.read().map_err(lock_error)?;
+        let cur_epoch = self.store.non_ram_epoch();
+        let amorphic_val = ast_to_amorphic(eff_val);
         let table_tag = AmorphicValue::String(table.to_string());
         let mut rows = Vec::new();
         store.for_each_record_equal(col, &amorphic_val, |r| {
@@ -622,6 +813,9 @@ impl AmorphicTableStorage {
             }
             true
         });
+        if matches!(eff_val, AstValue::Int(_)) && rows.len() <= 8 {
+            self.try_seed_eq_row_spec(&store, table, col, &schema, cur_epoch);
+        }
         Ok(Some(rows))
     }
 

@@ -1528,6 +1528,119 @@ fn eval_exact_decimal_function(
     }
 }
 
+/// Extract standalone integer literals from the value/predicate tail of simple OLTP SQL
+/// (`SELECT ... WHERE ...`, `UPDATE ... SET ...`, `INSERT ... VALUES ...`, `DELETE ... WHERE ...`)
+/// into a reusable `$1..$N` skeleton so Simple Query mode achieves a 100% thread-local AST cache hit rate.
+fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>)> {
+    let trimmed = sql.trim_start();
+    let b = trimmed.as_bytes();
+    if b.len() < 12 || b.len() > 512 {
+        return None;
+    }
+    for &ch in b {
+        if matches!(ch, b'\'' | b'"' | b'$' | b'.' | b';' | b'[' | b']' | b':') {
+            return None;
+        }
+    }
+    if crate::pgwire::contains_ascii_ci(b, b"--")
+        || crate::pgwire::contains_ascii_ci(b, b"/*")
+        || crate::pgwire::contains_ascii_ci(b, b"limit")
+        || crate::pgwire::contains_ascii_ci(b, b"offset")
+        || crate::pgwire::contains_ascii_ci(b, b"order")
+        || crate::pgwire::contains_ascii_ci(b, b"group")
+        || crate::pgwire::contains_ascii_ci(b, b"having")
+        || crate::pgwire::contains_ascii_ci(b, b"fetch")
+        || crate::pgwire::contains_ascii_ci(b, b"case")
+    {
+        return None;
+    }
+
+    let find_ci = |hay: &[u8], needle_lower: &[u8]| -> Option<usize> {
+        let n = needle_lower.len();
+        hay.windows(n)
+            .position(|w| w.iter().zip(needle_lower).all(|(&x, &y)| x.to_ascii_lowercase() == y))
+    };
+
+    let tail_start = if b[..7].eq_ignore_ascii_case(b"SELECT ")
+        || b[..7].eq_ignore_ascii_case(b"DELETE ")
+    {
+        find_ci(b, b" where ").map(|p| p + 7)?
+    } else if b[..7].eq_ignore_ascii_case(b"UPDATE ") {
+        find_ci(b, b" set ").map(|p| p + 5)?
+    } else if b[..7].eq_ignore_ascii_case(b"INSERT ") {
+        find_ci(b, b" values").map(|p| p + 7)?
+    } else {
+        return None;
+    };
+
+    let mut skel = String::with_capacity(trimmed.len() + 16);
+    skel.push_str(&trimmed[..tail_start]);
+    let mut args: Vec<serde_json::Value> = Vec::with_capacity(6);
+    let mut i = tail_start;
+
+    let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+
+    while i < b.len() {
+        // Check unary negative integer literal (e.g. `(-50)`, `, -50`, `= -50`)
+        if b[i] == b'-'
+            && i + 1 < b.len()
+            && b[i + 1].is_ascii_digit()
+            && args.len() < 16
+        {
+            let mut p = i;
+            while p > 0 && b[p - 1].is_ascii_whitespace() {
+                p -= 1;
+            }
+            let prev = if p > 0 { b[p - 1] } else { b'(' };
+            if matches!(prev, b'(' | b',' | b'=' | b'+' | b'-' | b'*' | b'/') {
+                let mut end = i + 2;
+                while end < b.len() && b[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end == b.len() || !is_ident_char(b[end]) {
+                    if let Ok(val) = trimmed[i..end].parse::<i64>() {
+                        args.push(serde_json::Value::Number(serde_json::Number::from(val)));
+                        let idx = args.len();
+                        skel.push('$');
+                        skel.push_str(&idx.to_string());
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if b[i].is_ascii_digit()
+            && (i == 0 || !is_ident_char(b[i - 1]))
+            && args.len() < 16
+        {
+            let mut end = i + 1;
+            while end < b.len() && b[end].is_ascii_digit() {
+                end += 1;
+            }
+            if end == b.len() || !is_ident_char(b[end]) {
+                if let Ok(val) = trimmed[i..end].parse::<i64>() {
+                    args.push(serde_json::Value::Number(serde_json::Number::from(val)));
+                    let idx = args.len();
+                    skel.push('$');
+                    skel.push_str(&idx.to_string());
+                    i = end;
+                    continue;
+                }
+            }
+        }
+
+        skel.push(b[i] as char);
+        i += 1;
+    }
+
+    if args.is_empty() {
+        None
+    } else {
+        Some((skel, args))
+    }
+}
+
 /// Thread-local bounded SQL AST cache (`<= 512` statements per worker thread) so
 /// repeated OLTP (`BEGIN`, `SELECT`, `UPDATE`, `INSERT`, `COMMIT`) and benchmark
 /// statements skip re-lexing and re-parsing.
@@ -2414,7 +2527,8 @@ impl SimpleQueryExecutor {
                     || b[..7].eq_ignore_ascii_case(b"UPDATE ")
                     || b[..7].eq_ignore_ascii_case(b"INSERT ")
                     || b[..7].eq_ignore_ascii_case(b"DELETE ")
-                    || b[..7].eq_ignore_ascii_case(b"CREATE ")))
+                    || (b[..7].eq_ignore_ascii_case(b"CREATE ")
+                        && !trimmed[7..].trim_start().starts_with('('))))
                 && !trimmed.contains('{') // SPARQL / CQL replication map
                 && !trimmed.contains('.') // CQL `ks.table`
                 && !crate::pgwire::contains_ascii_ci(b, b"keyspace")
@@ -2504,9 +2618,21 @@ impl SimpleQueryExecutor {
             }
         }
 
-        // Default: SQL parser (with per-thread AST cache)
+        // Default: SQL parser (with per-thread AST cache + Simple-Query integer skeletonizer)
         crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Parse);
-        match parse_sql_cached(&sql) {
+        let prebound_stmt = if request.args.is_empty() && is_plain_sql_lead {
+            try_extract_int_skeleton(&sql).and_then(|(skel, skel_args)| {
+                let skel_ast = parse_sql_cached(&skel).ok()?;
+                Self::bind_statement_params(&skel_ast, &skel_args)
+            })
+        } else {
+            None
+        };
+        let parsed_res = match prebound_stmt {
+            Some(bound) => Ok(bound),
+            None => parse_sql_cached(&sql),
+        };
+        match parsed_res {
             Ok(parsed_stmt) => {
                 // Fast-path AST parameter binding (`$1..$N`) without SQL string formatting
                 let stmt = if !request.args.is_empty() {

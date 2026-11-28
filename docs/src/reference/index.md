@@ -1,11 +1,11 @@
-# API, Query & 75-Tool MCP Reference (`v0.21.0`)
+# API, Query & 75-Tool MCP Reference (`v0.22.0`)
 
 ## 1. Query Languages (`docs/jouledb/QUERY-*.md`)
 - [SQL Subset (`SELECT`, Joins, `CSR-Leapfrog WCOJ`, `DBSP` `MATERIALIZED VIEW`, `USING rabitq`/`hnsw`, `WorldCommit` + `WORLD MOUNT NFS` / `WORLD EXEC` DDL/DML, Window Frames, `CUBE`, `WITH RECURSIVE`, `COPY`)](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-SQL.md)
 - [Cypher](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-CYPHER.md) · [Datalog](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-DATALOG.md) · [SPARQL](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-SPARQL.md) · [Gremlin](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-GREMLIN.md) · [CQL](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-CQL.md) · [GraphQL](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-GRAPHQL.md)
 - [Time-Series, `SigQL` & Causal `ASOF`](https://github.com/openIE-dev/jouledb/blob/main/docs/jouledb/QUERY-TIMESERIES.md) · [TLV Framing & WAL `PITR`](../pitr-and-abi.md)
 
-## 2. Primary HTTP & Wire Endpoints (`v0.21.0`)
+## 2. Primary HTTP & Wire Endpoints (`v0.22.0`)
 - **`WorldCommit` & Zero-Daemon `NFSv3` / `WebDAV` / `WORLD EXEC` Mounts:** `GET|POST /api/v1/worlds`, `POST /api/v1/worlds/nfs/start`, `GET /api/v1/worlds/mounts`, `POST /api/v1/worlds/{name}/{commit|merge|undo|abort|capabilities|outbox|vfs|exec}`, `GET /api/v1/worlds/{name}/diff`, `RFC 4918 WebDAV` on `/dav/worlds/{name}/{*path}`, single-port loopback `NFSv3` (`RFC 1813`), plus 7 SQL system tables (`sys_world_commits`, `sys_world_vfs`, `sys_world_oplog`, `sys_world_conflicts`, `sys_world_capabilities`, `sys_world_outbox`, `sys_world_mounts`)
 - **Core SQL, KV & CoW Branching:** `POST /api/v1/query`, `GET|POST|DELETE /api/v1/keys/{key}`, `GET|POST /api/v1/branches`, `POST /api/v1/branches/{name}/merge`
 - **Amorphous Continuum & MorphRules:** `POST /api/v1/amorphic/unsilo_morph`, `POST /api/v1/amorphic/morph_rules_and_lens`, `POST /api/v1/amorphic/stream_corpus_scale`

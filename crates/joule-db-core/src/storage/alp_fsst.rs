@@ -207,29 +207,40 @@ impl AlpCodec {
 
         let mut out = Vec::with_capacity(count);
         let mut pos = 18usize;
-        for _ in 0..count {
-            let delta: u64 = match width {
-                1 => bytes[pos] as u64,
-                2 => {
-                    let mut b = [0u8; 2];
-                    b.copy_from_slice(&bytes[pos..pos + 2]);
-                    u16::from_le_bytes(b) as u64
+        let data_bytes = &bytes[pos..pos + count * width];
+        let inv_check_base = min_int as i128;
+        match width {
+            1 => {
+                for &b in data_bytes {
+                    let val_int = (inv_check_base + (b as i128)) as i64;
+                    out.push((val_int as f64) / scale);
                 }
-                4 => {
-                    let mut b = [0u8; 4];
-                    b.copy_from_slice(&bytes[pos..pos + 4]);
-                    u32::from_le_bytes(b) as u64
+            }
+            2 => {
+                for ch in data_bytes.chunks_exact(2) {
+                    let d = u16::from_le_bytes([ch[0], ch[1]]) as i128;
+                    let val_int = (inv_check_base + d) as i64;
+                    out.push((val_int as f64) / scale);
                 }
-                _ => {
-                    let mut b = [0u8; 8];
-                    b.copy_from_slice(&bytes[pos..pos + 8]);
-                    u64::from_le_bytes(b)
+            }
+            4 => {
+                for ch in data_bytes.chunks_exact(4) {
+                    let d = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as i128;
+                    let val_int = (inv_check_base + d) as i64;
+                    out.push((val_int as f64) / scale);
                 }
-            };
-            pos += width;
-            let val_int = (min_int as i128 + delta as i128) as i64;
-            out.push((val_int as f64) / scale);
+            }
+            _ => {
+                for ch in data_bytes.chunks_exact(8) {
+                    let d = u64::from_le_bytes([
+                        ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
+                    ]) as i128;
+                    let val_int = (inv_check_base + d) as i64;
+                    out.push((val_int as f64) / scale);
+                }
+            }
         }
+        pos += count * width;
 
         if has_crumbs {
             for (i, slot) in out.iter_mut().enumerate() {

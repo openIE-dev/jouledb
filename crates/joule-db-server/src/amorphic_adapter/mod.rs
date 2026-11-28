@@ -826,6 +826,33 @@ impl CachedTableSchema {
     }
 }
 
+pub(crate) const EQ_ROW_SHARDS: usize = 64;
+
+#[inline]
+pub(crate) fn eq_row_shard_idx(k: i64) -> usize {
+    (((k as u64).wrapping_mul(0x517c_c1b7_2722_0a95)) >> 58) as usize
+}
+
+#[derive(Clone)]
+pub(crate) struct EqRowSpec {
+    pub spec_id: u32,
+    pub table: String,
+    pub eq_col: String,
+    pub columns: std::sync::Arc<Vec<String>>,
+    pub epoch: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct EqRowRegistry {
+    pub next_spec_id: u32,
+    pub by_table: HashMap<String, Vec<EqRowSpec>>,
+}
+
+pub(crate) type EqRowShardMap = rustc_hash::FxHashMap<
+    (u32, i64),
+    Vec<(RecordId, std::sync::Arc<Vec<AmorphicValue>>)>,
+>;
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EqIntBucketAgg {
     pub epoch: u64,
@@ -852,6 +879,12 @@ pub struct AmorphicTableStorage {
     pub(crate) has_eq_agg_cache: std::sync::atomic::AtomicBool,
     /// Exact algebraic `O(1)` equality-aggregate cache (`COUNT(*)`, `COUNT(c)`, `SUM(c)`, `AVG(c)`).
     pub(crate) eq_agg_cache: std::sync::RwLock<EqIntAggIndex>,
+    /// Fast flag set once at least one 64-shard integer equality row index is seeded.
+    pub(crate) has_eq_row_cache: std::sync::atomic::AtomicBool,
+    /// Metadata registry for 64-shard lock-free OLTP point-equality row indexes (`WHERE col = int_val`).
+    pub(crate) eq_row_meta: std::sync::RwLock<EqRowRegistry>,
+    /// 64-way sharded `(spec_id, int_key) -> [(RecordId, Arc<Vec<AmorphicValue>>)]` OLTP hot-row index.
+    pub(crate) eq_row_shards: Box<[std::sync::RwLock<EqRowShardMap>; EQ_ROW_SHARDS]>,
     /// Atomic count of active SQL triggers (zero-lock OLTP fast-path when `0`).
     pub(crate) trigger_count: std::sync::atomic::AtomicUsize,
     /// Atomic count of active fulltext indexes (zero-lock OLTP fast-path when `0`).
@@ -912,6 +945,11 @@ impl AmorphicTableStorage {
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
             eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
+            has_eq_row_cache: std::sync::atomic::AtomicBool::new(false),
+            eq_row_meta: std::sync::RwLock::new(EqRowRegistry::default()),
+            eq_row_shards: Box::new(std::array::from_fn(|_| {
+                std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+            })),
             trigger_count: std::sync::atomic::AtomicUsize::new(init_triggers),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(init_fts),
             view_count: std::sync::atomic::AtomicUsize::new(init_views),
@@ -930,6 +968,11 @@ impl AmorphicTableStorage {
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
             eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
+            has_eq_row_cache: std::sync::atomic::AtomicBool::new(false),
+            eq_row_meta: std::sync::RwLock::new(EqRowRegistry::default()),
+            eq_row_shards: Box::new(std::array::from_fn(|_| {
+                std::sync::RwLock::new(rustc_hash::FxHashMap::default())
+            })),
             trigger_count: std::sync::atomic::AtomicUsize::new(0),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(0),
             view_count: std::sync::atomic::AtomicUsize::new(0),
@@ -937,6 +980,145 @@ impl AmorphicTableStorage {
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Lookup an active 64-shard integer equality row spec (`epoch == cur_epoch`) without touching `store`.
+    #[inline]
+    pub(crate) fn active_eq_row_spec(
+        &self,
+        table: &str,
+        eq_col: &str,
+        cur_epoch: u64,
+    ) -> Option<EqRowSpec> {
+        if !self
+            .has_eq_row_cache
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return None;
+        }
+        let reg = self.eq_row_meta.read().ok()?;
+        reg.by_table
+            .get(table)?
+            .iter()
+            .find(|s| s.eq_col == eq_col && s.epoch == cur_epoch)
+            .cloned()
+    }
+
+    /// Seed a 64-shard integer equality row index for `(table, eq_col)` while holding `store` read lock.
+    /// Skips tables larger than `250,000` rows or non-selective columns (`> 32` rows per key).
+    pub(crate) fn try_seed_eq_row_spec(
+        &self,
+        store: &DurableAmorphicStore,
+        table: &str,
+        eq_col: &str,
+        schema: &CachedTableSchema,
+        cur_epoch: u64,
+    ) {
+        const MAX_SEED_ROWS: usize = 250_000;
+        const MAX_BUCKET_FANOUT: usize = 32;
+
+        if let Ok(reg) = self.eq_row_meta.read()
+            && let Some(specs) = reg.by_table.get(table)
+        {
+            if specs.iter().any(|s| s.eq_col == eq_col && s.epoch == cur_epoch) {
+                return;
+            }
+            if specs.iter().filter(|s| s.epoch == cur_epoch).count() >= 2 {
+                return;
+            }
+        }
+
+        let table_tag = AmorphicValue::String(table.to_string());
+        let mut raw_rows: Vec<(i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>)> = Vec::new();
+        let mut aborted = false;
+        let cols = &schema.columns;
+
+        store.for_each_record_equal(TABLE_FIELD, &table_tag, |r| {
+            if raw_rows.len() >= MAX_SEED_ROWS {
+                aborted = true;
+                return false;
+            }
+            match r.get(eq_col) {
+                None | Some(AmorphicValue::Null) => true,
+                Some(AmorphicValue::Int(k)) => {
+                    let mut vals = Vec::with_capacity(cols.len());
+                    for c in cols.iter() {
+                        vals.push(r.get(c).cloned().unwrap_or(AmorphicValue::Null));
+                    }
+                    raw_rows.push((*k, r.id, std::sync::Arc::new(vals)));
+                    true
+                }
+                _ => {
+                    aborted = true;
+                    false
+                }
+            }
+        });
+        if aborted {
+            return;
+        }
+
+        let mut reg = match self.eq_row_meta.write() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if let Some(specs) = reg.by_table.get(table) {
+            if specs.iter().any(|s| s.eq_col == eq_col && s.epoch == cur_epoch) {
+                return;
+            }
+            if specs.iter().filter(|s| s.epoch == cur_epoch).count() >= 2 {
+                return;
+            }
+        }
+
+        reg.next_spec_id = reg.next_spec_id.wrapping_add(1).max(1);
+        let spec_id = reg.next_spec_id;
+
+        let mut staged: Vec<EqRowShardMap> = (0..EQ_ROW_SHARDS)
+            .map(|_| rustc_hash::FxHashMap::default())
+            .collect();
+        for (k, rid, vals) in raw_rows {
+            let sh = eq_row_shard_idx(k);
+            let bucket = staged[sh].entry((spec_id, k)).or_default();
+            if bucket.len() >= MAX_BUCKET_FANOUT {
+                return;
+            }
+            bucket.push((rid, vals));
+        }
+
+        // Purge any obsolete spec entries for `(table, eq_col)` from metadata before publishing `spec_id`
+        let old_spec_ids: Vec<u32> = reg
+            .by_table
+            .get(table)
+            .map(|v| {
+                v.iter()
+                    .filter(|s| s.eq_col == eq_col || s.epoch != cur_epoch)
+                    .map(|s| s.spec_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for (sh, local_map) in staged.into_iter().enumerate() {
+            let mut shard_guard = self.eq_row_shards[sh]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if !old_spec_ids.is_empty() {
+                shard_guard.retain(|(sid, _), _| !old_spec_ids.contains(sid));
+            }
+            shard_guard.extend(local_map);
+        }
+
+        let entry_vec = reg.by_table.entry(table.to_string()).or_default();
+        entry_vec.retain(|s| s.eq_col != eq_col && s.epoch == cur_epoch);
+        entry_vec.push(EqRowSpec {
+            spec_id,
+            table: table.to_string(),
+            eq_col: eq_col.to_string(),
+            columns: schema.columns.clone(),
+            epoch: cur_epoch,
+        });
+        self.has_eq_row_cache
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[inline]
@@ -1515,7 +1697,68 @@ impl AmorphicTableStorage {
         if saw_col {
             let off = query.offset.unwrap_or(0);
             let sql_lim = query.limit;
+
+            // Lock-free 64-shard OLTP point-read fast-path (`0` `self.store.read()` contention!)
+            if let AstValue::Int(eq_k) = eq_val
+                && !self.store.has_cols_pending()
+            {
+                let cur_epoch = self.store.non_ram_epoch();
+                if let Some(spec) = self.active_eq_row_spec(table, &eq_col, cur_epoch) {
+                    let mut proj_idxs = Vec::with_capacity(proj_cols.len());
+                    let mut all_mapped = true;
+                    for (src_c, _) in &proj_cols {
+                        if let Some(ci) = spec.columns.iter().position(|c| c == src_c) {
+                            proj_idxs.push(ci);
+                        } else {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                    if all_mapped
+                        && let Ok(shard) = self.eq_row_shards[eq_row_shard_idx(eq_k)].read()
+                    {
+                        let mut rows = Vec::new();
+                        let mut skipped = 0usize;
+                        let mut truncated = false;
+                        if let Some(entries) = shard.get(&(spec.spec_id, eq_k)) {
+                            for (_, vals) in entries {
+                                if skipped < off {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                if let Some(lim) = sql_lim
+                                    && rows.len() >= lim
+                                {
+                                    break;
+                                }
+                                if sql_lim.is_none()
+                                    && let Some(rlim) = request_limit
+                                    && rows.len() >= rlim
+                                {
+                                    truncated = true;
+                                    break;
+                                }
+                                let mut row = Vec::with_capacity(proj_idxs.len());
+                                for &ci in &proj_idxs {
+                                    let jv = vals
+                                        .get(ci)
+                                        .map(conversions::amorphic_value_to_json)
+                                        .unwrap_or(serde_json::Value::Null);
+                                    row.push(jv);
+                                }
+                                rows.push(row);
+                            }
+                        }
+                        drop(shard);
+                        let out_names: Vec<String> =
+                            proj_cols.iter().map(|(_, o)| o.clone()).collect();
+                        return Some((out_names, rows, truncated));
+                    }
+                }
+            }
+
             let store = self.store.read().ok()?;
+            let cur_epoch = self.store.non_ram_epoch();
             let mut rows = Vec::with_capacity(sql_lim.unwrap_or(8).min(64));
             let mut skipped = 0usize;
             let mut matched_total = 0usize;
@@ -1559,6 +1802,9 @@ impl AmorphicTableStorage {
             });
             if exceeded_unbounded {
                 return None;
+            }
+            if matches!(eq_val, AstValue::Int(_)) && sql_lim.is_none() && matched_total <= 8 {
+                self.try_seed_eq_row_spec(&store, table, &eq_col, &schema, cur_epoch);
             }
             let out_names: Vec<String> = proj_cols.iter().map(|(_, o)| o.clone()).collect();
             Some((out_names, rows, truncated))

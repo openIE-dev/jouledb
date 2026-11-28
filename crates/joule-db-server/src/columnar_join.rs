@@ -353,18 +353,63 @@ impl ColRel {
                         }
                     }
                 }
-                // 2. Stage 1: load ONLY filter columns first!
-                let mut fcols_set = HashSet::new();
-                for lf in filters {
-                    lf.collect_cols(self, &mut fcols_set);
-                }
-                let fcols_vec: Vec<String> = fcols_set.into_iter().collect();
-                let fcols_refs: Vec<&str> = fcols_vec.iter().map(String::as_str).collect();
-                let mut tc = dt.load_segment_columns(seg_idx, &fcols_refs).ok()?;
-                let sel = filter_segment_rows(&tc, filters)?;
-                if sel.is_empty() {
-                    return Some(None);
-                }
+                // 2. Stage 1a: if `filters` mixes pure-integer semi-joins (`KeyIn` / `NeqExists`) with
+                // string/float `Expr`/`CorrScalar` predicates (`Q21`, `Q09`, `Q05`, `Q07`, `Q08`, `Q03`, `Q12`),
+                // evaluate the integer semi-joins FIRST so eliminated segments/rows never `pread` or decode
+                // full `.jcol` `Text` dictionaries!
+                let has_int_lf = filters
+                    .iter()
+                    .any(|f| matches!(f, LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. }));
+                let has_rest_lf = filters.iter().any(|f| {
+                    !matches!(f, LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. })
+                });
+                let (mut tc, sel) = if has_int_lf && has_rest_lf {
+                    let mut int_lfs: Vec<LocalFilter> = Vec::new();
+                    let mut rest_lfs: Vec<LocalFilter> = Vec::new();
+                    let mut int_cols = HashSet::new();
+                    let mut rest_cols = HashSet::new();
+                    for lf in filters {
+                        if matches!(
+                            lf,
+                            LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. }
+                        ) {
+                            lf.collect_cols(self, &mut int_cols);
+                            int_lfs.push(lf.clone());
+                        } else {
+                            lf.collect_cols(self, &mut rest_cols);
+                            rest_lfs.push(lf.clone());
+                        }
+                    }
+                    let int_vec: Vec<String> = int_cols.into_iter().collect();
+                    let int_refs: Vec<&str> = int_vec.iter().map(String::as_str).collect();
+                    let mut tc = dt.load_segment_columns(seg_idx, &int_refs).ok()?;
+                    let sel_1a = filter_segment_rows(&tc, &int_lfs)?;
+                    if sel_1a.is_empty() {
+                        return Some(None);
+                    }
+                    let rest_vec: Vec<String> = rest_cols.into_iter().collect();
+                    let rest_refs: Vec<&str> = rest_vec.iter().map(String::as_str).collect();
+                    dt.load_columns_into_selected(seg_idx, &rest_refs, Some(&sel_1a), &mut tc)
+                        .ok()?;
+                    let sel_1b = filter_segment_rows_subset(&tc, &rest_lfs, Some(&sel_1a))?;
+                    if sel_1b.is_empty() {
+                        return Some(None);
+                    }
+                    (tc, sel_1b)
+                } else {
+                    let mut fcols_set = HashSet::new();
+                    for lf in filters {
+                        lf.collect_cols(self, &mut fcols_set);
+                    }
+                    let fcols_vec: Vec<String> = fcols_set.into_iter().collect();
+                    let fcols_refs: Vec<&str> = fcols_vec.iter().map(String::as_str).collect();
+                    let tc = dt.load_segment_columns(seg_idx, &fcols_refs).ok()?;
+                    let sel = filter_segment_rows(&tc, filters)?;
+                    if sel.is_empty() {
+                        return Some(None);
+                    }
+                    (tc, sel)
+                };
                 // 3. Stage 2: sparsely load remaining payload columns only for surviving `sel` rows!
                 dt.load_columns_into_selected(seg_idx, payload_cols, Some(&sel), &mut tc)
                     .ok()?;
@@ -2354,9 +2399,20 @@ impl SegExpr {
 /// Evaluate a list of `LocalFilter`s over a single loaded `TableColumns` segment, returning
 /// matching row indices `0..tc.len` (evaluating cheap `KeyIn` / `DictBitset` filters first!).
 fn filter_segment_rows(tc: &TableColumns, filters: &[LocalFilter]) -> Option<Vec<u32>> {
+    filter_segment_rows_subset(tc, filters, None)
+}
+
+fn filter_segment_rows_subset(
+    tc: &TableColumns,
+    filters: &[LocalFilter],
+    subset: Option<&[u32]>,
+) -> Option<Vec<u32>> {
     let n = tc.len;
     if filters.is_empty() {
-        return Some((0..n as u32).collect());
+        return Some(match subset {
+            Some(s) => s.to_vec(),
+            None => (0..n as u32).collect(),
+        });
     }
     let col_slice: Vec<(&str, &Col)> = tc.cols.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let find_ci = |cn: &str| -> Option<usize> {
@@ -2457,8 +2513,7 @@ fn filter_segment_rows(tc: &TableColumns, filters: &[LocalFilter]) -> Option<Vec
         }
     }
 
-    let mut out = Vec::new();
-    'row_loop: for i in 0..n {
+    let mut eval_row_ok = |i: usize| -> bool {
         for cf in &compiled {
             let ok = match cf {
                 CompiledLF::KeyIn { ci, set, negated } => {
@@ -2489,13 +2544,13 @@ fn filter_segment_rows(tc: &TableColumns, filters: &[LocalFilter]) -> Option<Vec
                 },
                 CompiledLF::Corr1 { k_ci, lhs, op, map } => {
                     let Some(lv) = lhs.eval(&col_slice, i).as_f64() else {
-                        continue 'row_loop;
+                        return false;
                     };
                     let BVal::Int(k) = read_col_bval(col_slice[*k_ci].1, i) else {
-                        continue 'row_loop;
+                        return false;
                     };
                     let Some(&rv) = map.get(&k) else {
-                        continue 'row_loop;
+                        return false;
                     };
                     eval_float_cmp(lv, *op, rv)
                 }
@@ -2507,28 +2562,46 @@ fn filter_segment_rows(tc: &TableColumns, filters: &[LocalFilter]) -> Option<Vec
                     map,
                 } => {
                     let Some(lv) = lhs.eval(&col_slice, i).as_f64() else {
-                        continue 'row_loop;
+                        return false;
                     };
                     let (BVal::Int(k1), BVal::Int(k2)) = (
                         read_col_bval(col_slice[*k1_ci].1, i),
                         read_col_bval(col_slice[*k2_ci].1, i),
                     ) else {
-                        continue 'row_loop;
+                        return false;
                     };
                     let Some(&rv) = map.get(&(k1, k2)) else {
-                        continue 'row_loop;
+                        return false;
                     };
                     eval_float_cmp(lv, *op, rv)
                 }
                 CompiledLF::Expr(se) => matches!(se.eval(&col_slice, i), BVal::Bool(true)),
             };
             if !ok {
-                continue 'row_loop;
+                return false;
             }
         }
-        out.push(i as u32);
+        true
+    };
+
+    if let Some(sub) = subset {
+        let mut out = Vec::with_capacity(sub.len());
+        for &r_u32 in sub {
+            let i = r_u32 as usize;
+            if i < n && eval_row_ok(i) {
+                out.push(r_u32);
+            }
+        }
+        Some(out)
+    } else {
+        let mut out = Vec::new();
+        for i in 0..n {
+            if eval_row_ok(i) {
+                out.push(i as u32);
+            }
+        }
+        Some(out)
     }
-    Some(out)
 }
 
 /// Compact columnar storage for a materialized/folded dimension branch (`0` `serde_json::Value`!).
@@ -4479,15 +4552,28 @@ fn try_decorrelate_fused_neq_exists_pair(
                     let mut tag_b = vec![0u8; span];
                     let mut val_b = vec![0i64; span];
 
-                    let update_flat = |row: usize, tags: &mut [u8], vals: &mut [i64]| {
+                    // Pre-filter segment rows against `cand_bits` in ONE integer pass (`~4%` of rows
+                    // in `Q21`!) so `pa` and `pb.inner_filters` (`l3.l_receiptdate > l3.l_commitdate`)
+                    // never evaluate string predicates on the `96%` of rows outside `cand_bits`!
+                    let mut cand_rows: Vec<u32> = Vec::with_capacity(cand_indices.len() * 4);
+                    for row in 0..tc.len {
                         if let BVal::Int(k) = read_col_bval(kc, row)
                             && k >= lo
                             && k <= hi
                         {
                             let idx = (k - lo) as usize;
-                            if (cand_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
-                                return;
+                            if (cand_bits[idx >> 6] & (1u64 << (idx & 63))) != 0 {
+                                cand_rows.push(row as u32);
                             }
+                        }
+                    }
+                    if cand_rows.is_empty() {
+                        return pair;
+                    }
+
+                    let update_flat_unchecked = |row: usize, tags: &mut [u8], vals: &mut [i64]| {
+                        if let BVal::Int(k) = read_col_bval(kc, row) {
+                            let idx = (k - lo) as usize;
                             let t = tags[idx];
                             if t == 2 {
                                 return;
@@ -4504,30 +4590,34 @@ fn try_decorrelate_fused_neq_exists_pair(
                     };
 
                     if pa.inner_filters.is_empty() {
-                        for row in 0..tc.len {
-                            update_flat(row, &mut tag_a, &mut val_a);
+                        for &r in &cand_rows {
+                            update_flat_unchecked(r as usize, &mut tag_a, &mut val_a);
                         }
                     } else {
-                        let Some(fa) = filter_segment_rows(tc, &pa.inner_filters) else {
+                        let Some(fa) =
+                            filter_segment_rows_subset(tc, &pa.inner_filters, Some(&cand_rows))
+                        else {
                             any_err.store(true, std::sync::atomic::Ordering::Relaxed);
                             return pair;
                         };
                         for &r in &fa {
-                            update_flat(r as usize, &mut tag_a, &mut val_a);
+                            update_flat_unchecked(r as usize, &mut tag_a, &mut val_a);
                         }
                     }
 
                     if pb.inner_filters.is_empty() {
-                        for row in 0..tc.len {
-                            update_flat(row, &mut tag_b, &mut val_b);
+                        for &r in &cand_rows {
+                            update_flat_unchecked(r as usize, &mut tag_b, &mut val_b);
                         }
                     } else {
-                        let Some(fb) = filter_segment_rows(tc, &pb.inner_filters) else {
+                        let Some(fb) =
+                            filter_segment_rows_subset(tc, &pb.inner_filters, Some(&cand_rows))
+                        else {
                             any_err.store(true, std::sync::atomic::Ordering::Relaxed);
                             return pair;
                         };
                         for &r in &fb {
-                            update_flat(r as usize, &mut tag_b, &mut val_b);
+                            update_flat_unchecked(r as usize, &mut tag_b, &mut val_b);
                         }
                     }
 
@@ -6925,6 +7015,311 @@ fn try_compile_flat_agg_plan<'a>(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JoinFlatNumOp {
+    Nop,
+    ProbeF64(usize),
+    ProbeI64(usize),
+    BranchF64(u8, usize),
+    BranchI64(u8, usize),
+    ConstBits(u64),
+    Neg,
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JoinFlatNumProg {
+    ops: [JoinFlatNumOp; 16],
+    len: u8,
+    has_float: bool,
+}
+
+impl JoinFlatNumProg {
+    fn compile<'a>(
+        je: &JoinExpr,
+        slot_srcs: &[SlotSource],
+        pcols: &[&'a Col],
+        branches: &'a [BuiltBranch],
+        pf64: &mut Vec<&'a [f64]>,
+        pi64: &mut Vec<&'a Ints>,
+        bf64: &mut Vec<&'a [f64]>,
+        bi64: &mut Vec<&'a Ints>,
+    ) -> Option<Self> {
+        let mut prog = Self {
+            ops: [JoinFlatNumOp::Nop; 16],
+            len: 0,
+            has_float: false,
+        };
+        Self::emit(
+            je, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, &mut prog,
+        )?;
+        Some(prog)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit<'a>(
+        je: &JoinExpr,
+        slot_srcs: &[SlotSource],
+        pcols: &[&'a Col],
+        branches: &'a [BuiltBranch],
+        pf64: &mut Vec<&'a [f64]>,
+        pi64: &mut Vec<&'a Ints>,
+        bf64: &mut Vec<&'a [f64]>,
+        bi64: &mut Vec<&'a Ints>,
+        prog: &mut Self,
+    ) -> Option<()> {
+        let push = |p: &mut Self, op: JoinFlatNumOp| -> Option<()> {
+            let idx = p.len as usize;
+            if idx >= p.ops.len() {
+                return None;
+            }
+            p.ops[idx] = op;
+            p.len += 1;
+            Some(())
+        };
+        match je {
+            JoinExpr::LitInt(i) => push(prog, JoinFlatNumOp::ConstBits((*i as f64).to_bits())),
+            JoinExpr::LitFloat(f) => {
+                prog.has_float = true;
+                push(prog, JoinFlatNumOp::ConstBits(f.to_bits()))
+            }
+            JoinExpr::Slot(si) => match *slot_srcs.get(*si)? {
+                SlotSource::Probe(pci) => match *pcols.get(pci)? {
+                    Col::Float(vals, nulls) if nulls.is_empty() => {
+                        prog.has_float = true;
+                        let ptr = vals.as_ptr();
+                        let pos = pf64.iter().position(|s| s.as_ptr() == ptr).unwrap_or_else(|| {
+                            let p = pf64.len();
+                            pf64.push(vals.as_slice());
+                            p
+                        });
+                        push(prog, JoinFlatNumOp::ProbeF64(pos))
+                    }
+                    Col::Int(ints, nulls) if nulls.is_empty() => {
+                        let ptr = ints as *const Ints;
+                        let pos = pi64
+                            .iter()
+                            .position(|x| std::ptr::eq(*x, ptr))
+                            .unwrap_or_else(|| {
+                                let p = pi64.len();
+                                pi64.push(ints);
+                                p
+                            });
+                        push(prog, JoinFlatNumOp::ProbeI64(pos))
+                    }
+                    _ => None,
+                },
+                SlotSource::Branch(bi, ci) => {
+                    if bi > u8::MAX as usize {
+                        return None;
+                    }
+                    let col = &branches.get(bi)?.cols.get(ci)?.data;
+                    match col {
+                        Col::Float(vals, nulls) if nulls.is_empty() => {
+                            prog.has_float = true;
+                            let ptr = vals.as_ptr();
+                            let pos =
+                                bf64.iter().position(|s| s.as_ptr() == ptr).unwrap_or_else(|| {
+                                    let p = bf64.len();
+                                    bf64.push(vals.as_slice());
+                                    p
+                                });
+                            push(prog, JoinFlatNumOp::BranchF64(bi as u8, pos))
+                        }
+                        Col::Int(ints, nulls) if nulls.is_empty() => {
+                            let ptr = ints as *const Ints;
+                            let pos = bi64
+                                .iter()
+                                .position(|x| std::ptr::eq(*x, ptr))
+                                .unwrap_or_else(|| {
+                                    let p = bi64.len();
+                                    bi64.push(ints);
+                                    p
+                                });
+                            push(prog, JoinFlatNumOp::BranchI64(bi as u8, pos))
+                        }
+                        _ => None,
+                    }
+                }
+            },
+            JoinExpr::Neg(x) => {
+                Self::emit(
+                    x, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                )?;
+                push(prog, JoinFlatNumOp::Neg)
+            }
+            JoinExpr::Arith(l, op @ (Operator::Add | Operator::Sub | Operator::Mul), r) => {
+                Self::emit(
+                    l, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                )?;
+                Self::emit(
+                    r, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                )?;
+                push(
+                    prog,
+                    match op {
+                        Operator::Add => JoinFlatNumOp::Add,
+                        Operator::Sub => JoinFlatNumOp::Sub,
+                        _ => JoinFlatNumOp::Mul,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_join_row(
+        &self,
+        pf64: &[&[f64]],
+        pi64: &[&Ints],
+        bf64: &[&[f64]],
+        bi64: &[&Ints],
+        r_idx: usize,
+        chosen_b: &[usize],
+    ) -> f64 {
+        let mut stk = [0.0f64; 16];
+        let mut sp = 0usize;
+        for i in 0..(self.len as usize) {
+            match self.ops[i] {
+                JoinFlatNumOp::Nop => {}
+                JoinFlatNumOp::ProbeF64(c) => {
+                    stk[sp] = pf64[c][r_idx];
+                    sp += 1;
+                }
+                JoinFlatNumOp::ProbeI64(c) => {
+                    stk[sp] = pi64[c].at(r_idx) as f64;
+                    sp += 1;
+                }
+                JoinFlatNumOp::BranchF64(bi, c) => {
+                    stk[sp] = bf64[c][chosen_b[bi as usize]];
+                    sp += 1;
+                }
+                JoinFlatNumOp::BranchI64(bi, c) => {
+                    stk[sp] = bi64[c].at(chosen_b[bi as usize]) as f64;
+                    sp += 1;
+                }
+                JoinFlatNumOp::ConstBits(bits) => {
+                    stk[sp] = f64::from_bits(bits);
+                    sp += 1;
+                }
+                JoinFlatNumOp::Neg => {
+                    stk[sp - 1] = -stk[sp - 1];
+                }
+                JoinFlatNumOp::Add => {
+                    sp -= 1;
+                    stk[sp - 1] += stk[sp];
+                }
+                JoinFlatNumOp::Sub => {
+                    sp -= 1;
+                    stk[sp - 1] -= stk[sp];
+                }
+                JoinFlatNumOp::Mul => {
+                    sp -= 1;
+                    stk[sp - 1] *= stk[sp];
+                }
+            }
+        }
+        stk[0]
+    }
+}
+
+struct CompiledJoinFlatAggPlan<'a> {
+    pf64: Vec<&'a [f64]>,
+    pi64: Vec<&'a Ints>,
+    bf64: Vec<&'a [f64]>,
+    bi64: Vec<&'a Ints>,
+    progs: Vec<Option<JoinFlatNumProg>>,
+}
+
+fn try_compile_join_flat_aggs<'a>(
+    agg_specs: &[AggSpec],
+    slot_srcs: &[SlotSource],
+    pcols: &[&'a Col],
+    branches: &'a [BuiltBranch],
+) -> Option<CompiledJoinFlatAggPlan<'a>> {
+    if agg_specs.is_empty() || agg_specs.len() > 8 {
+        return None;
+    }
+    let mut pf64 = Vec::new();
+    let mut pi64 = Vec::new();
+    let mut bf64 = Vec::new();
+    let mut bi64 = Vec::new();
+    let mut progs = Vec::with_capacity(agg_specs.len());
+    for spec in agg_specs {
+        match spec.op {
+            AggOp::CountStar => progs.push(None),
+            AggOp::Count => {
+                let je = spec.arg.as_ref()?;
+                let _ = JoinFlatNumProg::compile(
+                    je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
+                )?;
+                progs.push(None);
+            }
+            AggOp::Sum | AggOp::Avg => {
+                let je = spec.arg.as_ref()?;
+                let p = JoinFlatNumProg::compile(
+                    je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
+                )?;
+                if matches!(spec.op, AggOp::Sum) && !p.has_float {
+                    return None;
+                }
+                progs.push(Some(p));
+            }
+            _ => return None,
+        }
+    }
+    Some(CompiledJoinFlatAggPlan {
+        pf64,
+        pi64,
+        bf64,
+        bi64,
+        progs,
+    })
+}
+
+/// Non-recursive flat dimension probe when every Snowflake branch is `1:1`/`N:1` unique (`Q05`, `Q07`, `Q08`, `Q09`, `Q12`, `Q21`).
+#[inline(always)]
+fn probe_unique_branches_flat(
+    probe_row: usize,
+    pcols: &[&Col],
+    branches: &[BuiltBranch],
+    branch_probe_key_idxs: &[Vec<usize>],
+    chosen_b: &mut [usize],
+) -> bool {
+    for (bi, b) in branches.iter().enumerate() {
+        let kidxs = &branch_probe_key_idxs[bi];
+        if kidxs.len() == 1 {
+            let BVal::Int(k) = read_col_bval(pcols[kidxs[0]], probe_row) else {
+                return false;
+            };
+            let Some(b_row) = b.probe_single_1(k) else {
+                return false;
+            };
+            chosen_b[bi] = b_row as usize;
+        } else if kidxs.len() == 2 {
+            let (BVal::Int(k1), BVal::Int(k2)) = (
+                read_col_bval(pcols[kidxs[0]], probe_row),
+                read_col_bval(pcols[kidxs[1]], probe_row),
+            ) else {
+                return false;
+            };
+            let BranchLookup::HashUnique2(ref m) = b.lookup else {
+                return false;
+            };
+            let Some(&b_row) = m.get(&(k1, k2)) else {
+                return false;
+            };
+            chosen_b[bi] = b_row as usize;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn post_agg_uses_any_group(pe: &PostAggExpr) -> bool {
     match pe {
         PostAggExpr::Group(_) => true,
@@ -9319,6 +9714,50 @@ fn exec_bushy_plan(
                     FloatBits(u64),
                     StrId(u32),
                 }
+                let all_branches_unique = branches.iter().all(|b| {
+                    matches!(
+                        b.lookup,
+                        BranchLookup::DenseUnique1 { .. }
+                            | BranchLookup::HashUnique1(_)
+                            | BranchLookup::HashUnique2(_)
+                    )
+                });
+                let mut residual_slots_vec: Vec<usize> = Vec::new();
+                let mut grp_only_slots_vec: Vec<usize> = Vec::new();
+                let mut full_post_res_slots_vec: Vec<usize> = Vec::new();
+                {
+                    let mut rset = HashSet::new();
+                    for rj in &compiled_residuals {
+                        rj.collect_slots(&mut rset);
+                    }
+                    residual_slots_vec.extend(rset.iter().copied());
+                    residual_slots_vec.sort_unstable();
+
+                    let mut gset = HashSet::new();
+                    for ge in &compiled_groups {
+                        ge.collect_slots(&mut gset);
+                    }
+                    for &gs in &gset {
+                        if !rset.contains(&gs) {
+                            grp_only_slots_vec.push(gs);
+                        }
+                    }
+                    grp_only_slots_vec.sort_unstable();
+
+                    let mut aset = gset;
+                    for sp in &agg_specs {
+                        if let Some(ref je) = sp.arg {
+                            je.collect_slots(&mut aset);
+                        }
+                    }
+                    for &aslot in &aset {
+                        if !rset.contains(&aslot) {
+                            full_post_res_slots_vec.push(aslot);
+                        }
+                    }
+                    full_post_res_slots_vec.sort_unstable();
+                }
+
                 type WorkerInternState = (
                     FxMap<[InternedGVal; 4], Vec<AggState>>,
                     FxMap<Box<str>, u32>,
@@ -9355,6 +9794,123 @@ fn exec_bushy_plan(
                             let mut chosen_b = vec![0usize; branches.len()];
                             let mut tuple = vec![BVal::Null; n_slots];
                             let (ref mut wmap, ref mut smap, ref mut svec) = wst;
+
+                            if all_branches_unique {
+                                let flat_aggs = try_compile_join_flat_aggs(
+                                    &agg_specs, &slot_srcs, &pcols, &branches,
+                                );
+                                let post_slots = if flat_aggs.is_some() {
+                                    &grp_only_slots_vec
+                                } else {
+                                    &full_post_res_slots_vec
+                                };
+
+                                'urow: for &r_u32 in &sel {
+                                    let r_idx = r_u32 as usize;
+                                    if !probe_unique_branches_flat(
+                                        r_idx,
+                                        &pcols,
+                                        &branches,
+                                        &branch_probe_key_idxs,
+                                        &mut chosen_b,
+                                    ) {
+                                        continue;
+                                    }
+                                    if !compiled_residuals.is_empty() {
+                                        for &si_slot in &residual_slots_vec {
+                                            tuple[si_slot] = slot_srcs[si_slot]
+                                                .read_val(r_idx, &pcols, &branches, &chosen_b);
+                                        }
+                                        for res in &compiled_residuals {
+                                            if !matches!(res.eval(&tuple), BVal::Bool(true)) {
+                                                continue 'urow;
+                                            }
+                                        }
+                                    }
+                                    for &si_slot in post_slots {
+                                        tuple[si_slot] = slot_srcs[si_slot]
+                                            .read_val(r_idx, &pcols, &branches, &chosen_b);
+                                    }
+                                    let mut ikey = [InternedGVal::Unused; 4];
+                                    for (gi, ge) in compiled_groups.iter().enumerate() {
+                                        ikey[gi] = match ge.eval(&tuple) {
+                                            BVal::Null => InternedGVal::Null,
+                                            BVal::Bool(b) => InternedGVal::Bool(b),
+                                            BVal::Int(i) => InternedGVal::Int(i),
+                                            BVal::Float(f) => InternedGVal::FloatBits(if f == 0.0 {
+                                                0.0f64.to_bits()
+                                            } else {
+                                                f.to_bits()
+                                            }),
+                                            BVal::Str(s) => {
+                                                let sid = if let Some(&id) = smap.get(s) {
+                                                    id
+                                                } else {
+                                                    let id = svec.len() as u32;
+                                                    smap.insert(s.into(), id);
+                                                    svec.push(Arc::from(s));
+                                                    id
+                                                };
+                                                InternedGVal::StrId(sid)
+                                            }
+                                        };
+                                    }
+                                    if let Some(ref fplan) = flat_aggs {
+                                        let pf64 = fplan.pf64.as_slice();
+                                        let pi64 = fplan.pi64.as_slice();
+                                        let bf64 = fplan.bf64.as_slice();
+                                        let bi64 = fplan.bi64.as_slice();
+                                        if let Some(accs) = wmap.get_mut(&ikey) {
+                                            for (ai, p_opt) in fplan.progs.iter().enumerate() {
+                                                accs[ai].cnt += 1;
+                                                if let Some(p) = p_opt {
+                                                    accs[ai].saw_float = true;
+                                                    accs[ai].add_f64(p.eval_join_row(
+                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            let mut accs: Vec<AggState> = agg_specs
+                                                .iter()
+                                                .map(|s| AggState::new(s.op))
+                                                .collect();
+                                            for (ai, p_opt) in fplan.progs.iter().enumerate() {
+                                                accs[ai].cnt = 1;
+                                                if let Some(p) = p_opt {
+                                                    accs[ai].saw_float = true;
+                                                    accs[ai].add_f64(p.eval_join_row(
+                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
+                                                    ));
+                                                }
+                                            }
+                                            wmap.insert(ikey, accs);
+                                        }
+                                    } else if let Some(accs) = wmap.get_mut(&ikey) {
+                                        for (ai, spec) in agg_specs.iter().enumerate() {
+                                            let v = spec
+                                                .arg
+                                                .as_ref()
+                                                .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                                            accs[ai].update(spec.op, v);
+                                        }
+                                    } else {
+                                        let mut accs: Vec<AggState> = agg_specs
+                                            .iter()
+                                            .map(|s| AggState::new(s.op))
+                                            .collect();
+                                        for (ai, spec) in agg_specs.iter().enumerate() {
+                                            let v = spec
+                                                .arg
+                                                .as_ref()
+                                                .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                                            accs[ai].update(spec.op, v);
+                                        }
+                                        wmap.insert(ikey, accs);
+                                    }
+                                }
+                                return wst;
+                            }
 
                             for &r_u32 in &sel {
                                 probe_row_recursive(

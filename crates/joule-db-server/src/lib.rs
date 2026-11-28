@@ -92,6 +92,7 @@ pub mod tcp_server;
 pub mod tenant;
 pub mod two_phase_commit;
 pub mod verify_policy;
+pub mod wasi_vm;
 #[cfg(feature = "websocket")]
 pub mod websocket;
 #[cfg(feature = "webtransport")]

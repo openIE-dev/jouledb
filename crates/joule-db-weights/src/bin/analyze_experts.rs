@@ -136,7 +136,7 @@ fn main() {
             let sim = byte_similarity(expert_0, expert_e);
             sim_to_first.push((e, sim));
         }
-        sim_to_first.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+        sim_to_first.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         eprintln!("  Similarity to expert 0:");
         eprintln!(
@@ -192,7 +192,7 @@ fn main() {
             similarities.push(sim);
         }
 
-        similarities.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        similarities.sort_by(|a, b| b.total_cmp(a));
         let avg_sim: f64 = similarities.iter().sum::<f64>() / similarities.len() as f64;
         let max_sim = similarities.first().copied().unwrap_or(0.0);
         let min_sim = similarities.last().copied().unwrap_or(0.0);

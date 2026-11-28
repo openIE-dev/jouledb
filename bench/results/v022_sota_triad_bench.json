@@ -1,0 +1,61 @@
+{
+  "benchmark": "jouledb_v022_sota_triad",
+  "version": "0.22.0",
+  "platform": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "release": "7.0.0-43-generic",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "wasi_sandbox_vs_posix": {
+    "wasi_module_bytes": 590,
+    "world_repo_files": 202,
+    "wasi_in_process": {
+      "runs": 100,
+      "p50_ms": 0.1205,
+      "p95_ms": 0.1384,
+      "execs_per_sec": 8399.16,
+      "reported_j": 0.6406,
+      "mj_per_exec": 6.4064,
+      "capability_acces_verified": true
+    },
+    "posix_zero_ambient_sh": {
+      "runs": 50,
+      "p50_ms": 3.5568,
+      "p95_ms": 4.3887,
+      "execs_per_sec": 282.29,
+      "reported_j": 8.4654,
+      "mj_per_exec": 169.3077
+    },
+    "wasi_speedup_vs_posix_p50": 29.52,
+    "wasi_energy_saving_vs_posix": 26.43
+  },
+  "alp_fsst_jcol_compression": {
+    "rows": 1000000,
+    "raw_uncompressed_bytes": 104000000,
+    "jcol_compressed_disk_bytes": 19215754,
+    "compression_ratio_x": 5.412,
+    "space_savings_pct": 81.52,
+    "copy_ingest": {
+      "elapsed_s": 1.6723,
+      "rows_per_sec": 597984.2,
+      "reported_j": 111.053
+    },
+    "vectorized_alp_scan": {
+      "runs": 30,
+      "p50_ms": 4.842,
+      "p95_ms": 5.2727,
+      "million_rows_per_sec_p50": 206.53,
+      "reported_j": 13.3709
+    },
+    "fsst_distinct_text_scan": {
+      "runs": 10,
+      "distinct_uris": 50000,
+      "p50_ms": 10.1781,
+      "p95_ms": 10.951,
+      "reported_j": 7.5386
+    }
+  }
+}

@@ -15,6 +15,7 @@
 use crate::columnar_exec::{Col, Ints, TableColumns};
 use joule_db_amorphic::column_batch::{ColData, ColumnBatch};
 use joule_db_amorphic::{AmorphicRecord, Value as AmorphicValue};
+use joule_db_core::storage::alp_fsst::AlpCodec;
 use joule_db_query::ast::Value as AstValue;
 use joule_db_query::executor::RowData;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,224 @@ pub const MAX_SEGMENT_ROWS: usize = 262_144;
 const SEG_MAGIC_HEAD: &[u8; 8] = b"JCOL\x01\x00\x00\x00";
 const SEG_MAGIC_FOOT: &[u8; 4] = b"JCL1";
 const NULL_CODE_U32: u32 = u32::MAX;
+const TEXT_FLAG_FSST: u8 = 0x80;
+const FSST_ESCAPE: u8 = 0xFF;
+
+struct FsstTable {
+    syms: [[u8; 8]; 255],
+    lens: [u8; 255],
+    count: usize,
+}
+
+impl FsstTable {
+    fn from_slice(raw: &[u8], start: usize) -> io::Result<(Self, usize)> {
+        if start >= raw.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FSST symbol count",
+            ));
+        }
+        let count = raw[start] as usize;
+        if count > 254 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid FSST symbol count (>254)",
+            ));
+        }
+        let lens_start = start + 1;
+        let lens_end = lens_start + count;
+        if lens_end > raw.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated FSST symbol lengths",
+            ));
+        }
+        let mut syms = [[0u8; 8]; 255];
+        let mut lens = [0u8; 255];
+        let mut pos = lens_end;
+        for i in 0..count {
+            let l = raw[lens_start + i] as usize;
+            if !(1..=8).contains(&l) || pos + l > raw.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid FSST symbol length",
+                ));
+            }
+            syms[i][..l].copy_from_slice(&raw[pos..pos + l]);
+            lens[i] = l as u8;
+            pos += l;
+        }
+        Ok((Self { syms, lens, count }, pos))
+    }
+
+    #[inline]
+    fn decode_into(&self, src: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+        out.clear();
+        out.reserve(src.len() * 2);
+        let mut i = 0usize;
+        while i < src.len() {
+            let code = src[i];
+            i += 1;
+            if code == FSST_ESCAPE {
+                if i >= src.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated FSST literal escape",
+                    ));
+                }
+                out.push(src[i]);
+                i += 1;
+            } else {
+                let ci = code as usize;
+                if ci >= self.count {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FSST symbol code out of bounds",
+                    ));
+                }
+                let l = self.lens[ci] as usize;
+                out.extend_from_slice(&self.syms[ci][..l]);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Train a compact 2..8-byte `FSST` symbol table (`<= 254` symbols, `0xFF` escape) over `dict`
+/// and compress the dictionary arena when structured/repetitive strings yield `>= 28%` byte savings
+/// (skipping high-entropy natural-language prose in `< 50 µs` via a pilot sample check so `LIKE` scans stay zero-copy).
+fn try_fsst_compress_dict(dict: &[&str], raw_arena_bytes: usize) -> Option<(Vec<u8>, Vec<u32>, Vec<u8>)> {
+    if raw_arena_bytes < 4_096 || dict.is_empty() {
+        return None;
+    }
+    // Sample up to 256 dictionary strings to discover high-gain 2..8-byte symbols with zero Vec allocs
+    let step = (dict.len() / 256).max(1);
+    let mut freq: rustc_hash::FxHashMap<(u8, [u8; 8]), u32> = rustc_hash::FxHashMap::default();
+    let mut sample_raw_bytes = 0usize;
+    for idx in (0..dict.len()).step_by(step) {
+        let b = dict[idx].as_bytes();
+        sample_raw_bytes += b.len();
+        for &slen in &[8usize, 6, 4, 3, 2] {
+            if b.len() < slen {
+                continue;
+            }
+            let stride = if slen >= 6 { 2 } else { 1 };
+            let mut p = 0usize;
+            while p + slen <= b.len() {
+                let mut buf = [0u8; 8];
+                buf[..slen].copy_from_slice(&b[p..p + slen]);
+                *freq.entry((slen as u8, buf)).or_insert(0) += 1;
+                p += stride;
+            }
+        }
+    }
+    let mut cands: Vec<(u64, u8, [u8; 8])> = freq
+        .into_iter()
+        .filter_map(|((slen, buf), cnt)| {
+            if cnt < 3 {
+                return None;
+            }
+            let gain = (cnt as u64) * ((slen as u64) - 1);
+            (gain >= 8).then_some((gain, slen, buf))
+        })
+        .collect();
+    if cands.is_empty() {
+        return None;
+    }
+    cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    cands.truncate(254);
+    // Sort chosen symbols longest-first (`8` down to `2`) so greedy matching always prefers longer matches!
+    cands.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let sym_count = cands.len();
+    let mut syms = [[0u8; 8]; 254];
+    let mut lens = [0u8; 254];
+    let mut by_first: [Vec<u8>; 256] = std::array::from_fn(|_| Vec::new());
+    let mut sym_hdr = Vec::with_capacity(1 + sym_count * 6);
+    sym_hdr.push(sym_count as u8);
+    for (ci, &(_, slen, buf)) in cands.iter().enumerate() {
+        syms[ci] = buf;
+        lens[ci] = slen;
+        sym_hdr.push(slen);
+        by_first[buf[0] as usize].push(ci as u8);
+    }
+    for ci in 0..sym_count {
+        sym_hdr.extend_from_slice(&syms[ci][..lens[ci] as usize]);
+    }
+
+    // Pilot-encode the sampled subset first: abort in `< 50 µs` on random prose (`< 28%` savings)
+    // before touching multi-megabyte full dictionaries (e.g. TPC-H `l_comment` / `o_comment`)!
+    if dict.len() > 512 && sample_raw_bytes >= 1_024 {
+        let mut sample_comp_bytes = 0usize;
+        for idx in (0..dict.len()).step_by(step) {
+            let b = dict[idx].as_bytes();
+            let mut pos = 0usize;
+            'pilot_byte: while pos < b.len() {
+                let b0 = b[pos];
+                let rem = b.len() - pos;
+                for &ci_u8 in &by_first[b0 as usize] {
+                    let ci = ci_u8 as usize;
+                    let sl = lens[ci] as usize;
+                    if sl <= rem && b[pos..pos + sl] == syms[ci][..sl] {
+                        sample_comp_bytes += 1;
+                        pos += sl;
+                        continue 'pilot_byte;
+                    }
+                }
+                sample_comp_bytes += 2;
+                pos += 1;
+            }
+        }
+        if sample_comp_bytes * 100 > sample_raw_bytes * 72 {
+            return None;
+        }
+    }
+
+    let mut comp_offs = Vec::with_capacity(dict.len() + 1);
+    let mut comp_arena = Vec::with_capacity(raw_arena_bytes);
+    comp_offs.push(0u32);
+
+    for s in dict {
+        let b = s.as_bytes();
+        let mut pos = 0usize;
+        'byte_loop: while pos < b.len() {
+            let b0 = b[pos];
+            let rem = b.len() - pos;
+            for &ci_u8 in &by_first[b0 as usize] {
+                let ci = ci_u8 as usize;
+                let sl = lens[ci] as usize;
+                if sl <= rem && b[pos..pos + sl] == syms[ci][..sl] {
+                    comp_arena.push(ci_u8);
+                    pos += sl;
+                    continue 'byte_loop;
+                }
+            }
+            if b0 == FSST_ESCAPE {
+                comp_arena.push(FSST_ESCAPE);
+                comp_arena.push(FSST_ESCAPE);
+            } else {
+                comp_arena.push(FSST_ESCAPE);
+                comp_arena.push(b0);
+            }
+            pos += 1;
+        }
+        if comp_arena.len() > u32::MAX as usize {
+            return None;
+        }
+        comp_offs.push(comp_arena.len() as u32);
+    }
+
+    if sym_hdr
+        .len()
+        .saturating_add(comp_arena.len())
+        .saturating_mul(100)
+        <= raw_arena_bytes.saturating_mul(72)
+    {
+        Some((sym_hdr, comp_offs, comp_arena))
+    } else {
+        None
+    }
+}
 
 /// Ensure GNU `ptmalloc2` uses `mmap`/`munmap` for `>= 1 MiB` bulk Parquet/Arrow buffers
 /// without starving 32-thread Rayon query workers on arena locks or 32 KiB TLB shootdowns.
@@ -418,11 +637,26 @@ fn encode_float_values(vals: &[f64], nulls: &[bool]) -> EncodedCol {
         Vec::new()
     };
     let actual_has_nulls = !null_bytes.is_empty();
-    let mut payload = Vec::with_capacity(null_bytes.len() + len * 8);
-    payload.extend_from_slice(&null_bytes);
-    for &x in vals {
-        payload.extend_from_slice(&x.to_le_bytes());
-    }
+    let raw_f64_bytes = len * 8;
+    let alp_bytes = if len >= 32 {
+        Some(AlpCodec::encode(vals))
+    } else {
+        None
+    };
+    let mut payload = if let Some(alp) = alp_bytes.filter(|a| a.len().saturating_add(64) <= raw_f64_bytes) {
+        let mut p = Vec::with_capacity(null_bytes.len() + alp.len());
+        p.extend_from_slice(&null_bytes);
+        p.extend_from_slice(&alp);
+        p
+    } else {
+        let mut p = Vec::with_capacity(null_bytes.len() + raw_f64_bytes);
+        p.extend_from_slice(&null_bytes);
+        for &x in vals {
+            p.extend_from_slice(&x.to_le_bytes());
+        }
+        p
+    };
+    payload.shrink_to_fit();
     let crc32 = crc32_bytes(&payload);
     let (min_bits, max_bits) = if saw_nan {
         (f64::NAN.to_bits(), f64::NAN.to_bits())
@@ -497,20 +731,39 @@ fn encode_text_iter<'a>(len: usize, mut get: impl FnMut(usize) -> Option<&'a str
     } else {
         4
     };
-    let cap = 5 + (dict_len + 1) * 4 + arena_bytes + len * (code_width as usize);
-    let mut payload = Vec::with_capacity(cap);
-    payload.extend_from_slice(&(dict_len as u32).to_le_bytes());
-    payload.push(code_width);
-
-    let mut cur_off = 0u32;
-    payload.extend_from_slice(&0u32.to_le_bytes());
-    for s in &dict {
-        cur_off = cur_off.saturating_add(s.len() as u32);
-        payload.extend_from_slice(&cur_off.to_le_bytes());
-    }
-    for s in &dict {
-        payload.extend_from_slice(s.as_bytes());
-    }
+    let mut payload = if let Some((sym_hdr, comp_offs, comp_arena)) =
+        try_fsst_compress_dict(&dict, arena_bytes)
+    {
+        let cap = 5
+            + sym_hdr.len()
+            + comp_offs.len() * 4
+            + comp_arena.len()
+            + len * (code_width as usize);
+        let mut p = Vec::with_capacity(cap);
+        p.extend_from_slice(&(dict_len as u32).to_le_bytes());
+        p.push(code_width | TEXT_FLAG_FSST);
+        p.extend_from_slice(&sym_hdr);
+        for &co in &comp_offs {
+            p.extend_from_slice(&co.to_le_bytes());
+        }
+        p.extend_from_slice(&comp_arena);
+        p
+    } else {
+        let cap = 5 + (dict_len + 1) * 4 + arena_bytes + len * (code_width as usize);
+        let mut p = Vec::with_capacity(cap);
+        p.extend_from_slice(&(dict_len as u32).to_le_bytes());
+        p.push(code_width);
+        let mut cur_off = 0u32;
+        p.extend_from_slice(&0u32.to_le_bytes());
+        for s in &dict {
+            cur_off = cur_off.saturating_add(s.len() as u32);
+            p.extend_from_slice(&cur_off.to_le_bytes());
+        }
+        for s in &dict {
+            p.extend_from_slice(s.as_bytes());
+        }
+        p
+    };
     match code_width {
         1 => {
             for &c in &codes {
@@ -801,10 +1054,10 @@ fn decode_col_payload(
             } else {
                 0
             };
-            if raw.len() < null_bytes + seg_len * 8 {
+            if raw.len() < null_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "short f64 slice",
+                    "short f64 null bitmap",
                 ));
             }
             let nulls = if meta.has_nulls {
@@ -812,13 +1065,32 @@ fn decode_col_payload(
             } else {
                 Vec::new()
             };
-            let body = &raw[null_bytes..null_bytes + seg_len * 8];
-            let mut v = Vec::with_capacity(seg_len);
-            for ch in body.chunks_exact(8) {
-                v.push(f64::from_le_bytes([
-                    ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-                ]));
-            }
+            let body = &raw[null_bytes..];
+            let v = if body.len() < seg_len * 8 && body.starts_with(b"ALP1") {
+                let dec = AlpCodec::decode(body)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if dec.len() != seg_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ALP decoded length mismatch",
+                    ));
+                }
+                dec
+            } else {
+                if body.len() < seg_len * 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short f64 slice",
+                    ));
+                }
+                let mut v = Vec::with_capacity(seg_len);
+                for ch in body[..seg_len * 8].chunks_exact(8) {
+                    v.push(f64::from_le_bytes([
+                        ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
+                    ]));
+                }
+                v
+            };
             Ok(Col::Float(v, nulls))
         }
         DiskColKind::Text => {
@@ -829,8 +1101,15 @@ fn decode_col_payload(
                 ));
             }
             let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            let code_width = raw[4];
-            let offs_start = 5usize;
+            let raw_cw = raw[4];
+            let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
+            let code_width = raw_cw & 0x7F;
+            let (fsst_opt, offs_start) = if is_fsst {
+                let (ft, next_pos) = FsstTable::from_slice(raw, 5)?;
+                (Some(ft), next_pos)
+            } else {
+                (None, 5usize)
+            };
             let offs_end = offs_start + (dict_len + 1) * 4;
             if raw.len() < offs_end {
                 return Err(io::Error::new(
@@ -852,17 +1131,34 @@ fn decode_col_payload(
             }
             let arena = &raw[offs_end..arena_end];
             let mut dict = Vec::with_capacity(dict_len);
-            for i in 0..dict_len {
-                let (a, b) = (offs[i], offs[i + 1]);
-                if b < a || b > arena.len() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid text dictionary offset",
-                    ));
+            if let Some(ref ft) = fsst_opt {
+                let mut scratch = Vec::with_capacity(64);
+                for i in 0..dict_len {
+                    let (a, b) = (offs[i], offs[i + 1]);
+                    if b < a || b > arena.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid FSST text dictionary offset",
+                        ));
+                    }
+                    ft.decode_into(&arena[a..b], &mut scratch)?;
+                    let s = std::str::from_utf8(&scratch)
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    dict.push(Arc::from(s));
                 }
-                let s = std::str::from_utf8(&arena[a..b])
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                dict.push(Arc::from(s));
+            } else {
+                for i in 0..dict_len {
+                    let (a, b) = (offs[i], offs[i + 1]);
+                    if b < a || b > arena.len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid text dictionary offset",
+                        ));
+                    }
+                    let s = std::str::from_utf8(&arena[a..b])
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                    dict.push(Arc::from(s));
+                }
             }
             let codes_raw = &raw[arena_end..];
             let mut codes = Vec::with_capacity(seg_len);
@@ -939,8 +1235,15 @@ fn decode_col_payload_selected(
     if dict_len <= rows.len().saturating_mul(2).max(64) {
         return decode_col_payload(meta, seg_len, raw, inferred_kind);
     }
-    let code_width = raw[4];
-    let offs_start = 5usize;
+    let raw_cw = raw[4];
+    let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
+    let code_width = raw_cw & 0x7F;
+    let (fsst_opt, offs_start) = if is_fsst {
+        let (ft, next_pos) = FsstTable::from_slice(raw, 5)?;
+        (Some(ft), next_pos)
+    } else {
+        (None, 5usize)
+    };
     let offs_end = offs_start + (dict_len + 1) * 4;
     if raw.len() < offs_end {
         return Err(io::Error::new(
@@ -982,6 +1285,7 @@ fn decode_col_payload_selected(
             rows.len().min(dict_len),
             Default::default(),
         );
+    let mut fsst_scratch = Vec::new();
 
     for &ri_u32 in rows {
         let ri = ri_u32 as usize;
@@ -1032,10 +1336,18 @@ fn decode_col_payload_selected(
                 "invalid text dictionary offset",
             ));
         }
-        let s = std::str::from_utf8(&arena[a..b])
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let arc_s: Arc<str> = if let Some(ref ft) = fsst_opt {
+            ft.decode_into(&arena[a..b], &mut fsst_scratch)?;
+            let s = std::str::from_utf8(&fsst_scratch)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Arc::from(s)
+        } else {
+            let s = std::str::from_utf8(&arena[a..b])
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            Arc::from(s)
+        };
         let nc = compact_dict.len() as u32;
-        compact_dict.push(Arc::from(s));
+        compact_dict.push(arc_s);
         remap.insert(orig_c, nc);
         codes[ri] = nc;
     }
@@ -1738,6 +2050,30 @@ impl DiskColumnTable {
         Ok(tc)
     }
 
+    /// Total compressed payload bytes across all segments for `col_name` (`None` if column absent).
+    pub fn col_disk_bytes(&self, col_name: &str) -> Option<u64> {
+        let &ci = self.col_index.get(col_name).or_else(|| {
+            self.col_index
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+                .map(|(_, v)| v)
+        })?;
+        Some(
+            self.segments
+                .iter()
+                .map(|s| s.cols[ci].byte_len as u64)
+                .sum(),
+        )
+    }
+
+    /// Total `.jcol` file bytes on disk across all segments of this table.
+    pub fn total_disk_bytes(&self) -> u64 {
+        self.segments
+            .iter()
+            .filter_map(|s| fs::metadata(&s.path).ok().map(|m| m.len()))
+            .sum()
+    }
+
     /// Fallback row scan for non-vectorized queries on segmented tables.
     pub fn scan_rows(&self, columns: &[String]) -> io::Result<Vec<RowData>> {
         let col_refs: Vec<&str> = columns.iter().map(String::as_str).collect();
@@ -1813,36 +2149,94 @@ impl RawTextSlice {
             ));
         }
         let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-        let code_width = raw[4];
-        let offs_start = 5usize;
+        let raw_cw = raw[4];
+        let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
+        let code_width = raw_cw & 0x7F;
+        if !is_fsst {
+            let offs_start = 5usize;
+            let offs_end = offs_start + (dict_len + 1) * 4;
+            if raw.len() < offs_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short text offsets",
+                ));
+            }
+            let mut offs = Vec::with_capacity(dict_len + 1);
+            for ch in raw[offs_start..offs_end].chunks_exact(4) {
+                offs.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+            let arena_len = *offs.last().unwrap_or(&0) as usize;
+            let arena_end = offs_end + arena_len;
+            let need_codes = seg_len * (code_width as usize);
+            if raw.len() < arena_end + need_codes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short text arena or codes",
+                ));
+            }
+            return Ok(Self {
+                seg_len,
+                dict_len,
+                code_width,
+                offs,
+                raw,
+                arena_off: offs_end,
+                codes_off: arena_end,
+            });
+        }
+
+        // FSST-compressed dictionary arena: expand once into canonical UTF-8 byte arena
+        // so cross-segment byte-equality in `COUNT(DISTINCT text)` / `GROUP BY` is invariant!
+        let (ft, offs_start) = FsstTable::from_slice(&raw, 5)?;
         let offs_end = offs_start + (dict_len + 1) * 4;
         if raw.len() < offs_end {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "short text offsets",
+                "short FSST text offsets",
             ));
         }
-        let mut offs = Vec::with_capacity(dict_len + 1);
+        let mut comp_offs = Vec::with_capacity(dict_len + 1);
         for ch in raw[offs_start..offs_end].chunks_exact(4) {
-            offs.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            comp_offs.push(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as usize);
         }
-        let arena_len = *offs.last().unwrap_or(&0) as usize;
-        let arena_end = offs_end + arena_len;
+        let comp_arena_len = *comp_offs.last().unwrap_or(&0);
+        let comp_arena_end = offs_end + comp_arena_len;
         let need_codes = seg_len * (code_width as usize);
-        if raw.len() < arena_end + need_codes {
+        if raw.len() < comp_arena_end + need_codes {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "short text arena or codes",
+                "short FSST text arena or codes",
             ));
         }
+        let comp_arena = &raw[offs_end..comp_arena_end];
+        let codes_slice = &raw[comp_arena_end..comp_arena_end + need_codes];
+
+        let mut offs = Vec::with_capacity(dict_len + 1);
+        offs.push(0u32);
+        let mut expanded = Vec::with_capacity(comp_arena_len * 2 + need_codes);
+        let mut scratch = Vec::with_capacity(64);
+        for i in 0..dict_len {
+            let (a, b) = (comp_offs[i], comp_offs[i + 1]);
+            if b < a || b > comp_arena.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid FSST dictionary offset",
+                ));
+            }
+            ft.decode_into(&comp_arena[a..b], &mut scratch)?;
+            expanded.extend_from_slice(&scratch);
+            offs.push(expanded.len() as u32);
+        }
+        let codes_off = expanded.len();
+        expanded.extend_from_slice(codes_slice);
         Ok(Self {
             seg_len,
             dict_len,
             code_width,
             offs,
-            raw,
-            arena_off: offs_end,
-            codes_off: arena_end,
+            raw: expanded,
+            arena_off: 0,
+            codes_off,
         })
     }
 

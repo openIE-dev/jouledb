@@ -1796,7 +1796,7 @@ pub fn exec_in_world(
         .exec_runs
         .fetch_add(1, Ordering::Relaxed);
 
-    // Deterministic WASI / `.wasm` inspection mode if `program == "wasi"` or `.wasm` binary
+    // Deterministic in-process WASI / `.wasm` execution if `program == "wasi"` or `.wasm` binary
     if req.program.eq_ignore_ascii_case("wasi") || req.program.ends_with(".wasm") {
         let wasm_vfs_path = if req.program.eq_ignore_ascii_case("wasi") {
             req.args.first().map(String::as_str).unwrap_or("/app.wasm")
@@ -1811,30 +1811,14 @@ pub fn exec_in_world(
                     "WASI module '{norm_wasm}' not found in world '{world}'"
                 ))
             })?;
-        if bytes.len() < 8 || bytes[0..4] != [0x00, b'a', b's', b'm'] {
-            return Err(QueryErrorResponse::execution_error(&format!(
-                "invalid WebAssembly magic header in '{norm_wasm}'"
-            )));
-        }
-        let wasm_ver = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let vfs_root = world_rt.vfs_root_hex(world)?;
-        return Ok(WorldExecReceipt {
-            world: world.to_string(),
-            runtime_mode: format!("wasi-p2-sandbox(wasm_v{wasm_ver}, zero-ambient-env)"),
-            exit_code: 0,
-            stdout: format!(
-                "validated WASI module {norm_wasm} ({} bytes, blake3={})\n",
-                bytes.len(),
-                blake3::hash(&bytes).to_hex()
-            ),
-            stderr: String::new(),
-            duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
-            files_projected: 1,
-            files_created: Vec::new(),
-            files_modified: Vec::new(),
-            files_deleted: Vec::new(),
-            new_vfs_root: vfs_root,
-        });
+        return crate::wasi_vm::execute_wasi_module(
+            world_rt,
+            world,
+            &norm_wasm,
+            &bytes,
+            req,
+            t0,
+        );
     }
 
     let tmp_root = std::env::temp_dir().join(format!(
