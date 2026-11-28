@@ -2742,6 +2742,18 @@ impl BuiltBranch {
             _ => None,
         }
     }
+
+    fn key_set_first_of_2(&self) -> Option<IntKeySet> {
+        match &self.lookup {
+            BranchLookup::HashUnique2(m) => {
+                Some(IntKeySet::from_vec(m.keys().map(|&(k1, _)| k1).collect()))
+            }
+            BranchLookup::HashMulti2 { map, .. } => {
+                Some(IntKeySet::from_vec(map.keys().map(|&(k1, _)| k1).collect()))
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Column builder accumulating selected rows from segments + joined child branches.
@@ -6701,6 +6713,218 @@ impl CompactNumAgg {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatNumOp {
+    Nop,
+    ColF64(usize),
+    ColI64(usize),
+    ConstBits(u64),
+    Neg,
+    Add,
+    Sub,
+    Mul,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlatNumProg {
+    ops: [FlatNumOp; 12],
+    len: u8,
+    has_float: bool,
+}
+
+impl FlatNumProg {
+    fn compile<'a>(
+        je: &JoinExpr,
+        slot_srcs: &[SlotSource],
+        pcols: &[&'a Col],
+        f64_cols: &mut Vec<&'a [f64]>,
+        i64_cols: &mut Vec<&'a Ints>,
+    ) -> Option<Self> {
+        let mut prog = Self {
+            ops: [FlatNumOp::Nop; 12],
+            len: 0,
+            has_float: false,
+        };
+        Self::emit(je, slot_srcs, pcols, f64_cols, i64_cols, &mut prog)?;
+        Some(prog)
+    }
+
+    fn emit<'a>(
+        je: &JoinExpr,
+        slot_srcs: &[SlotSource],
+        pcols: &[&'a Col],
+        f64_cols: &mut Vec<&'a [f64]>,
+        i64_cols: &mut Vec<&'a Ints>,
+        prog: &mut Self,
+    ) -> Option<()> {
+        let push = |p: &mut Self, op: FlatNumOp| -> Option<()> {
+            let idx = p.len as usize;
+            if idx >= p.ops.len() {
+                return None;
+            }
+            p.ops[idx] = op;
+            p.len += 1;
+            Some(())
+        };
+        match je {
+            JoinExpr::LitInt(i) => push(prog, FlatNumOp::ConstBits((*i as f64).to_bits())),
+            JoinExpr::LitFloat(f) => {
+                prog.has_float = true;
+                push(prog, FlatNumOp::ConstBits(f.to_bits()))
+            }
+            JoinExpr::Slot(si) => {
+                let SlotSource::Probe(pci) = *slot_srcs.get(*si)? else {
+                    return None;
+                };
+                match *pcols.get(pci)? {
+                    Col::Float(vals, nulls) if nulls.is_empty() => {
+                        prog.has_float = true;
+                        let sl_ptr = vals.as_ptr();
+                        let pos = if let Some(p) = f64_cols.iter().position(|s| s.as_ptr() == sl_ptr)
+                        {
+                            p
+                        } else {
+                            let p = f64_cols.len();
+                            f64_cols.push(vals.as_slice());
+                            p
+                        };
+                        push(prog, FlatNumOp::ColF64(pos))
+                    }
+                    Col::Int(ints, nulls) if nulls.is_empty() => {
+                        let ip = ints as *const Ints;
+                        let pos = if let Some(p) =
+                            i64_cols.iter().position(|x| std::ptr::eq(*x, ip))
+                        {
+                            p
+                        } else {
+                            let p = i64_cols.len();
+                            i64_cols.push(ints);
+                            p
+                        };
+                        push(prog, FlatNumOp::ColI64(pos))
+                    }
+                    _ => None,
+                }
+            }
+            JoinExpr::Neg(x) => {
+                Self::emit(x, slot_srcs, pcols, f64_cols, i64_cols, prog)?;
+                push(prog, FlatNumOp::Neg)
+            }
+            JoinExpr::Arith(l, op @ (Operator::Add | Operator::Sub | Operator::Mul), r) => {
+                Self::emit(l, slot_srcs, pcols, f64_cols, i64_cols, prog)?;
+                Self::emit(r, slot_srcs, pcols, f64_cols, i64_cols, prog)?;
+                push(
+                    prog,
+                    match op {
+                        Operator::Add => FlatNumOp::Add,
+                        Operator::Sub => FlatNumOp::Sub,
+                        _ => FlatNumOp::Mul,
+                    },
+                )
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn eval_row(&self, f64_cols: &[&[f64]], i64_cols: &[&Ints], r_idx: usize) -> f64 {
+        let mut stk = [0.0f64; 12];
+        let mut sp = 0usize;
+        for i in 0..(self.len as usize) {
+            match self.ops[i] {
+                FlatNumOp::Nop => {}
+                FlatNumOp::ColF64(c) => {
+                    stk[sp] = f64_cols[c][r_idx];
+                    sp += 1;
+                }
+                FlatNumOp::ColI64(c) => {
+                    stk[sp] = i64_cols[c].at(r_idx) as f64;
+                    sp += 1;
+                }
+                FlatNumOp::ConstBits(bits) => {
+                    stk[sp] = f64::from_bits(bits);
+                    sp += 1;
+                }
+                FlatNumOp::Neg => {
+                    stk[sp - 1] = -stk[sp - 1];
+                }
+                FlatNumOp::Add => {
+                    sp -= 1;
+                    stk[sp - 1] += stk[sp];
+                }
+                FlatNumOp::Sub => {
+                    sp -= 1;
+                    stk[sp - 1] -= stk[sp];
+                }
+                FlatNumOp::Mul => {
+                    sp -= 1;
+                    stk[sp - 1] *= stk[sp];
+                }
+            }
+        }
+        stk[0]
+    }
+}
+
+struct CompiledFlatAggPlan<'a> {
+    f64_cols: Vec<&'a [f64]>,
+    i64_cols: Vec<&'a Ints>,
+    unique_progs: Vec<FlatNumProg>,
+    /// For each `agg_specs[ai]`: `None` => `CountStar`/`Count` (`cnt` only); `Some(ui)` => index into `unique_progs`.
+    spec_prog_idx: Vec<Option<usize>>,
+}
+
+fn try_compile_flat_agg_plan<'a>(
+    agg_specs: &[AggSpec],
+    slot_srcs: &[SlotSource],
+    pcols: &[&'a Col],
+) -> Option<CompiledFlatAggPlan<'a>> {
+    if agg_specs.is_empty() || agg_specs.len() > 10 {
+        return None;
+    }
+    let mut f64_cols: Vec<&'a [f64]> = Vec::new();
+    let mut i64_cols: Vec<&'a Ints> = Vec::new();
+    let mut unique_progs: Vec<FlatNumProg> = Vec::with_capacity(agg_specs.len());
+    let mut spec_prog_idx: Vec<Option<usize>> = Vec::with_capacity(agg_specs.len());
+
+    for spec in agg_specs {
+        match spec.op {
+            AggOp::CountStar => spec_prog_idx.push(None),
+            AggOp::Count => {
+                let je = spec.arg.as_ref()?;
+                let _ = FlatNumProg::compile(je, slot_srcs, pcols, &mut f64_cols, &mut i64_cols)?;
+                // Non-nullable `FlatNumProg` is never NULL, so `COUNT(expr) == COUNT(*)`!
+                spec_prog_idx.push(None);
+            }
+            AggOp::Sum | AggOp::Avg => {
+                let je = spec.arg.as_ref()?;
+                let prog =
+                    FlatNumProg::compile(je, slot_srcs, pcols, &mut f64_cols, &mut i64_cols)?;
+                if matches!(spec.op, AggOp::Sum) && !prog.has_float {
+                    // Preserve exact `i128` -> `OwnedVal::Int` semantics for pure integer `SUM`.
+                    return None;
+                }
+                let ui = if let Some(pos) = unique_progs.iter().position(|p| *p == prog) {
+                    pos
+                } else {
+                    let pos = unique_progs.len();
+                    unique_progs.push(prog);
+                    pos
+                };
+                spec_prog_idx.push(Some(ui));
+            }
+            _ => return None,
+        }
+    }
+
+    Some(CompiledFlatAggPlan {
+        f64_cols,
+        i64_cols,
+        unique_progs,
+        spec_prog_idx,
+    })
+}
+
 fn post_agg_uses_any_group(pe: &PostAggExpr) -> bool {
     match pe {
         PostAggExpr::Group(_) => true,
@@ -7458,54 +7682,86 @@ fn exec_bushy_plan(
         }
     }
 
-    // 6. Build all Snowflake branches (`root_attachments`) — build selective 1-key branches FIRST
-    // so they push `KeyIn` semi-join filters into sibling multi-key branches (`Q09`: `part -> partsupp`)!
+    // 6. Build all Snowflake branches (`root_attachments`) — build selective branches (1-key AND
+    // filtered 2-key subtrees like `part ⋈ partsupp` in `Q09`) BEFORE large unfiltered branches
+    // (`15M`-row `orders`) so selective `KeyIn` bitsets push into `probe_ri` and sibling branches!
     root_attachments.sort_by_key(|(r_ri, attach)| {
-        let priority = if !local_filters[*r_ri].is_empty() && attach.len() == 1 {
+        let subtree_filtered = (0..k)
+            .any(|ri| branch_owner[ri] == Some(*r_ri) && !local_filters[ri].is_empty());
+        let priority = if subtree_filtered && attach.len() == 1 {
             0usize
-        } else if attach.len() == 1 {
+        } else if subtree_filtered {
             1usize
-        } else {
+        } else if attach.len() == 1 && rels[*r_ri].rel.total_rows() < 5_000_000 {
             2usize
+        } else {
+            3usize
         };
         (priority, rels[*r_ri].rel.total_rows())
     });
 
     let probe_total = rels[probe_ri].rel.total_rows();
-    let mut branches: Vec<BuiltBranch> = Vec::with_capacity(root_attachments.len());
+    let mut branches_tagged: Vec<(bool, BuiltBranch)> = Vec::with_capacity(root_attachments.len());
     for idx_ra in 0..root_attachments.len() {
         let (root_ri, ref attach) = root_attachments[idx_ra];
-        // Before materializing a huge (`>= 5M` row) 1-key branch (`orders` in `Q09` / `Q21`),
-        // if `probe_ri` (`lineitem`) already carries selective `KeyIn` or `NeqExists` filters,
-        // extract `probe_ri`'s surviving FK bitset in parallel so `root_ri` skips non-matching rows!
-        let root_total = rels[root_ri].rel.total_rows();
-        if attach.len() == 1 && root_total >= 5_000_000 && local_filters[root_ri].is_empty() {
-            let probe_is_selective = local_filters[probe_ri].iter().any(|lf| match lf {
-                LocalFilter::KeyIn {
-                    set,
-                    negated: false,
-                    ..
-                } => set.estimated_len().saturating_mul(4) <= probe_total.max(1),
-                _ => false,
-            });
-            if probe_is_selective
-                && let Some(fk_set) = scan_distinct_int_keys(
-                    &rels[probe_ri].rel,
-                    &attach[0].0,
-                    &local_filters[probe_ri],
-                )
-                && fk_set.estimated_len().saturating_mul(2) <= root_total
-            {
-                local_filters[root_ri].push(LocalFilter::KeyIn {
-                    col: attach[0].1.clone(),
-                    set: fk_set,
-                    negated: false,
-                });
-            }
-        }
         let b_nodes: Vec<usize> = (0..k)
             .filter(|&ri| branch_owner[ri] == Some(root_ri))
             .collect();
+        let subtree_filtered = b_nodes.iter().any(|&ri| !local_filters[ri].is_empty());
+        // Before materializing a huge (`>= 5M` row) 1-key branch (`orders` in `Q09` / `Q21`):
+        // (a) Forward any existing positive `KeyIn` on `probe_ri.(attach[0].0)` in `O(1)` (`0` I/O!)
+        //     even when `local_filters[root_ri]` is non-empty (`o_orderstatus = 'F'` in `Q21`!),
+        // (b) Otherwise, if `local_filters[root_ri]` is empty and `probe_ri` carries a selective
+        //     `KeyIn` on another column (`KeyIn(l_partkey)` in `Q09`), extract surviving FK keys!
+        let root_total = rels[root_ri].rel.total_rows();
+        if attach.len() == 1 && root_total >= 5_000_000 {
+            let mut forwarded_same_col = false;
+            let mut forward_sets: Vec<IntKeySet> = Vec::new();
+            for lf in &local_filters[probe_ri] {
+                if let LocalFilter::KeyIn {
+                    col,
+                    set,
+                    negated: false,
+                } = lf
+                    && col.eq_ignore_ascii_case(&attach[0].0)
+                    && set.estimated_len().saturating_mul(2) <= root_total
+                {
+                    forward_sets.push(set.clone());
+                }
+            }
+            for fset in forward_sets {
+                forwarded_same_col = true;
+                local_filters[root_ri].push(LocalFilter::KeyIn {
+                    col: attach[0].1.clone(),
+                    set: fset,
+                    negated: false,
+                });
+            }
+            if !forwarded_same_col && local_filters[root_ri].is_empty() {
+                let probe_is_selective = local_filters[probe_ri].iter().any(|lf| match lf {
+                    LocalFilter::KeyIn {
+                        set,
+                        negated: false,
+                        ..
+                    } => set.estimated_len().saturating_mul(4) <= probe_total.max(1),
+                    _ => false,
+                });
+                if probe_is_selective
+                    && let Some(fk_set) = scan_distinct_int_keys(
+                        &rels[probe_ri].rel,
+                        &attach[0].0,
+                        &local_filters[probe_ri],
+                    )
+                    && fk_set.estimated_len().saturating_mul(2) <= root_total
+                {
+                    local_filters[root_ri].push(LocalFilter::KeyIn {
+                        col: attach[0].1.clone(),
+                        set: fk_set,
+                        negated: false,
+                    });
+                }
+            }
+        }
         let built = build_snowflake_branch(
             root_ri,
             attach,
@@ -7531,7 +7787,7 @@ fn exec_bushy_plan(
             }
             return Some((out_names, Vec::new()));
         }
-        // Push selective 1-key branch keyset into `probe_ri` immediately AND into any not-yet-built sibling branch sharing `probe_col` (`Q09`)
+        // Push selective 1-key OR selective 2-key (`part ⋈ partsupp` in `Q09`) branch keysets into `probe_ri` and sibling branches!
         if built.probe_key_cols.len() == 1
             && built.num_rows <= 4_000_000
             && let Some(ks) = built.key_set_1()
@@ -7559,11 +7815,25 @@ fn exec_bushy_plan(
                     }
                 }
             }
+        } else if built.probe_key_cols.len() == 2
+            && built.num_rows <= 2_500_000
+            && built.num_rows.saturating_mul(3) <= root_total
+            && let Some(ks) = built.key_set_first_of_2()
+            && ks.estimated_len().saturating_mul(3) <= probe_total
+        {
+            local_filters[probe_ri].push(LocalFilter::KeyIn {
+                col: built.probe_key_cols[0].clone(),
+                set: ks,
+                negated: false,
+            });
         }
-        branches.push(built);
+        let branch_selective = subtree_filtered || built.num_rows.saturating_mul(2) < root_total;
+        branches_tagged.push((branch_selective, built));
     }
 
-    branches.sort_by_key(|b| b.num_rows);
+    // Probe selective/filtered branches BEFORE unfiltered 100%-match FK lookup dimensions!
+    branches_tagged.sort_by_key(|(sel, b)| (!*sel, b.num_rows));
+    let branches: Vec<BuiltBranch> = branches_tagged.into_iter().map(|(_, b)| b).collect();
 
     // 7. Prepare `probe_ri` Stage-2 payload column list & fast slot lookup table!
     // Note: filter-only columns stay in `local_filters[probe_ri]` so `load_filtered_segment`
@@ -7913,6 +8183,37 @@ fn exec_bushy_plan(
                     }
                     let mut accs: Vec<AggState> =
                         agg_specs.iter().map(|s| AggState::new(s.op)).collect();
+                    if branches.is_empty()
+                        && compiled_residuals.is_empty()
+                        && let Some(fplan) =
+                            try_compile_flat_agg_plan(&agg_specs, &slot_srcs, &pcols)
+                    {
+                        let nu = fplan.unique_progs.len();
+                        let mut usums = [0.0f64; 10];
+                        let f64s = fplan.f64_cols.as_slice();
+                        let i64s = fplan.i64_cols.as_slice();
+                        for &r_u32 in &sel {
+                            let r_idx = r_u32 as usize;
+                            for ui in 0..nu {
+                                usums[ui] += fplan.unique_progs[ui].eval_row(f64s, i64s, r_idx);
+                            }
+                        }
+                        let seg_cnt = sel.len() as u64;
+                        if seg_cnt > 0 {
+                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                match fplan.spec_prog_idx[ai] {
+                                    None => accs[ai].cnt = seg_cnt,
+                                    Some(ui) => {
+                                        accs[ai].cnt = seg_cnt;
+                                        accs[ai].saw_float = true;
+                                        accs[ai].add_f64(usums[ui]);
+                                    }
+                                }
+                                let _ = spec;
+                            }
+                        }
+                        return Some(accs);
+                    }
                     let mut chosen_b = vec![0usize; branches.len()];
                     let mut tuple = vec![BVal::Null; n_slots];
 
@@ -8446,6 +8747,77 @@ fn exec_bushy_plan(
                         if d0_len <= 128 && d1_len <= 128 {
                             let rad1 = d1_len + 1;
                             let n_buckets = (d0_len + 1) * rad1;
+                            if let Some(fplan) =
+                                try_compile_flat_agg_plan(&agg_specs, &slot_srcs, &pcols)
+                            {
+                                let nu = fplan.unique_progs.len();
+                                let mut b_sums = vec![[0.0f64; 10]; n_buckets];
+                                let mut b_cnts = vec![0u64; n_buckets];
+                                let f64s = fplan.f64_cols.as_slice();
+                                let i64s = fplan.i64_cols.as_slice();
+                                if let Some((codes1, _)) = opt_c1 {
+                                    for &r_u32 in &sel {
+                                        let r_idx = r_u32 as usize;
+                                        let c0 = codes0[r_idx];
+                                        let i0 = if c0 == NULL_TEXT_CODE {
+                                            d0_len
+                                        } else {
+                                            (c0 as usize).min(d0_len)
+                                        };
+                                        let c1 = codes1[r_idx];
+                                        let i1 = if c1 == NULL_TEXT_CODE {
+                                            d1_len
+                                        } else {
+                                            (c1 as usize).min(d1_len)
+                                        };
+                                        let b = i0 * rad1 + i1;
+                                        b_cnts[b] += 1;
+                                        let bs = &mut b_sums[b];
+                                        for ui in 0..nu {
+                                            bs[ui] +=
+                                                fplan.unique_progs[ui].eval_row(f64s, i64s, r_idx);
+                                        }
+                                    }
+                                } else {
+                                    for &r_u32 in &sel {
+                                        let r_idx = r_u32 as usize;
+                                        let c0 = codes0[r_idx];
+                                        let b = if c0 == NULL_TEXT_CODE {
+                                            d0_len
+                                        } else {
+                                            (c0 as usize).min(d0_len)
+                                        };
+                                        b_cnts[b] += 1;
+                                        let bs = &mut b_sums[b];
+                                        for ui in 0..nu {
+                                            bs[ui] +=
+                                                fplan.unique_progs[ui].eval_row(f64s, i64s, r_idx);
+                                        }
+                                    }
+                                }
+                                let mut out_v = Vec::new();
+                                for (b, &cnt) in b_cnts.iter().enumerate() {
+                                    if cnt == 0 {
+                                        continue;
+                                    }
+                                    let i0 = b / rad1;
+                                    let i1 = b % rad1;
+                                    let k0 = (i0 < d0_len).then(|| dict0[i0].clone());
+                                    let k1 = opt_c1
+                                        .and_then(|(_, d1)| (i1 < d1_len).then(|| d1[i1].clone()));
+                                    let mut accs = [CompactNumAgg::default(); 10];
+                                    for (ai, p_opt) in fplan.spec_prog_idx.iter().enumerate() {
+                                        accs[ai].cnt = cnt;
+                                        if let Some(ui) = *p_opt {
+                                            accs[ai].saw_float = true;
+                                            accs[ai].add_f64(b_sums[b][ui]);
+                                        }
+                                    }
+                                    out_v.push(((k0, k1), accs));
+                                }
+                                return Some(out_v);
+                            }
+
                             let mut flat = vec![[CompactNumAgg::default(); 10]; n_buckets];
                             let mut used = vec![false; n_buckets];
 
@@ -8935,103 +9307,254 @@ fn exec_bushy_plan(
             // Parallel 64-shard worker-folded general grouped aggregate (`Q04, Q05, Q07, Q08, Q09, Q12, Q16, Q21, Q22`)
             const GEN_SHARDS: usize = 64;
             let any_gen_err = std::sync::atomic::AtomicBool::new(false);
-            let mut worker_gmaps: Vec<Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>> = (0..n_probe_segs)
-                .into_par_iter()
-                .fold(
-                    || {
-                        (0..GEN_SHARDS)
-                            .map(|_| FxMap::<Vec<GKeyElem>, Vec<AggState>>::default())
-                            .collect::<Vec<_>>()
-                    },
-                    |mut gshards: Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>, si| {
-                        use std::hash::{Hash, Hasher};
-                        if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
-                            return gshards;
-                        }
-                        let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
-                            si,
-                            &probe_col_refs,
-                            &local_filters[probe_ri],
-                        ) else {
-                            any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return gshards;
-                        };
-                        let Some((seg, sel)) = loaded else {
-                            return gshards;
-                        };
-                        let tc = seg.tc();
-                        let pcols: Vec<&Col> = probe_col_vec
-                            .iter()
-                            .filter_map(|c| tc.cols.get(c))
-                            .collect();
-                        if pcols.len() != probe_col_vec.len() {
-                            any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                            return gshards;
-                        }
-                        let mut chosen_b = vec![0usize; branches.len()];
-                        let mut tuple = vec![BVal::Null; n_slots];
-                        let mut key_buf: Vec<GKeyElem> = Vec::with_capacity(compiled_groups.len());
+            let mut gen_by_shard: Vec<Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>> =
+                (0..GEN_SHARDS).map(|_| Vec::new()).collect();
+            if compiled_groups.len() <= 4 {
+                #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+                enum InternedGVal {
+                    Unused,
+                    Null,
+                    Bool(bool),
+                    Int(i64),
+                    FloatBits(u64),
+                    StrId(u32),
+                }
+                type WorkerInternState = (
+                    FxMap<[InternedGVal; 4], Vec<AggState>>,
+                    FxMap<Box<str>, u32>,
+                    Vec<Arc<str>>,
+                );
+                let worker_states: Vec<WorkerInternState> = (0..n_probe_segs)
+                    .into_par_iter()
+                    .fold(
+                        || (FxMap::default(), FxMap::default(), Vec::new()),
+                        |mut wst: WorkerInternState, si| {
+                            if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
+                                return wst;
+                            }
+                            let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
+                                si,
+                                &probe_col_refs,
+                                &local_filters[probe_ri],
+                            ) else {
+                                any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return wst;
+                            };
+                            let Some((seg, sel)) = loaded else {
+                                return wst;
+                            };
+                            let tc = seg.tc();
+                            let pcols: Vec<&Col> = probe_col_vec
+                                .iter()
+                                .filter_map(|c| tc.cols.get(c))
+                                .collect();
+                            if pcols.len() != probe_col_vec.len() {
+                                any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return wst;
+                            }
+                            let mut chosen_b = vec![0usize; branches.len()];
+                            let mut tuple = vec![BVal::Null; n_slots];
+                            let (ref mut wmap, ref mut smap, ref mut svec) = wst;
 
-                        for &r_u32 in &sel {
-                            probe_row_recursive(
-                                0,
-                                r_u32 as usize,
-                                &pcols,
-                                &branches,
-                                &branch_probe_key_idxs,
-                                &slot_srcs,
-                                &compiled_residuals,
-                                &mut chosen_b,
-                                &mut tuple,
-                                &mut |tup| {
-                                    key_buf.clear();
-                                    for ge in &compiled_groups {
-                                        key_buf.push(GKeyElem::from_bval(ge.eval(tup)));
-                                    }
-                                    let mut hasher = rustc_hash::FxHasher::default();
-                                    key_buf.hash(&mut hasher);
-                                    let sh = ((hasher.finish().wrapping_mul(0x517c_c1b7_2722_0a95))
-                                        >> 58)
-                                        as usize;
-                                    if let Some(accs) = gshards[sh].get_mut(&key_buf) {
-                                        for (ai, spec) in agg_specs.iter().enumerate() {
-                                            let v = spec
-                                                .arg
-                                                .as_ref()
-                                                .map_or(BVal::Int(1), |je| je.eval(tup));
-                                            accs[ai].update(spec.op, v);
+                            for &r_u32 in &sel {
+                                probe_row_recursive(
+                                    0,
+                                    r_u32 as usize,
+                                    &pcols,
+                                    &branches,
+                                    &branch_probe_key_idxs,
+                                    &slot_srcs,
+                                    &compiled_residuals,
+                                    &mut chosen_b,
+                                    &mut tuple,
+                                    &mut |tup| {
+                                        let mut ikey = [InternedGVal::Unused; 4];
+                                        for (gi, ge) in compiled_groups.iter().enumerate() {
+                                            ikey[gi] = match ge.eval(tup) {
+                                                BVal::Null => InternedGVal::Null,
+                                                BVal::Bool(b) => InternedGVal::Bool(b),
+                                                BVal::Int(i) => InternedGVal::Int(i),
+                                                BVal::Float(f) => InternedGVal::FloatBits(
+                                                    if f == 0.0 {
+                                                        0.0f64.to_bits()
+                                                    } else {
+                                                        f.to_bits()
+                                                    },
+                                                ),
+                                                BVal::Str(s) => {
+                                                    let sid = if let Some(&id) = smap.get(s) {
+                                                        id
+                                                    } else {
+                                                        let id = svec.len() as u32;
+                                                        smap.insert(s.into(), id);
+                                                        svec.push(Arc::from(s));
+                                                        id
+                                                    };
+                                                    InternedGVal::StrId(sid)
+                                                }
+                                            };
                                         }
-                                    } else {
-                                        let mut accs: Vec<AggState> =
-                                            agg_specs.iter().map(|s| AggState::new(s.op)).collect();
-                                        for (ai, spec) in agg_specs.iter().enumerate() {
-                                            let v = spec
-                                                .arg
-                                                .as_ref()
-                                                .map_or(BVal::Int(1), |je| je.eval(tup));
-                                            accs[ai].update(spec.op, v);
+                                        if let Some(accs) = wmap.get_mut(&ikey) {
+                                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                                let v = spec
+                                                    .arg
+                                                    .as_ref()
+                                                    .map_or(BVal::Int(1), |je| je.eval(tup));
+                                                accs[ai].update(spec.op, v);
+                                            }
+                                        } else {
+                                            let mut accs: Vec<AggState> = agg_specs
+                                                .iter()
+                                                .map(|s| AggState::new(s.op))
+                                                .collect();
+                                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                                let v = spec
+                                                    .arg
+                                                    .as_ref()
+                                                    .map_or(BVal::Int(1), |je| je.eval(tup));
+                                                accs[ai].update(spec.op, v);
+                                            }
+                                            wmap.insert(ikey, accs);
                                         }
-                                        gshards[sh].insert(key_buf.clone(), accs);
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            }
+                            wst
+                        },
+                    )
+                    .collect();
+                if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                use std::hash::{Hash, Hasher};
+                let ng = compiled_groups.len();
+                for (wmap, _smap, svec) in worker_states {
+                    let mut sh_maps: Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>> =
+                        (0..GEN_SHARDS).map(|_| FxMap::default()).collect();
+                    for (ikey, accs) in wmap {
+                        let mut gk = Vec::with_capacity(ng);
+                        for item in ikey.iter().take(ng) {
+                            gk.push(match *item {
+                                InternedGVal::Unused | InternedGVal::Null => GKeyElem::Null,
+                                InternedGVal::Bool(b) => GKeyElem::Bool(b),
+                                InternedGVal::Int(i) => GKeyElem::Int(i),
+                                InternedGVal::FloatBits(bits) => GKeyElem::FloatBits(bits),
+                                InternedGVal::StrId(sid) => GKeyElem::Str(svec[sid as usize].clone()),
+                            });
                         }
-                        gshards
-                    },
-                )
-                .collect();
-            if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
-                return None;
-            }
-            let mut gen_by_shard: Vec<Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>> = (0..GEN_SHARDS)
-                .map(|_| Vec::with_capacity(worker_gmaps.len()))
-                .collect();
-            for wv in &mut worker_gmaps {
-                for (sh, m) in wv.iter_mut().enumerate() {
-                    gen_by_shard[sh].push(std::mem::take(m));
+                        let mut hasher = rustc_hash::FxHasher::default();
+                        gk.hash(&mut hasher);
+                        let sh = ((hasher.finish().wrapping_mul(0x517c_c1b7_2722_0a95)) >> 58)
+                            as usize;
+                        sh_maps[sh].insert(gk, accs);
+                    }
+                    for (sh, m) in sh_maps.into_iter().enumerate() {
+                        if !m.is_empty() {
+                            gen_by_shard[sh].push(m);
+                        }
+                    }
+                }
+            } else {
+                let mut worker_gmaps: Vec<Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>> = (0
+                    ..n_probe_segs)
+                    .into_par_iter()
+                    .fold(
+                        || {
+                            (0..GEN_SHARDS)
+                                .map(|_| FxMap::<Vec<GKeyElem>, Vec<AggState>>::default())
+                                .collect::<Vec<_>>()
+                        },
+                        |mut gshards: Vec<FxMap<Vec<GKeyElem>, Vec<AggState>>>, si| {
+                            use std::hash::{Hash, Hasher};
+                            if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
+                                return gshards;
+                            }
+                            let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
+                                si,
+                                &probe_col_refs,
+                                &local_filters[probe_ri],
+                            ) else {
+                                any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return gshards;
+                            };
+                            let Some((seg, sel)) = loaded else {
+                                return gshards;
+                            };
+                            let tc = seg.tc();
+                            let pcols: Vec<&Col> = probe_col_vec
+                                .iter()
+                                .filter_map(|c| tc.cols.get(c))
+                                .collect();
+                            if pcols.len() != probe_col_vec.len() {
+                                any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return gshards;
+                            }
+                            let mut chosen_b = vec![0usize; branches.len()];
+                            let mut tuple = vec![BVal::Null; n_slots];
+                            let mut key_buf: Vec<GKeyElem> =
+                                Vec::with_capacity(compiled_groups.len());
+
+                            for &r_u32 in &sel {
+                                probe_row_recursive(
+                                    0,
+                                    r_u32 as usize,
+                                    &pcols,
+                                    &branches,
+                                    &branch_probe_key_idxs,
+                                    &slot_srcs,
+                                    &compiled_residuals,
+                                    &mut chosen_b,
+                                    &mut tuple,
+                                    &mut |tup| {
+                                        key_buf.clear();
+                                        for ge in &compiled_groups {
+                                            key_buf.push(GKeyElem::from_bval(ge.eval(tup)));
+                                        }
+                                        let mut hasher = rustc_hash::FxHasher::default();
+                                        key_buf.hash(&mut hasher);
+                                        let sh = ((hasher
+                                            .finish()
+                                            .wrapping_mul(0x517c_c1b7_2722_0a95))
+                                            >> 58)
+                                            as usize;
+                                        if let Some(accs) = gshards[sh].get_mut(&key_buf) {
+                                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                                let v = spec
+                                                    .arg
+                                                    .as_ref()
+                                                    .map_or(BVal::Int(1), |je| je.eval(tup));
+                                                accs[ai].update(spec.op, v);
+                                            }
+                                        } else {
+                                            let mut accs: Vec<AggState> = agg_specs
+                                                .iter()
+                                                .map(|s| AggState::new(s.op))
+                                                .collect();
+                                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                                let v = spec
+                                                    .arg
+                                                    .as_ref()
+                                                    .map_or(BVal::Int(1), |je| je.eval(tup));
+                                                accs[ai].update(spec.op, v);
+                                            }
+                                            gshards[sh].insert(key_buf.clone(), accs);
+                                        }
+                                    },
+                                );
+                            }
+                            gshards
+                        },
+                    )
+                    .collect();
+                if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                for wv in &mut worker_gmaps {
+                    for (sh, m) in wv.iter_mut().enumerate() {
+                        gen_by_shard[sh].push(std::mem::take(m));
+                    }
                 }
             }
-            drop(worker_gmaps);
 
             let shard_top_k: Option<usize> = query
                 .limit

@@ -126,6 +126,7 @@ pub mod vector_routes;
 pub mod ward_openai_routes;
 pub mod wasm_reducers;
 pub mod world_commit;
+pub mod world_mount;
 
 // Re-exports
 pub use auth::{ApiKey, AuthConfig, AuthError, AuthenticationManager, JwtClaims, Session};
@@ -1282,6 +1283,12 @@ impl Server {
                 self.kinetic_ontology_runtime.clone(),
             ))
             .merge(world_commit::world_commit_router(
+                world_commit::WorldHttpState {
+                    executor: app_state.query_executor.clone(),
+                    world_rt: self.world_runtime.clone(),
+                },
+            ))
+            .merge(world_mount::world_mount_router(
                 world_commit::WorldHttpState {
                     executor: app_state.query_executor.clone(),
                     world_rt: self.world_runtime.clone(),

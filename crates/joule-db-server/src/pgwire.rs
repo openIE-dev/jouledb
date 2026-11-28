@@ -353,7 +353,7 @@ async fn handle_connection(
 
 /// Inner connection handler, generic over stream type
 async fn handle_connection_inner<R, W>(
-    mut reader: R,
+    mut reader: BufReader<R>,
     mut writer: W,
     executor: Arc<dyn QueryExecutor>,
     config: &PgWireConfig,
@@ -963,29 +963,31 @@ where
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
                 // Send CloseComplete ('3')
                 writer
-                    .write_u8(b'3')
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
-                writer
-                    .write_all(&4i32.to_be_bytes())
+                    .write_all(b"3\x00\x00\x00\x04")
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
             }
 
             b'H' => {
-                // Flush — send all pending output immediately
-                let mut body = vec![0u8; body_len];
-                reader
-                    .read_exact(&mut body)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                // Flush — send pending output immediately when no further pipelined
+                // client bytes are buffered; inside `[B][D][E][H]`xN pipelines, coalesce
+                // buffered frames into a single TCP send on drain or `Sync` ('S').
+                if body_len > 0 {
+                    let mut body = vec![0u8; body_len];
+                    reader
+                        .read_exact(&mut body)
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                }
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
-                writer
-                    .flush()
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                if reader.buffer().is_empty() {
+                    writer
+                        .flush()
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                }
             }
 
             b'X' => {
@@ -1615,7 +1617,11 @@ fn run_statement_inner(
     {
         conn_state.has_custom_guardrails = true;
     }
-    let result = executor.execute(&request);
+    let result = if has_jouledb_guc {
+        executor.execute(&request)
+    } else {
+        executor.execute_wire(&request)
+    };
     if let Ok(ref resp) = result
         && resp.columns.len() == 1
         && resp.columns[0] == "active_branch"
@@ -1773,7 +1779,7 @@ fn type_info_lookup(sql: &str) -> Option<QueryResponse> {
 /// `pg_catalog.pg_class` -> `pg_class` (the catalog tables live unqualified),
 /// skipping string literals.
 #[inline]
-fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+pub(crate) fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
@@ -2852,16 +2858,23 @@ async fn write_message<W: AsyncWriteExt + Unpin>(
     tag: u8,
     body: &[u8],
 ) -> Result<(), PgWireError> {
-    writer
-        .write_u8(tag)
-        .await
-        .map_err(|e| PgWireError::Io(e.to_string()))?;
     let length = (body.len() as i32) + 4;
-    writer
-        .write_all(&length.to_be_bytes())
-        .await
-        .map_err(|e| PgWireError::Io(e.to_string()))?;
-    if !body.is_empty() {
+    let lbytes = length.to_be_bytes();
+    if body.len() <= 251 {
+        let mut frame = [0u8; 256];
+        frame[0] = tag;
+        frame[1..5].copy_from_slice(&lbytes);
+        frame[5..5 + body.len()].copy_from_slice(body);
+        writer
+            .write_all(&frame[..5 + body.len()])
+            .await
+            .map_err(|e| PgWireError::Io(e.to_string()))?;
+    } else {
+        let hdr = [tag, lbytes[0], lbytes[1], lbytes[2], lbytes[3]];
+        writer
+            .write_all(&hdr)
+            .await
+            .map_err(|e| PgWireError::Io(e.to_string()))?;
         writer
             .write_all(body)
             .await

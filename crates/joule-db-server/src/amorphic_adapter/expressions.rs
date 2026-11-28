@@ -285,6 +285,7 @@ impl AmorphicExprEval {
     fn as_i64(val: &AstValue) -> Option<i64> {
         match val {
             AstValue::Int(n) => Some(*n),
+            AstValue::String(s) => s.trim().parse::<i64>().ok(),
             _ => None,
         }
     }
@@ -293,6 +294,7 @@ impl AmorphicExprEval {
         match val {
             AstValue::Float(n) => Some(*n),
             AstValue::Int(n) => Some(*n as f64),
+            AstValue::String(s) => s.trim().parse::<f64>().ok(),
             _ => None,
         }
     }
@@ -520,18 +522,25 @@ impl AmorphicTableStorage {
     ) -> Vec<&'a AmorphicRecord> {
         let table_tag = AmorphicValue::String(table.to_string());
         if let Some(pred) = predicate {
-            if let Some((col, val)) = extract_conjunct_eq_predicate(pred) {
+            if let Some((col, mut val)) = extract_conjunct_eq_predicate(pred) {
                 if matches!(
                     val,
                     AstValue::Int(_) | AstValue::String(_) | AstValue::Bool(_)
                 ) {
                     let type_safe = if let Some(def) = column_defs.iter().find(|d| d.name == col) {
                         let dt = def.data_type.to_uppercase();
+                        let is_int_col = matches!(
+                            dt.as_str(),
+                            "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "SERIAL" | "BIGSERIAL"
+                        );
+                        if is_int_col
+                            && let AstValue::String(ref s) = val
+                            && let Ok(parsed_i) = s.trim().parse::<i64>()
+                        {
+                            val = AstValue::Int(parsed_i);
+                        }
                         match val {
-                            AstValue::Int(_) => matches!(
-                                dt.as_str(),
-                                "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "SERIAL" | "BIGSERIAL"
-                            ),
+                            AstValue::Int(_) => is_int_col,
                             AstValue::String(_) => matches!(
                                 dt.as_str(),
                                 "TEXT" | "VARCHAR" | "CHAR" | "STRING" | "UUID"

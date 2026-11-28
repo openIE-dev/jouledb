@@ -6326,6 +6326,15 @@ pub fn execute_segmented(
     for &(ae, _, _, _, _) in &agg_defs {
         collect_expr_cols(ae, &dt.col_index, &mut rest_col_set);
     }
+    let where_cols_needed_later: HashSet<String> = where_col_set
+        .iter()
+        .filter(|c| rest_col_set.contains(*c))
+        .cloned()
+        .collect();
+    let where_needed_later_vec: Vec<&str> = where_cols_needed_later
+        .iter()
+        .map(String::as_str)
+        .collect();
     rest_col_set.retain(|c| !where_col_set.contains(c));
     let where_cols: Vec<&str> = where_col_set.iter().map(String::as_str).collect();
     let rest_cols: Vec<&str> = rest_col_set.iter().map(String::as_str).collect();
@@ -6480,6 +6489,7 @@ pub fn execute_segmented(
         .copied()
         .filter(|&wc| {
             matches!(proto_tc.cols.get(wc), Some(Col::Text(..)))
+                && !where_cols_needed_later.contains(wc)
                 && !rest_cols.contains(&wc)
                 && raw_preds.iter().all(|p| match p {
                     Pred::Cmp {
@@ -6529,7 +6539,13 @@ pub fn execute_segmented(
                 zones: HashMap::new(),
             };
             if verdict == SegVerdict::AllMatch || raw_preds.is_empty() {
-                return Some((empty_tc(), None));
+                if where_needed_later_vec.is_empty() {
+                    return Some((empty_tc(), None));
+                }
+                let tc = dt
+                    .load_segment_columns(si, &where_needed_later_vec)
+                    .ok()?;
+                return Some((tc, None));
             }
             if raw_text_cmp_only_cols.is_empty() {
                 let seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;

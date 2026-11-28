@@ -241,6 +241,7 @@ pub(crate) struct HoloLock {
     /// so row readers and writers always see every committed row; the
     /// background thread materializes them once writes go idle.
     cols_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    non_ram_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 /// Small pool (a quarter of the cores, at least one) for background
@@ -412,6 +413,8 @@ impl HoloLock {
         let last = last_bulk_ms.clone();
         let cols_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cols_flag = cols_pending.clone();
+        let non_ram_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let bg_epoch_ctr = non_ram_epoch.clone();
         let writers_waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let waiting = writers_waiting.clone();
         let epoch = std::time::Instant::now();
@@ -431,6 +434,7 @@ impl HoloLock {
                             >= Self::IDLE_MS
                         {
                             if let Ok(mut g) = lock.try_write() {
+                                bg_epoch_ctr.fetch_add(1, std::sync::atomic::Ordering::Release);
                                 let _ = g.materialize_pending(Self::MATERIALIZE_STEP);
                                 if g.pending_rows() == 0 {
                                     cols_flag.store(false, std::sync::atomic::Ordering::Release);
@@ -516,6 +520,7 @@ impl HoloLock {
             sync,
             writers_waiting,
             cols_pending,
+            non_ram_epoch,
         }
     }
 
@@ -536,7 +541,18 @@ impl HoloLock {
             sync: None,
             writers_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cols_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            non_ram_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
+    }
+
+    #[inline]
+    pub(crate) fn non_ram_epoch(&self) -> u64 {
+        self.non_ram_epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn has_cols_pending(&self) -> bool {
+        self.cols_pending.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn settle_if_cols_pending(&self) {
@@ -622,6 +638,8 @@ impl HoloLock {
     }
 
     fn settle_locked(&self, g: &mut DurableAmorphicStore) {
+        self.non_ram_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
         if g.pending_rows() > 0 {
             if let Err(e) = g.settle_pending() {
                 tracing::error!("materializing bulk rows: {e}");
@@ -683,6 +701,8 @@ impl HoloLock {
                 Err(std::sync::PoisonError::new((g, None)))
             }
             Ok(mut g) => {
+                self.non_ram_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
                 }
@@ -709,6 +729,8 @@ impl HoloLock {
                 }))
             }
             Ok(mut g) => {
+                self.non_ram_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if settle && self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
                 }
@@ -804,11 +826,32 @@ impl CachedTableSchema {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EqIntBucketAgg {
+    pub epoch: u64,
+    pub row_cnt: u64,
+    pub val_cnt: u64,
+    pub isum: i128,
+    pub exact: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct EqIntAggIndex {
+    /// Registered `(eq_col, agg_col)` pairs per `table` (`agg_col == ""` means `COUNT(*)`-only).
+    pub specs_by_table: HashMap<String, Vec<(String, String)>>,
+    /// Cached buckets keyed by `(table, eq_col, agg_col)` -> `(eq_int_val -> EqIntBucketAgg)`.
+    pub buckets: HashMap<(String, String, String), HashMap<i64, EqIntBucketAgg>>,
+}
+
 pub struct AmorphicTableStorage {
-    store: HoloLock,
+    pub(crate) store: HoloLock,
     db_path: std::path::PathBuf,
     /// Cached `(columns, column_defs, constraint_flags)` per table, invalidated only on DDL/schema mutation.
     pub(crate) schema_cache: std::sync::RwLock<HashMap<String, CachedTableSchema>>,
+    /// Fast flag set once at least one integer equality-aggregate bucket is cached.
+    pub(crate) has_eq_agg_cache: std::sync::atomic::AtomicBool,
+    /// Exact algebraic `O(1)` equality-aggregate cache (`COUNT(*)`, `COUNT(c)`, `SUM(c)`, `AVG(c)`).
+    pub(crate) eq_agg_cache: std::sync::RwLock<EqIntAggIndex>,
     /// Atomic count of active SQL triggers (zero-lock OLTP fast-path when `0`).
     pub(crate) trigger_count: std::sync::atomic::AtomicUsize,
     /// Atomic count of active fulltext indexes (zero-lock OLTP fast-path when `0`).
@@ -867,6 +910,8 @@ impl AmorphicTableStorage {
             store: HoloLock::new(store),
             db_path,
             schema_cache: std::sync::RwLock::new(HashMap::new()),
+            has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
+            eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
             trigger_count: std::sync::atomic::AtomicUsize::new(init_triggers),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(init_fts),
             view_count: std::sync::atomic::AtomicUsize::new(init_views),
@@ -883,6 +928,8 @@ impl AmorphicTableStorage {
             store: HoloLock::new_ephemeral(store),
             db_path: std::path::PathBuf::new(),
             schema_cache: std::sync::RwLock::new(HashMap::new()),
+            has_eq_agg_cache: std::sync::atomic::AtomicBool::new(false),
+            eq_agg_cache: std::sync::RwLock::new(EqIntAggIndex::default()),
             trigger_count: std::sync::atomic::AtomicUsize::new(0),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(0),
             view_count: std::sync::atomic::AtomicUsize::new(0),
@@ -1516,6 +1563,96 @@ impl AmorphicTableStorage {
             let out_names: Vec<String> = proj_cols.iter().map(|(_, o)| o.clone()).collect();
             Some((out_names, rows, truncated))
         } else {
+            // Fast `O(1)` algebraic equality-aggregate index path for `WHERE eq_col = int_val`
+            // over `COUNT(*)`, `COUNT(c)`, `SUM(c)`, `AVG(c)` over at most 1 column `c` (`0` `store.read()` contention!).
+            let mut single_agg_col: Option<&str> = None;
+            let mut eligible_eq_agg = matches!(eq_val, AstValue::Int(_));
+            if eligible_eq_agg {
+                for (kind, _) in &agg_specs {
+                    match kind {
+                        DirectAggKind::CountStar => {}
+                        DirectAggKind::Count(c)
+                        | DirectAggKind::Sum(c)
+                        | DirectAggKind::Avg(c) => match single_agg_col {
+                            None => single_agg_col = Some(c.as_str()),
+                            Some(prev) if prev == c.as_str() => {}
+                            Some(_) => {
+                                eligible_eq_agg = false;
+                                break;
+                            }
+                        },
+                        DirectAggKind::Min(_) | DirectAggKind::Max(_) => {
+                            eligible_eq_agg = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if eligible_eq_agg
+                && let AstValue::Int(eq_k) = eq_val
+                && !self.store.has_cols_pending()
+                && self
+                    .has_eq_agg_cache
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                let cur_epoch = self.store.non_ram_epoch();
+                let agg_key_col = single_agg_col.unwrap_or("");
+                let hit_bucket = self.eq_agg_cache.read().ok().and_then(|idx| {
+                    idx.buckets
+                        .get(&(
+                            table.to_string(),
+                            eq_col.clone(),
+                            agg_key_col.to_string(),
+                        ))
+                        .and_then(|m| m.get(&eq_k).copied())
+                });
+                if let Some(b) = hit_bucket
+                    && b.epoch == cur_epoch
+                    && b.exact
+                {
+                    let out_names: Vec<String> =
+                        agg_specs.iter().map(|(_, o)| o.clone()).collect();
+                    let mut out_row = Vec::with_capacity(agg_specs.len());
+                    for (kind, _) in &agg_specs {
+                        let v = match kind {
+                            DirectAggKind::CountStar => {
+                                serde_json::Value::Number(serde_json::Number::from(b.row_cnt))
+                            }
+                            DirectAggKind::Count(_) => {
+                                serde_json::Value::Number(serde_json::Number::from(b.val_cnt))
+                            }
+                            DirectAggKind::Sum(_) => {
+                                if b.val_cnt == 0 {
+                                    serde_json::Value::Null
+                                } else if let Ok(i) = i64::try_from(b.isum) {
+                                    serde_json::Value::Number(serde_json::Number::from(i))
+                                } else {
+                                    serde_json::Number::from_f64(b.isum as f64)
+                                        .map(serde_json::Value::Number)
+                                        .unwrap_or(serde_json::Value::Null)
+                                }
+                            }
+                            DirectAggKind::Avg(_) => {
+                                if b.val_cnt == 0 {
+                                    serde_json::Value::Null
+                                } else {
+                                    serde_json::Number::from_f64(
+                                        (b.isum as f64) / (b.val_cnt as f64),
+                                    )
+                                    .map(serde_json::Value::Number)
+                                    .unwrap_or(serde_json::Value::Null)
+                                }
+                            }
+                            DirectAggKind::Min(_) | DirectAggKind::Max(_) => {
+                                serde_json::Value::Null
+                            }
+                        };
+                        out_row.push(v);
+                    }
+                    return Some((out_names, vec![out_row], false));
+                }
+            }
+
             #[derive(Default)]
             struct RegAcc {
                 cnt: u64,
@@ -1541,11 +1678,13 @@ impl AmorphicTableStorage {
                 .collect();
 
             let store = self.store.read().ok()?;
+            let mut row_cnt_total = 0u64;
             let mut non_numeric_abort = false;
             store.for_each_record_equal(&eq_col, &amorphic_val, |r| {
                 if r.get(TABLE_FIELD) != Some(&table_tag) {
                     return true;
                 }
+                row_cnt_total += 1;
                 for (ai, (kind, _)) in agg_specs.iter().enumerate() {
                     let acc = &mut accs[ai];
                     match kind {
@@ -1585,6 +1724,55 @@ impl AmorphicTableStorage {
                 }
                 true
             });
+            if eligible_eq_agg
+                && !non_numeric_abort
+                && let AstValue::Int(eq_k) = eq_val
+                && !accs.iter().any(|a| a.saw_float)
+            {
+                let snap_epoch = self.store.non_ram_epoch();
+                let agg_key_col = single_agg_col.unwrap_or("").to_string();
+                // Extract `val_cnt` and `isum` from any column-referencing spec (or `row_cnt_total` when `COUNT(*)`-only).
+                let mut val_cnt = row_cnt_total;
+                let mut isum = 0i128;
+                for ((kind, _), acc) in agg_specs.iter().zip(accs.iter()) {
+                    match kind {
+                        DirectAggKind::Count(_) => {
+                            val_cnt = acc.cnt;
+                        }
+                        DirectAggKind::Sum(_) | DirectAggKind::Avg(_) => {
+                            val_cnt = acc.cnt;
+                            isum = acc.isum;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if let Ok(mut idx) = self.eq_agg_cache.write() {
+                    let specs = idx.specs_by_table.entry(table.to_string()).or_default();
+                    let pair = (eq_col.clone(), agg_key_col.clone());
+                    if !specs.contains(&pair) && specs.len() < 16 {
+                        specs.push(pair);
+                    }
+                    let bmap = idx
+                        .buckets
+                        .entry((table.to_string(), eq_col.clone(), agg_key_col))
+                        .or_default();
+                    if bmap.len() < 65_536 {
+                        bmap.insert(
+                            eq_k,
+                            EqIntBucketAgg {
+                                epoch: snap_epoch,
+                                row_cnt: row_cnt_total,
+                                val_cnt,
+                                isum,
+                                exact: true,
+                            },
+                        );
+                        self.has_eq_agg_cache
+                            .store(true, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
             drop(store);
             if non_numeric_abort {
                 return None;

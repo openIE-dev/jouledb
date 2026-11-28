@@ -236,6 +236,7 @@ pub struct WorldRuntime {
     outbox: RwLock<Vec<KineticOutboxEntry>>,
     data_conflicts: RwLock<BTreeMap<String, RecordedDataConflict>>,
     cached_vfs_snapshots: RwLock<HashMap<(String, String), Arc<BTreeMap<String, Vec<u8>>>>>,
+    mount_registry: Arc<crate::world_mount::WorldMountRegistry>,
 }
 
 impl Default for WorldRuntime {
@@ -321,7 +322,32 @@ impl WorldRuntime {
             outbox: RwLock::new(Vec::new()),
             data_conflicts: RwLock::new(BTreeMap::new()),
             cached_vfs_snapshots: RwLock::new(HashMap::new()),
+            mount_registry: Arc::new(crate::world_mount::WorldMountRegistry::new()),
         }
+    }
+
+    pub fn mount_registry(&self) -> &Arc<crate::world_mount::WorldMountRegistry> {
+        &self.mount_registry
+    }
+
+    pub fn capability_policy(&self, world: &str) -> Option<WorldCapabilityPolicy> {
+        self.capabilities.read().ok().and_then(|m| m.get(world).cloned())
+    }
+
+    pub fn list_active_worlds(&self) -> Vec<String> {
+        self.worlds
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|d| !d.aborted)
+                    .map(|d| d.name.clone())
+                    .collect()
+            })
+            .unwrap_or_else(|_| vec!["main".to_string()])
+    }
+
+    pub fn vfs_root_hex(&self, world: &str) -> Result<String, QueryErrorResponse> {
+        self.compute_vfs_root(world)
     }
 
     pub fn branch_manager(&self) -> &Arc<BranchManager> {
@@ -663,6 +689,45 @@ impl WorldRuntime {
             });
         }
         Ok((norm, scrubbed, op.op_id))
+    }
+
+    pub fn read_vfs_bytes(
+        &self,
+        world: &str,
+        path: &str,
+    ) -> Result<Option<Vec<u8>>, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        self.agentfs
+            .read_file(world, &norm)
+            .map_err(|e| sqlstate_err("53200", e.to_string()))
+    }
+
+    pub fn write_vfs_bytes(
+        &self,
+        world: &str,
+        path: &str,
+        data: &[u8],
+        actor: &str,
+    ) -> Result<String, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        if let Ok(utf8_text) = std::str::from_utf8(data) {
+            let (written_norm, _, _) = self.write_vfs_file(world, &norm, utf8_text, actor, None)?;
+            return Ok(written_norm);
+        }
+        self.agentfs
+            .write_file(world, &norm, data)
+            .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        Ok(norm)
     }
 
     pub fn read_vfs_file(
@@ -1319,6 +1384,10 @@ impl WorldRuntime {
             "sys_world_conflicts" => Some(self.virtual_table_conflicts()),
             "sys_world_capabilities" => Some(self.virtual_table_capabilities(main_executor)),
             "sys_world_outbox" => Some(self.virtual_table_outbox()),
+            "sys_world_mounts" => {
+                let worlds = self.list_active_worlds();
+                Some(self.mount_registry.virtual_table_mounts(&worlds))
+            }
             _ => None,
         }
     }
@@ -1924,6 +1993,7 @@ pub fn is_world_sql(sql: &str) -> bool {
         || up.starts_with("CHECKOUT WORLD ")
         || up == "SHOW WORLDS"
         || up.starts_with("SHOW WORLDS;")
+        || up.starts_with("SHOW WORLD MOUNTS")
         || up.starts_with("COMMIT WORLD")
         || up.starts_with("DIFF WORLD ")
         || up.starts_with("MERGE WORLD ")
@@ -1953,6 +2023,15 @@ pub fn execute_world_sql(
         ("SHOW", "WORLDS") => {
             let (cols, rows) = world_rt.list_worlds_rows(main_executor);
             Ok(world_rows_resp(cols, rows, None, start, "world-commit-list"))
+        }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("MOUNTS")) =>
+        {
+            let worlds = world_rt.list_active_worlds();
+            let (cols, rows) = world_rt.mount_registry().virtual_table_mounts(&worlds);
+            Ok(world_rows_resp(cols, rows, None, start, "world-mount-list"))
         }
         ("FORK" | "CREATE", "WORLD") => {
             let name = toks.get(2).cloned().ok_or_else(|| {
@@ -2303,7 +2382,7 @@ pub fn execute_world_sql(
             ))
         }
         ("WORLD", sub) => execute_world_subcommand(
-            world_rt,
+            &main_executor.world_runtime_handle(),
             sub,
             &toks,
             active_branch.unwrap_or("main"),
@@ -2318,7 +2397,7 @@ pub fn execute_world_sql(
 }
 
 fn execute_world_subcommand(
-    world_rt: &WorldRuntime,
+    world_rt: &Arc<WorldRuntime>,
     sub: &str,
     toks: &[String],
     default_world: &str,
@@ -2588,6 +2667,132 @@ fn execute_world_subcommand(
                 Some(1),
                 start,
                 "world-conflict-resolve",
+            ))
+        }
+        ("MOUNT" | "START", "NFS") => {
+            // WORLD MOUNT NFS [PORT <u16>]
+            let mut port = 0u16;
+            let mut i = 3usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("PORT") {
+                    i += 1;
+                    port = toks.get(i).and_then(|s| s.parse().ok()).unwrap_or(0);
+                } else if let Ok(p) = toks[i].parse::<u16>() {
+                    port = p;
+                }
+                i += 1;
+            }
+            let info = crate::world_mount::ensure_world_nfs_server_sync(world_rt.clone(), port)?;
+            Ok(world_rows_resp(
+                vec![
+                    "port".into(),
+                    "bind_addr".into(),
+                    "macos_mount_template".into(),
+                    "linux_mount_template".into(),
+                    "already_running".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(info.port as i64),
+                    serde_json::json!(info.bind_addr),
+                    serde_json::json!(info.macos_mount_template),
+                    serde_json::json!(info.linux_mount_template),
+                    serde_json::json!(info.already_running),
+                ]],
+                Some(1),
+                start,
+                "world-mount-nfsv3",
+            ))
+        }
+        ("EXEC", _) => {
+            // WORLD EXEC [IN <world>] CMD '<program>' [ARGS '<a1> <a2>'] [CWD '<dir>'] [TIMEOUT_MS <u64>]
+            let mut world = default_world.to_string();
+            let mut program = String::new();
+            let mut args: Vec<String> = Vec::new();
+            let mut cwd = None;
+            let mut timeout_ms = None;
+            let mut i = 2usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "CMD" | "PROGRAM" => {
+                        i += 1;
+                        if let Some(raw_cmd) = toks.get(i) {
+                            let parts = tokenize_world_sql(raw_cmd);
+                            if let Some((first, rest)) = parts.split_first() {
+                                program = first.clone();
+                                args.extend(rest.iter().cloned());
+                            }
+                        }
+                    }
+                    "ARGS" => {
+                        i += 1;
+                        if let Some(raw_args) = toks.get(i) {
+                            if let Ok(parsed_json) = serde_json::from_str::<Vec<String>>(raw_args) {
+                                args.extend(parsed_json);
+                            } else {
+                                args.extend(tokenize_world_sql(raw_args));
+                            }
+                        }
+                    }
+                    "CWD" => {
+                        i += 1;
+                        cwd = toks.get(i).cloned();
+                    }
+                    "TIMEOUT_MS" => {
+                        i += 1;
+                        timeout_ms = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if program.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD EXEC requires CMD '<program ...>'",
+                    1,
+                    1,
+                ));
+            }
+            let rec = crate::world_mount::exec_in_world(
+                world_rt,
+                &world,
+                &crate::world_mount::WorldExecReq {
+                    program,
+                    args,
+                    cwd,
+                    actor: Some("sql-world-exec".into()),
+                    timeout_ms,
+                },
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "runtime_mode".into(),
+                    "exit_code".into(),
+                    "stdout".into(),
+                    "stderr".into(),
+                    "files_created".into(),
+                    "files_modified".into(),
+                    "files_deleted".into(),
+                    "new_vfs_root".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.runtime_mode),
+                    serde_json::json!(rec.exit_code),
+                    serde_json::json!(rec.stdout),
+                    serde_json::json!(rec.stderr),
+                    serde_json::json!(rec.files_created.len() as i64),
+                    serde_json::json!(rec.files_modified.len() as i64),
+                    serde_json::json!(rec.files_deleted.len() as i64),
+                    serde_json::json!(rec.new_vfs_root),
+                ]],
+                Some(rec.files_created.len() + rec.files_modified.len() + rec.files_deleted.len()),
+                start,
+                "world-exec-cow-overlay",
             ))
         }
         _ => Err(QueryErrorResponse::syntax_error(

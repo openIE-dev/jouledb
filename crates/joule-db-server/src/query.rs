@@ -269,6 +269,12 @@ pub trait QueryExecutor: Send + Sync {
     fn world_runtime(&self) -> Option<Arc<crate::world_commit::WorldRuntime>> {
         None
     }
+
+    /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
+    /// Vega-Lite visualization hints and per-query hardware receipt metadata.
+    fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
+        self.execute(request)
+    }
 }
 
 /// Rows per validated insert batch in bulk COPY / file import (one store
@@ -1267,6 +1273,42 @@ impl QueryExecutor for SimpleQueryExecutor {
             );
         }
 
+        result
+    }
+
+    fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
+        let start = Instant::now();
+        let spawn_watchdog_ms = request.query_timeout_ms.filter(|&ms| ms > 0 && ms < 5_000);
+        if spawn_watchdog_ms.is_some() {
+            return self.execute(request);
+        }
+        let mut result = self.execute_inner(request, start);
+        if let Ok(ref mut response) = result
+            && self.max_result_rows > 0
+            && response.rows.len() > self.max_result_rows
+        {
+            response.rows.truncate(self.max_result_rows);
+            response.truncated = true;
+            response.warnings.push(format!(
+                "Result truncated to {} rows (max_result_rows limit)",
+                self.max_result_rows
+            ));
+        }
+        if self.slow_query_threshold_ms > 0 {
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            if elapsed_ms >= self.slow_query_threshold_ms {
+                let sql_preview: String = request.sql.chars().take(200).collect();
+                let row_count = result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+                let status = if result.is_ok() { "OK" } else { "ERROR" };
+                tracing::warn!(
+                    sql = %sql_preview,
+                    elapsed_ms = elapsed_ms,
+                    rows = row_count,
+                    status = status,
+                    "Slow query detected"
+                );
+            }
+        }
         result
     }
 }
@@ -2373,7 +2415,11 @@ impl SimpleQueryExecutor {
                     || b[..7].eq_ignore_ascii_case(b"INSERT ")
                     || b[..7].eq_ignore_ascii_case(b"DELETE ")
                     || b[..7].eq_ignore_ascii_case(b"CREATE ")))
-                && !trimmed.contains('{') // SPARQL `SELECT ?x WHERE { ... }` uses `{`
+                && !trimmed.contains('{') // SPARQL / CQL replication map
+                && !trimmed.contains('.') // CQL `ks.table`
+                && !crate::pgwire::contains_ascii_ci(b, b"keyspace")
+                && !crate::pgwire::contains_ascii_ci(b, b"allow filtering")
+                && !crate::pgwire::contains_ascii_ci(b, b"using ttl")
         };
 
         if !is_plain_sql_lead {

@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.20.0
+ * @openie/jouledb v0.21.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.20.0";
+export const VERSION = "0.21.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -155,6 +155,21 @@ export class JouleDBClient {
       kind,
       target_uri: targetUri,
       payload,
+    });
+  }
+
+  /** Start zero-daemon loopback RFC 1813 NFSv3 + MOUNTv3 server for WorldCommit workspaces. */
+  async startWorldNfs(port = 0) {
+    return this._request("POST", "/api/v1/worlds/nfs/start", { port });
+  }
+
+  /** Execute an unmodified POSIX binary or WASI module over a WorldCommit CoW VFS overlay. */
+  async execWorld(world, program, args = [], options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/exec`, {
+      program,
+      args,
+      cwd: options.cwd ?? "/",
+      timeout_ms: options.timeoutMs ?? 15000,
     });
   }
 }

@@ -265,6 +265,13 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.world_runtime()
     }
 
+    fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
+        if self.ledger_collector.is_some() {
+            return self.execute(request);
+        }
+        self.inner.execute_wire(request)
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let t_all = std::time::Instant::now();
         // Classify the SQL statement for energy tracking

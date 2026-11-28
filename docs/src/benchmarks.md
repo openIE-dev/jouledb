@@ -1,6 +1,6 @@
-# Benchmarks, Consensus Verification & Subsystem Smoke Tests (`v0.20.0`)
+# Benchmarks, Consensus Verification & Subsystem Smoke Tests (`v0.21.0`)
 
-> **Audit Remediation & Evidence Standard (`v0.20.0`):** Earlier `v0.2.8`–`v1.0.0` documentation presented 36 in-process micro-harnesses and synthetic simulations as *"36 / 36 Certified Global Benchmark Pillars"*, including synthetic frontier AI exam routes (`frontier_exam_routes.rs`). **All synthetic frontier AI benchmark claims remain retracted and `frontier_exam_routes.rs` has been deleted.**
+> **Audit Remediation & Evidence Standard (`v0.21.0`):** Earlier `v0.2.8`–`v1.0.0` documentation presented 36 in-process micro-harnesses and synthetic simulations as *"36 / 36 Certified Global Benchmark Pillars"*, including synthetic frontier AI exam routes (`frontier_exam_routes.rs`). **All synthetic frontier AI benchmark claims remain retracted and `frontier_exam_routes.rs` has been deleted.**
 >
 > Below we strictly separate **(1) reproducible external dataset, multi-table `TPC-H` (`SF=0.1..10.0`), physical-NVMe core-banking & multi-client `pgwire` OLTP, sub-millisecond lazy CoW branching, `LTCB` (`enwik8`/`enwik9`) `Joules-per-Bit` compression, & multi-host WAN consensus evaluations** (with every win, loss, memory profile, and architectural bottleneck reported openly) from **(2) fast in-process functional smoke checks**, and tag every energy figure as **`reported_j`** (hardware RAPL / SMC counters) or **`est_j`** / **`analytical_est`** (modeled).
 
@@ -40,14 +40,14 @@
 
 ## 2. Official 22-Query `TPC-H` Relational Suite (`tpch_queries()`, 8 Tables, `SF = 0.1`, `1.0` & `10.0`) vs. DuckDB `2.0.1`
 
-- **Harness & Raw Artifacts:** [`bench/tpch_official.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/tpch_official.py), [`tpch_official_sf01.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_official_sf01.json), [`tpch_sf1_v019.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf1_v019.json), **[`tpch_sf10_v019.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf10_v019.json)**.
-- **Methodology:** Generates standard 8-table `TPC-H` Parquet fixtures via DuckDB `dbgen(sf=...)` on physical NVMe (`--work-dir /var/tmp`), loads them into JouleDB `0.20.0` over TCP `pgwire`, and runs all **22 official `tpch_queries()` (`Q01..Q22`)** unmodified via `columnar_join.rs` (boundary-stitched disjoint `.jcol` segment `CompactNumAgg` + `PK-FD` group-by compression + 3-hop semi-join pushdown + fused `NeqExists`) against DuckDB `2.0.1` (`rapl-package` **`reported_j`**).
+- **Harness & Raw Artifacts:** [`bench/tpch_official.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/tpch_official.py), [`tpch_official_sf01.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_official_sf01.json), [`tpch_sf1_v021.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf1_v021.json), **[`tpch_sf10_v021.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf10_v021.json)**.
+- **Methodology:** Generates standard 8-table `TPC-H` Parquet fixtures via DuckDB `dbgen(sf=...)` on physical NVMe (`--work-dir /var/tmp`), loads them into JouleDB `0.21.0` over TCP `pgwire`, and runs all **22 official `tpch_queries()` (`Q01..Q22`)** unmodified via `columnar_join.rs` (stackless `FlatNumProg` slice evaluation + boundary-stitched disjoint `.jcol` segment `CompactNumAgg` + `PK-FD` group-by compression + 2-key Snowflake `KeyIn` pushdown + fused `NeqExists`) against DuckDB `2.0.1` (`rapl-package` **`reported_j`**).
 
 | `TPC-H` Scale | Total Rows (8 Tables) | Parquet Load (`DuckDB` vs `JouleDB`) | Post-Load RSS (`VmHWM` Peak) | Verified Exact (`Faster`) | Total 22-Query Time (`DuckDB` vs `JouleDB`) | Geomean Latency (`JouleDB / DuckDB`) |
 |---|---:|---:|---:|---:|---:|---:|
 | **`SF = 0.1`** | `866,602` rows | `0.430 s` (`12.2 J`) vs `1.380 s` (`54.5 J`) | **`780.8 MB`** (`939.3 MB`) | **`22 / 22` (`5` wins)** | `88.2 ms` vs **`253.0 ms`** | **`1.99×` slower** (`median 2.16×`) |
-| **`SF = 1.0`** | `8,661,245` rows (`6.0M` `lineitem`) | `1.421 s` (`135.0 J`) vs `5.127 s` (`318.3 J`) | **`189.7 MB`** (**`459.5 MB`**) | **`22 / 22` (`0` err)** | `276.0 ms` vs **`972.4 ms`** (**sub-second**) | **`3.36×` slower** (`median 3.27×`, down from `6.18×`) |
-| **`SF = 10.0`** | **`86,586,082` rows (`60.0M` `lineitem`)** | `8.459 s` vs `52.441 s` | **`743.4 MB`** (**`1,251.3 MB`**) | **`22 / 22` (`0` err)** | `1,010.2 ms` vs **`5,458.3 ms`** (**`2.97×` faster vs `v0.15`**) | **`5.04×` slower** (`median 5.26×`, down from `16.03×`) |
+| **`SF = 1.0`** | `8,661,245` rows (`6.0M` `lineitem`) | `1.604 s` vs `5.706 s` | **`111.2 MB`** (**`370.5 MB`**) | **`22 / 22` (`0` err)** | `296.4 ms` vs **`1,081.2 ms`** (`927.5 ms` peak) | **`3.31×` slower** (`median 3.59×`, down from `6.18×`) |
+| **`SF = 10.0`** | **`86,586,082` rows (`60.0M` `lineitem`)** | `8.445 s` vs `56.762 s` | **`664.7 MB`** (**`1,179.3 MB`**) | **`22 / 22` (`0` err)** | `1,075.9 ms` vs **`5,618.6 ms`** (`5,458.3 ms` peak) | **`4.83×` slower** (`median 4.99×`, down from `16.03×`) |
 
 ### Selected Per-Query `TPC-H` Latencies (`SF = 0.1`, `SF = 1.0` & `SF = 10.0`, `reported_j`)
 
@@ -64,15 +64,15 @@
 
 ## 3. Head-to-Head `100`-Warehouse Physical-NVMe TCP `pgwire` OLTP vs. `PostgreSQL 16.16` & `SQLite 3.53.1`
 
-- **Harness & Raw Artifact:** [`bench/oltp_pgwire.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/oltp_pgwire.py), [`oltp_pgwire_100wh.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/oltp_pgwire_100wh.json) (`--work-dir /var/tmp` NVMe, `idle_watts = 10.03 W`, `invariant_verified = true` across all 5 runs).
+- **Harness & Raw Artifact:** [`bench/oltp_pgwire.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/oltp_pgwire.py), [`oltp_pgwire_v021.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/oltp_pgwire_v021.json) (`--work-dir /var/tmp` NVMe, `rapl-package` `reported_j`, `invariant_verified = true` across all 5 runs).
 
 | Engine & Wire Mode (`invariant_verified = true`) | `c = 1` TPS (`p50`) | `c = 4` TPS (`p50`, `p95`) | `c = 8` TPS (`p50`, `p95`) | `c = 16` TPS (`p50`, `mJ/txn`) | Committed Writes |
 |---|---:|---:|---:|---:|---:|
-| **JouleDB `0.18.0` (`pgwire` Simple, Decoupled `log_atomic_tx_fast`)** | **`3,697.98`** (`0.137 ms`) | **`5,069.30`** (`0.537 ms`, **`1.90 ms`**) | `4,094.67` (`0.676 ms`, `6.71 ms`) | **`5,474.86`** (`0.926 ms`, `11.94 mJ`) | `43,783` |
-| **JouleDB `0.18.0` (`pgwire` Pipeline, Decoupled `log_atomic_tx_fast`)** | `1,083.79` (`0.137 ms`) | **`2,486.05`** (`0.579 ms`, **`5.06 ms`**) | `4,342.65` (`0.633 ms`, `5.59 ms`) | **`6,364.75`** (`0.851 ms`, **`9.57 mJ`**) | `34,071` |
-| **PostgreSQL `16.16` (`pgwire` Simple, 4-RTT + NVMe `fsync`)** | `1,139.42` (`0.073 ms`) | `2,614.86` (`0.089 ms`, `5.11 ms`) | **`4,901.20`** (`0.148 ms`, `5.47 ms`) | **`10,081.67`** (`0.250 ms`, `3.98 mJ`) | `44,780` |
-| **PostgreSQL `16.16` (`pgwire` Pipeline, 1-RTT + NVMe `fsync`)** | **`1,161.69`** (`0.071 ms`) | `2,386.67` (`0.103 ms`, `5.74 ms`) | **`5,275.86`** (`0.126 ms`, `5.10 ms`) | **`10,205.75`** (`0.238 ms`, `3.68 mJ`) | `45,496` |
-| **SQLite `3.53.1` (Embedded in-proc C API, NVMe `WAL`, `NORMAL`)** | `44,204.91` (`0.005 ms`) | `87,633.29` (`0.006 ms`, `0.04 ms`) | `98,374.22` (`0.007 ms`, `0.06 ms`) | **`111,079.64`** (`0.007 ms`, `0.36 mJ`) | `845,139` (in-proc) |
+| **JouleDB `0.21.0` (`pgwire` Simple, `execute_wire` + `EqIntAggIndex`)** | **`3,317.40`** (`0.064 ms`) | **`7,604.91`** (`0.101 ms`, **`1.90 ms`**) | **`11,204.25`** (`0.118 ms`, **`2.37 ms`**) | `6,317.86` (`0.352 ms`, `17.73 mJ`) | `42,555` |
+| **JouleDB `0.21.0` (`pgwire` Pipeline, `Flush` Coalescing + `EqIntAggIndex`)** | **`1,316.79`** (`0.058 ms`) | **`2,653.31`** (`0.104 ms`, **`5.10 ms`**) | **`5,153.47`** (`0.163 ms`, `5.12 ms`) | **`9,055.74`** (`0.359 ms`, `11.49 mJ`) | `27,117` |
+| **PostgreSQL `16.16` (`pgwire` Simple, 4-RTT + NVMe `fsync`)** | `1,305.69` (`0.093 ms`) | `2,800.70` (`0.099 ms`, `4.92 ms`) | `4,928.99` (`0.163 ms`, `5.31 ms`) | **`9,081.63`** (`0.290 ms`, `8.98 mJ`) | `27,021` |
+| **PostgreSQL `16.16` (`pgwire` Pipeline, 1-RTT + NVMe `fsync`)** | `1,250.19` (`0.081 ms`) | `2,630.94` (`0.106 ms`, `5.14 ms`) | `5,087.26` (`0.155 ms`, `5.11 ms`) | **`10,147.59`** (`0.324 ms`, `8.34 mJ`) | `28,521` |
+| **SQLite `3.53.1` (Embedded in-proc C API, NVMe `WAL`, `NORMAL`)** | `41,799.60` (`0.006 ms`) | `82,264.52` (`0.007 ms`, `0.05 ms`) | `81,700.38` (`0.008 ms`, `0.08 ms`) | **`73,191.57`** (`0.009 ms`, `1.63 mJ`) | `431,445` (in-proc) |
 
 ### 3.2 Head-to-Head Core Banking Double-Entry Ledger (`4 / 4` Regime Sweep vs. `PostgreSQL 16.16`)
 
@@ -104,7 +104,7 @@
 
 ---
 
-## 6. `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) & Academic Frontier SQL (`v0.20.0`, `reported_j`)
+## 6. `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) & Academic Frontier SQL (`v0.21.0`, `reported_j`)
 
 - **Harness & Raw Artifact:** [`bench/v020_academic_sota_bench.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/v020_academic_sota_bench.py), **[`v020_academic_sota_swot_bench.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/v020_academic_sota_swot_bench.json)**, [`tpch_sf10_v020.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf10_v020.json) (`rapl-package` **`reported_j`**):
   - **`WorldCommit` vs. POSIX `git worktree` (`16` Parallel Agents over `25` VFS files + `swarm_state` SQL + `FinancialLedger` + `KineticOutbox`):** **`0.133 ms` median `FORK WORLD` (`p95 0.388 ms`) vs `2.799 ms` `git worktree add` (`21.11×` faster & `3.45×` lower RAPL energy: `1.44 J` vs `4.97 J`)**; **`0.318 ms` median 4-sort algebraic `MERGE WORLD`** (`16` disjoint SQL cells + `16` commutative ledger transfers + `16` outbox releases, `1.50 J`); **`0.277 ms` Keep-Alive CoW branch dry-run**.

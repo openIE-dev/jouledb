@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.20.0"
+__version__ = "0.21.0"
 
 
 class JouleDBError(RuntimeError):
@@ -820,6 +820,30 @@ class Connection:
                 "kind": kind,
                 "target_uri": target_uri,
                 "payload": payload,
+            },
+        )
+
+    def start_world_nfs(self, port: int = 0) -> Dict[str, Any]:
+        """Start the zero-daemon loopback RFC 1813 NFSv3 + MOUNTv3 server for WorldCommit workspaces."""
+        return self._json_request("POST", "/api/v1/worlds/nfs/start", {"port": port})
+
+    def exec_world(
+        self,
+        world: str,
+        program: str,
+        args: Optional[List[str]] = None,
+        cwd: str = "/",
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        """Execute a POSIX binary or WASI module over a WorldCommit CoW VFS overlay with zero ambient authority."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/exec",
+            {
+                "program": program,
+                "args": args or [],
+                "cwd": cwd,
+                "timeout_ms": timeout_ms,
             },
         )
 

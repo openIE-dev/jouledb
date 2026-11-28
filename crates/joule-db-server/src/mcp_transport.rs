@@ -1321,6 +1321,18 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.undo",
             "Non-destructively revert the last VFS or KineticOutbox operation on a WorldCommit workspace (jj undo)",
         ),
+        (
+            "world.mount_nfs",
+            "Start zero-daemon loopback RFC 1813 NFSv3 + MOUNTv3 server exposing in-RAM WorldCommit workspaces to POSIX tools",
+        ),
+        (
+            "world.exec",
+            "Execute an unmodified POSIX binary or WASI module over a WorldCommit CoW VFS overlay with zero ambient authority",
+        ),
+        (
+            "world.webdav_info",
+            "List active NFSv3, RFC 4918 WebDAV (/dav/worlds/*), and WORLD EXEC mount endpoints across WorldCommit workspaces",
+        ),
     ] {
         tools.push(plain_tool(
             name,

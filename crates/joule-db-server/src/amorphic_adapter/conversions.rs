@@ -342,6 +342,30 @@ fn cmp_ordering(left: &AstValue, right: &AstValue) -> Option<std::cmp::Ordering>
         (AstValue::Int(a), AstValue::Float(b)) => (*a as f64).partial_cmp(b),
         (AstValue::Float(a), AstValue::Int(b)) => a.partial_cmp(&(*b as f64)),
         (AstValue::String(a), AstValue::String(b)) => Some(a.cmp(b)),
+        (AstValue::Int(a), AstValue::String(s)) => {
+            if let Ok(b) = s.trim().parse::<i64>() {
+                Some(a.cmp(&b))
+            } else if let Ok(bf) = s.trim().parse::<f64>() {
+                (*a as f64).partial_cmp(&bf)
+            } else {
+                None
+            }
+        }
+        (AstValue::String(s), AstValue::Int(b)) => {
+            if let Ok(a) = s.trim().parse::<i64>() {
+                Some(a.cmp(b))
+            } else if let Ok(af) = s.trim().parse::<f64>() {
+                af.partial_cmp(&(*b as f64))
+            } else {
+                None
+            }
+        }
+        (AstValue::Float(a), AstValue::String(s)) => {
+            s.trim().parse::<f64>().ok().and_then(|b| a.partial_cmp(&b))
+        }
+        (AstValue::String(s), AstValue::Float(b)) => {
+            s.trim().parse::<f64>().ok().and_then(|a| a.partial_cmp(b))
+        }
         _ => None,
     }
 }

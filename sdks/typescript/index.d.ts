@@ -92,6 +92,13 @@ export declare class JouleDBClient {
     payload?: unknown,
     kind?: string
   ): Promise<Record<string, unknown>>;
+  startWorldNfs(port?: number): Promise<Record<string, unknown>>;
+  execWorld(
+    world: string,
+    program: string,
+    args?: string[],
+    options?: { cwd?: string; timeoutMs?: number }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

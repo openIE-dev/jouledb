@@ -419,19 +419,126 @@ impl AmorphicTableStorage {
 
         // Acquire `AmorphicStore` write lock ONLY for ~1µs pure in-memory index mutation!
         let mut guard = self.store.write_ram_only().map_err(lock_error)?;
+        let maintain_eq_agg = self
+            .has_eq_agg_cache
+            .load(std::sync::atomic::Ordering::Acquire);
+        let cur_epoch = if maintain_eq_agg {
+            self.store.non_ram_epoch()
+        } else {
+            0
+        };
+        let mut agg_guard = if maintain_eq_agg {
+            Some(self.eq_agg_cache.write().unwrap_or_else(|p| p.into_inner()))
+        } else {
+            None
+        };
+        let apply_eq_delta = |idx: &mut EqIntAggIndex,
+                              tbl: &str,
+                              eq_c: &str,
+                              agg_c: &str,
+                              eq_k: i64,
+                              d_row: i64,
+                              val: Option<&AmorphicValue>| {
+            if let Some(bmap) =
+                idx.buckets
+                    .get_mut(&(tbl.to_string(), eq_c.to_string(), agg_c.to_string()))
+                && let Some(b) = bmap.get_mut(&eq_k)
+                && b.epoch == cur_epoch
+                && b.exact
+            {
+                b.row_cnt = (b.row_cnt as i64 + d_row) as u64;
+                if agg_c.is_empty() {
+                    b.val_cnt = b.row_cnt;
+                } else {
+                    match val {
+                        None | Some(AmorphicValue::Null) => {}
+                        Some(AmorphicValue::Int(v)) => {
+                            b.val_cnt = (b.val_cnt as i64 + d_row) as u64;
+                            b.isum += (d_row as i128) * (*v as i128);
+                        }
+                        _ => {
+                            b.exact = false;
+                        }
+                    }
+                }
+            }
+        };
         for rop in prepared.ram_ops {
             match rop {
                 PreparedRamOp::Insert(id, fields) => {
+                    if let Some(ref mut idx) = agg_guard
+                        && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
+                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                    {
+                        for (eq_c, agg_c) in &specs {
+                            if let Some(AmorphicValue::Int(ek)) = fields.get(eq_c) {
+                                let av = if agg_c.is_empty() {
+                                    None
+                                } else {
+                                    fields.get(agg_c)
+                                };
+                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, 1, av);
+                            }
+                        }
+                    }
                     let _ = guard.apply_oltp_ram_insert(id, fields);
                 }
                 PreparedRamOp::Update(id, updates) => {
+                    if let Some(ref mut idx) = agg_guard
+                        && let Some(old_rec) = guard.get(id)
+                        && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
+                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                    {
+                        for (eq_c, agg_c) in &specs {
+                            let touches_eq = updates.contains_key(eq_c);
+                            let touches_agg = !agg_c.is_empty() && updates.contains_key(agg_c);
+                            if !touches_eq && !touches_agg {
+                                continue;
+                            }
+                            let old_eq = old_rec.get(eq_c);
+                            let old_av = if agg_c.is_empty() {
+                                None
+                            } else {
+                                old_rec.get(agg_c)
+                            };
+                            if let Some(AmorphicValue::Int(ek_old)) = old_eq {
+                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_old, -1, old_av);
+                            }
+                            let new_eq = updates.get(eq_c).or(old_eq);
+                            let new_av = if agg_c.is_empty() {
+                                None
+                            } else {
+                                updates.get(agg_c).or(old_av)
+                            };
+                            if let Some(AmorphicValue::Int(ek_new)) = new_eq {
+                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek_new, 1, new_av);
+                            }
+                        }
+                    }
                     let _ = guard.apply_oltp_ram_update(id, updates);
                 }
                 PreparedRamOp::Delete(id) => {
+                    if let Some(ref mut idx) = agg_guard
+                        && let Some(old_rec) = guard.get(id)
+                        && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
+                        && let Some(specs) = idx.specs_by_table.get(tbl).cloned()
+                    {
+                        for (eq_c, agg_c) in &specs {
+                            if let Some(AmorphicValue::Int(ek)) = old_rec.get(eq_c) {
+                                let av = if agg_c.is_empty() {
+                                    None
+                                } else {
+                                    old_rec.get(agg_c)
+                                };
+                                apply_eq_delta(idx, tbl, eq_c, agg_c, *ek, -1, av);
+                            }
+                        }
+                    }
                     let _ = guard.apply_oltp_ram_delete(id);
                 }
             }
         }
+        drop(agg_guard);
         let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
         drop(guard);
 
@@ -478,13 +585,22 @@ impl AmorphicTableStorage {
         if !schema.columns.iter().any(|c| c == col) {
             return Ok(None);
         }
+        let mut coerced_val: Option<AstValue> = None;
         if let Some(def) = schema.defs.iter().find(|d| d.name == col) {
             let dt = def.data_type.to_uppercase();
-            let type_ok = match val {
-                AstValue::Int(_) => matches!(
-                    dt.as_str(),
-                    "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "SERIAL" | "BIGSERIAL"
-                ),
+            let is_int_col = matches!(
+                dt.as_str(),
+                "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "SERIAL" | "BIGSERIAL"
+            );
+            if is_int_col
+                && let AstValue::String(s) = val
+                && let Ok(parsed_i) = s.trim().parse::<i64>()
+            {
+                coerced_val = Some(AstValue::Int(parsed_i));
+            }
+            let eff_val = coerced_val.as_ref().unwrap_or(val);
+            let type_ok = match eff_val {
+                AstValue::Int(_) => is_int_col,
                 AstValue::String(_) => {
                     matches!(dt.as_str(), "TEXT" | "VARCHAR" | "CHAR" | "STRING" | "UUID")
                 }
@@ -497,7 +613,7 @@ impl AmorphicTableStorage {
         } else if matches!(val, AstValue::Int(_)) {
             return Ok(None);
         }
-        let amorphic_val = ast_to_amorphic(val);
+        let amorphic_val = ast_to_amorphic(coerced_val.as_ref().unwrap_or(val));
         let table_tag = AmorphicValue::String(table.to_string());
         let mut rows = Vec::new();
         store.for_each_record_equal(col, &amorphic_val, |r| {

@@ -792,6 +792,9 @@ impl DatabaseToolHandler {
             "world.diff" => self.handle_world_diff(&request),
             "world.merge" => self.handle_world_merge(&request),
             "world.undo" => self.handle_world_undo(&request),
+            "world.mount_nfs" => self.handle_world_mount_nfs(&request),
+            "world.exec" => self.handle_world_exec(&request),
+            "world.webdav_info" => self.handle_world_webdav_info(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -1879,6 +1882,50 @@ impl DatabaseToolHandler {
             &request.id,
             format!("UNDO WORLD '{}'", world.replace('\'', "''")),
         )
+    }
+
+    fn handle_world_mount_nfs(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let port = request
+            .arguments
+            .get("port")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u16;
+        self.query_sql(&request.id, format!("WORLD MOUNT NFS PORT {port}"))
+    }
+
+    fn handle_world_exec(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let Some(cmd) = request
+            .arguments
+            .get("cmd")
+            .or_else(|| request.arguments.get("program"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: cmd");
+        };
+        let mut sql = format!(
+            "WORLD EXEC IN '{}' CMD '{}'",
+            world.replace('\'', "''"),
+            cmd.replace('\'', "''")
+        );
+        if let Some(args_arr) = request.arguments.get("args").and_then(|v| v.as_array()) {
+            let strs: Vec<String> = args_arr
+                .iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect();
+            if let Ok(js) = serde_json::to_string(&strs) {
+                sql.push_str(&format!(" ARGS '{}'", js.replace('\'', "''")));
+            }
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_webdav_info(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        self.query_sql(&request.id, "SHOW WORLD MOUNTS".into())
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

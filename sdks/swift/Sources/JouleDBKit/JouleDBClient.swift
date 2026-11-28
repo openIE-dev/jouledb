@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.20.0 (macOS, iOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.21.0 (macOS, iOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.20.0"
+    public static let version = "0.21.0"
     private let baseURL: URL
     private let token: String?
 
