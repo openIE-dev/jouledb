@@ -438,6 +438,24 @@ impl JouleSpaceEngine {
         }
     }
 
+    /// Access the shared [`JouleAgentFs`] VFS backing this space.
+    pub fn agentfs(&self) -> &Arc<JouleAgentFs> {
+        &self.agentfs
+    }
+
+    /// List structured [`FirstClassConflict`] records (optionally filtered to `branch`).
+    pub fn list_conflicts(&self, branch: Option<&str>) -> Vec<FirstClassConflict> {
+        self.conflicts
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|c| branch.is_none_or(|b| c.branch == b))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Ensure `branch` exists in [`JouleAgentFs`] (auto-forking from `"main"` if needed).
     fn ensure_branch(&self, branch: &str) -> Result<(), BranchError> {
         if branch != "main" && self.agentfs.list_files(branch, "/").is_err() {

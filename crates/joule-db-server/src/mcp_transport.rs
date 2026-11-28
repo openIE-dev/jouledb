@@ -1301,6 +1301,26 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "synapse.compose_super_adapter",
             "Compose orthogonal specialist Harness LoRA adapters via rank concatenation",
         ),
+        (
+            "world.fork",
+            "Fork an atomic WorldCommit workspace unifying VFS + OCI + SQL + FinancialLedger + OpLog in <1ms",
+        ),
+        (
+            "world.vfs_write",
+            "Write a capability-checked, secret-scrubbed virtual POSIX file into a WorldCommit workspace",
+        ),
+        (
+            "world.diff",
+            "Compute unified multi-sorted 3-way diff across VFS files, SQL tables, Ledger, and KineticOutbox",
+        ),
+        (
+            "world.merge",
+            "Execute 4-sort algebraic MERGE WORLD (VFS region + SQL cell-level + commutative Ledger + Outbox release)",
+        ),
+        (
+            "world.undo",
+            "Non-destructively revert the last VFS or KineticOutbox operation on a WorldCommit workspace (jj undo)",
+        ),
     ] {
         tools.push(plain_tool(
             name,

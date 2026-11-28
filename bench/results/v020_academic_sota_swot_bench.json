@@ -1,0 +1,58 @@
+{
+  "suite": "jouledb_v020_academic_sota_swot_bench",
+  "version": "0.20.0",
+  "energy_tag": "reported_j",
+  "energy_source": "rapl-package",
+  "pillar1_rabitq_sql_vector_index": {
+    "vectors": 1000,
+    "dimension": 128,
+    "fp32_bytes": 512000,
+    "rabitq_quantized_bytes": 28000,
+    "quantized_compression_ratio_vs_fp32": 18.29,
+    "build_index_ms": 13.724,
+    "query_top10_median_ms": 2.595,
+    "query_top10_p95_ms": 5.573,
+    "cluster_precision_at_10": 1.0,
+    "query_50x_joules": 17.0488
+  },
+  "pillar2_cyclic_csr_wcoj_vs_binary_join": {
+    "edges": 2475,
+    "hub_degree": 1200,
+    "open_two_hop_paths_avoided": 1440000,
+    "exact_directed_cycle_matches": 75,
+    "csr_leapfrog_wcoj_median_ms": 0.817,
+    "binary_two_hop_join_ms": 221.823,
+    "speedup_wcoj_over_binary_join_x": 271.66,
+    "wcoj_25x_joules": 3.2948
+  },
+  "pillar3_dbsp_zset_incremental_matview": {
+    "source_rows": 2500,
+    "materialized_groups": 500,
+    "initial_seed_batch_wal_ms": 14.935,
+    "watermark_noop_refresh_median_ms": 0.089,
+    "incremental_zset_delta_refresh_median_ms": 1.672,
+    "post_delta_bucket0_verified": [
+      6,
+      5500
+    ]
+  },
+  "pillar4_lazy_cow_branch_dry_run": {
+    "keepalive_http_median_ms": 0.277,
+    "keepalive_http_p95_ms": 0.474
+  },
+  "pillar5_world_commit_vs_git_worktree": {
+    "parallel_agents": 16,
+    "seeded_vfs_files": 25,
+    "world_commit_fork_median_ms": 0.133,
+    "world_commit_fork_p95_ms": 0.388,
+    "git_worktree_add_median_ms": 2.799,
+    "fork_speedup_over_git_worktree_x": 21.11,
+    "world_commit_4sort_merge_median_ms": 0.318,
+    "disjoint_sql_cells_auto_merged": 16,
+    "commutative_ledger_transfers_replayed": 16,
+    "transactional_outbox_released": 16,
+    "world_commit_fork_16x_joules": 1.4394,
+    "git_worktree_16x_joules": 4.9692,
+    "world_commit_merge_16x_joules": 1.5039
+  }
+}

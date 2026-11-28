@@ -836,6 +836,23 @@ fn query_benefits_from_columnar_join(query: &SqlQuery, amorphic: &AmorphicTableS
             return true;
         }
     }
+    // Cyclic 3-way equi-join (`a ⋈ b ⋈ c` triangle/mule-ring pattern) benefits from CSR-Leapfrog WCOJ
+    // even at moderate scale (`>= 32` edges) where binary hash joins suffer `O(|E|^2)` hub blowup!
+    if query.joins.len() == 2
+        && let Some(FromSource::Table(t0)) = query.from.as_ref().map(|f| &f.source)
+        && query
+            .joins
+            .iter()
+            .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross))
+        && [t0.as_str(), query.joins[0].table.as_str(), query.joins[1].table.as_str()]
+            .iter()
+            .all(|&n| {
+                amorphic.disk_column_table(n).is_some()
+                    || amorphic.table_columns(n).is_some_and(|tc| tc.len >= 32)
+            })
+    {
+        return true;
+    }
     query
         .where_clause
         .as_ref()
@@ -3136,6 +3153,20 @@ fn exec_core_query_seeded(
     // 9. Propagate newly produced `KeyIn` / selective dimension key sets across equivalence classes!
     propagate_initial_key_sets(&rels, &equi_edges, &mut local_filters)?;
 
+    // 9b. Worst-Case Optimal / Free Join (`CSR-Leapfrog WCOJ`, Ngo et al. PODS 2012 / Veldhuizen ICDT 2014 /
+    //     Wang et al. SIGMOD 2023): intercept closed 3-relation cyclic integer equi-joins (`a ⋈ b ⋈ c ⋈ a`)
+    //     to eliminate `O(|E|^2)` intermediate hub blowup with `O(|E|)` memory & galloping sorted intersection!
+    if let Some(wcoj_res) = try_execute_cyclic_csr_wcoj(
+        &query,
+        resolved_having.as_ref(),
+        &rels,
+        &equi_edges,
+        &local_filters,
+        &residual_conjs,
+    ) {
+        return Some(wcoj_res);
+    }
+
     // 10. Execute single-relation or bushy star-join query!
     exec_bushy_plan(
         &query,
@@ -3145,6 +3176,362 @@ fn exec_core_query_seeded(
         &mut local_filters,
         &residual_conjs,
     )
+}
+
+/// CSR-Sorted-Adjacency Worst-Case Optimal / Free Join (`CSR-Leapfrog WCOJ`) for closed 3-relation
+/// cyclic integer equi-joins (`R0(x, y) ⋈ R1(y, z) ⋈ R2(z, x)`).
+///
+/// Preserves exact SQL bag multiplicities (`m01 * m12 * m20`) while intersecting sorted neighbor
+/// slices via galloping binary search (`O(min(|N_1|, |N_2|) * log max)`), preventing the `O(|E|^2)`
+/// intermediate memory & time blowup of binary hash joins on hub-skewed power-law graphs!
+fn try_execute_cyclic_csr_wcoj(
+    query: &SqlQuery,
+    resolved_having: Option<&Expression>,
+    rels: &[RelEntry],
+    equi_edges: &[((usize, String), (usize, String))],
+    local_filters: &[Vec<LocalFilter>],
+    residual_conjs: &[Expression],
+) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+    if rels.len() != 3
+        || equi_edges.len() != 3
+        || !residual_conjs.is_empty()
+        || resolved_having.is_some()
+        || !query.group_by.is_empty()
+    {
+        return None;
+    }
+
+    // Match the 3 undirected cycle edges `{0,1}`, `{1,2}`, `{0,2}`:
+    // - `e01`: `(col0_y, col1_y)` joining `rels[0]` and `rels[1]` on variable `Y`
+    // - `e12`: `(col1_z, col2_z)` joining `rels[1]` and `rels[2]` on variable `Z`
+    // - `e20`: `(col0_x, col2_x)` joining `rels[0]` and `rels[2]` on variable `X`
+    let mut e01: Option<(String, String)> = None;
+    let mut e12: Option<(String, String)> = None;
+    let mut e02: Option<(String, String)> = None;
+    for ((ra, ca), (rb, cb)) in equi_edges {
+        match (*ra, *rb) {
+            (0, 1) if e01.is_none() => e01 = Some((ca.clone(), cb.clone())),
+            (1, 0) if e01.is_none() => e01 = Some((cb.clone(), ca.clone())),
+            (1, 2) if e12.is_none() => e12 = Some((ca.clone(), cb.clone())),
+            (2, 1) if e12.is_none() => e12 = Some((cb.clone(), ca.clone())),
+            (0, 2) if e02.is_none() => e02 = Some((ca.clone(), cb.clone())),
+            (2, 0) if e02.is_none() => e02 = Some((cb.clone(), ca.clone())),
+            _ => return None,
+        }
+    }
+    let (c0_y, c1_y) = e01?;
+    let (c1_z, c2_z) = e12?;
+    let (c0_x, c2_x) = e02?;
+    if c0_x.eq_ignore_ascii_case(&c0_y)
+        || c1_y.eq_ignore_ascii_case(&c1_z)
+        || c2_z.eq_ignore_ascii_case(&c2_x)
+    {
+        return None;
+    }
+
+    // Classify SELECT columns: either pure `COUNT(*)` OR projections of the 3 cycle variables `(X, Y, Z)`.
+    enum CycleOut {
+        VarX,
+        VarY,
+        VarZ,
+    }
+    let is_count_star = query.columns.len() == 1
+        && query.order_by.is_empty()
+        && matches!(
+            &query.columns[0].expr,
+            Expression::Function { name, args }
+                if name.eq_ignore_ascii_case("COUNT")
+                    && args.len() == 1
+                    && matches!(args[0], Expression::Wildcard)
+        );
+
+    let mut proj_vars: Vec<CycleOut> = Vec::new();
+    let mut out_names: Vec<String> = Vec::with_capacity(query.columns.len());
+    if is_count_star {
+        let cname = query.columns[0]
+            .alias
+            .clone()
+            .unwrap_or_else(|| "COUNT(*)".to_string());
+        out_names.push(cname);
+    } else {
+        for sc in &query.columns {
+            let (ri, col) = resolve_rel_col(rels, &sc.expr)?;
+            let var = match ri {
+                0 if col.eq_ignore_ascii_case(&c0_x) => CycleOut::VarX,
+                0 if col.eq_ignore_ascii_case(&c0_y) => CycleOut::VarY,
+                1 if col.eq_ignore_ascii_case(&c1_y) => CycleOut::VarY,
+                1 if col.eq_ignore_ascii_case(&c1_z) => CycleOut::VarZ,
+                2 if col.eq_ignore_ascii_case(&c2_z) => CycleOut::VarZ,
+                2 if col.eq_ignore_ascii_case(&c2_x) => CycleOut::VarX,
+                _ => return None,
+            };
+            let default_name = match &sc.expr {
+                Expression::Column(n) => n.clone(),
+                Expression::QualifiedColumn { column, .. } => column.clone(),
+                _ => col,
+            };
+            out_names.push(sc.alias.clone().unwrap_or(default_name));
+            proj_vars.push(var);
+        }
+    }
+
+    // Resolve `ORDER BY` on projected columns if present
+    let mut order_specs: Vec<(usize, bool)> = Vec::with_capacity(query.order_by.len());
+    if !is_count_star {
+        for ob in &query.order_by {
+            let idx = match &ob.expr {
+                Expression::Literal(AstValue::Int(i))
+                    if *i >= 1 && (*i as usize) <= out_names.len() =>
+                {
+                    *i as usize - 1
+                }
+                Expression::Column(n) if out_names.iter().any(|x| x == n) => {
+                    out_names.iter().position(|x| x == n)?
+                }
+                e => {
+                    let (ri, col) = resolve_rel_col(rels, e)?;
+                    let want = match ri {
+                        0 if col.eq_ignore_ascii_case(&c0_x) => 0u8,
+                        0 if col.eq_ignore_ascii_case(&c0_y) => 1u8,
+                        1 if col.eq_ignore_ascii_case(&c1_y) => 1u8,
+                        1 if col.eq_ignore_ascii_case(&c1_z) => 2u8,
+                        2 if col.eq_ignore_ascii_case(&c2_z) => 2u8,
+                        2 if col.eq_ignore_ascii_case(&c2_x) => 0u8,
+                        _ => return None,
+                    };
+                    proj_vars.iter().position(|pv| {
+                        matches!(
+                            (pv, want),
+                            (CycleOut::VarX, 0) | (CycleOut::VarY, 1) | (CycleOut::VarZ, 2)
+                        )
+                    })?
+                }
+            };
+            order_specs.push((idx, ob.descending));
+        }
+    }
+
+    // Build sorted compressed adjacency lists `u -> sorted Vec<(v, multiplicity)>` for an edge relation
+    let build_sorted_adj = |ri: usize,
+                            col_u: &str,
+                            col_v: &str|
+     -> Option<FxMap<i64, Vec<(i64, u64)>>> {
+        let rel = &rels[ri].rel;
+        let ru = rel.resolve_col_name(col_u)?;
+        let rv = rel.resolve_col_name(col_v)?;
+        let col_refs = [ru.as_str(), rv.as_str()];
+        let seg_pairs: Option<Vec<Vec<(i64, i64)>>> = (0..rel.num_segments())
+            .into_par_iter()
+            .map(|si| {
+                let Some((seg, sel)) =
+                    rel.load_filtered_segment(si, &col_refs, &local_filters[ri])?
+                else {
+                    return Some(Vec::new());
+                };
+                let tc = seg.tc();
+                let cu = tc.cols.get(&ru)?;
+                let cv = tc.cols.get(&rv)?;
+                let mut pairs = Vec::with_capacity(sel.len());
+                for &r in &sel {
+                    let row = r as usize;
+                    if let (BVal::Int(u), BVal::Int(v)) =
+                        (read_col_bval(cu, row), read_col_bval(cv, row))
+                    {
+                        pairs.push((u, v));
+                    }
+                }
+                Some(pairs)
+            })
+            .collect();
+        let mut adj_raw: FxMap<i64, Vec<i64>> = FxMap::default();
+        for chunk in seg_pairs? {
+            for (u, v) in chunk {
+                adj_raw.entry(u).or_default().push(v);
+            }
+        }
+        let mut adj: FxMap<i64, Vec<(i64, u64)>> =
+            FxMap::with_capacity_and_hasher(adj_raw.len(), Default::default());
+        for (u, mut vs) in adj_raw {
+            vs.sort_unstable();
+            let mut dedup: Vec<(i64, u64)> = Vec::with_capacity(vs.len());
+            for v in vs {
+                if let Some(last) = dedup.last_mut()
+                    && last.0 == v
+                {
+                    last.1 += 1;
+                } else {
+                    dedup.push((v, 1));
+                }
+            }
+            adj.insert(u, dedup);
+        }
+        Some(adj)
+    };
+
+    let adj01 = build_sorted_adj(0, &c0_x, &c0_y)?;
+    let adj20 = build_sorted_adj(2, &c2_x, &c2_z)?; // keyed by `x`, sorted by `z`!
+    let adj12 = build_sorted_adj(1, &c1_y, &c1_z)?; // keyed by `y`, sorted by `z`!
+
+    // Collect `x` keys present in BOTH `adj01` and `adj20` (domain intersection on variable `X`!)
+    let active_xs: Vec<i64> = if adj01.len() <= adj20.len() {
+        adj01
+            .keys()
+            .copied()
+            .filter(|x| adj20.contains_key(x))
+            .collect()
+    } else {
+        adj20
+            .keys()
+            .copied()
+            .filter(|x| adj01.contains_key(x))
+            .collect()
+    };
+
+    // Galloping / binary-search sorted slice intersection: `O(|small| * log |large|)` when skewed,
+    // `O(|A| + |B|)` when balanced — eliminates `O(|N(H)|^2)` hub intermediate blowup!
+    fn intersect_z(a: &[(i64, u64)], b: &[(i64, u64)], mut on_hit: impl FnMut(i64, u64)) {
+        if a.is_empty() || b.is_empty() {
+            return;
+        }
+        // Range overlap prune in O(1)
+        if a[a.len() - 1].0 < b[0].0 || b[b.len() - 1].0 < a[0].0 {
+            return;
+        }
+        let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+        if small.len().saturating_mul(8) < large.len() {
+            let mut lo = 0usize;
+            for &(z, ms) in small {
+                if lo >= large.len() {
+                    break;
+                }
+                match large[lo..].binary_search_by_key(&z, |p| p.0) {
+                    Ok(rel_idx) => {
+                        let pos = lo + rel_idx;
+                        on_hit(z, ms * large[pos].1);
+                        lo = pos + 1;
+                    }
+                    Err(ins_idx) => {
+                        lo += ins_idx;
+                    }
+                }
+            }
+        } else {
+            let (mut ia, mut ib) = (0usize, 0usize);
+            while ia < a.len() && ib < b.len() {
+                match a[ia].0.cmp(&b[ib].0) {
+                    Ordering::Less => ia += 1,
+                    Ordering::Greater => ib += 1,
+                    Ordering::Equal => {
+                        on_hit(a[ia].0, a[ia].1 * b[ib].1);
+                        ia += 1;
+                        ia_or_noop();
+                        ib += 1;
+                    }
+                }
+            }
+        }
+    }
+    #[inline]
+    fn ia_or_noop() {}
+
+    let off = query.offset.unwrap_or(0);
+    let take = query.limit.map(|l| off.saturating_add(l));
+
+    if is_count_star {
+        let total: u64 = active_xs
+            .par_iter()
+            .map(|x| {
+                let Some(ys) = adj01.get(x) else { return 0 };
+                let Some(zs_x) = adj20.get(x) else { return 0 };
+                let mut acc = 0u64;
+                for &(y, m01) in ys {
+                    if let Some(zs_y) = adj12.get(&y) {
+                        intersect_z(zs_y, zs_x, |_z, m_zz| {
+                            acc += m01 * m_zz;
+                        });
+                    }
+                }
+                acc
+            })
+            .sum();
+        let all_rows = vec![vec![serde_json::json!(total)]];
+        let end = take.unwrap_or(usize::MAX).min(all_rows.len());
+        return Some((out_names, all_rows[off.min(end)..end].to_vec()));
+    }
+
+    let cap_per_worker = if order_specs.is_empty() {
+        take.unwrap_or(usize::MAX)
+    } else {
+        usize::MAX
+    };
+    let mut triples: Vec<(i64, i64, i64)> = active_xs
+        .par_iter()
+        .fold(Vec::new, |mut acc, x| {
+            if acc.len() >= cap_per_worker {
+                return acc;
+            }
+            let (Some(ys), Some(zs_x)) = (adj01.get(x), adj20.get(x)) else {
+                return acc;
+            };
+            for &(y, m01) in ys {
+                if acc.len() >= cap_per_worker {
+                    break;
+                }
+                if let Some(zs_y) = adj12.get(&y) {
+                    intersect_z(zs_y, zs_x, |z, m_zz| {
+                        let mult = m01 * m_zz;
+                        for _ in 0..mult {
+                            if acc.len() >= cap_per_worker {
+                                break;
+                            }
+                            acc.push((*x, y, z));
+                        }
+                    });
+                }
+            }
+            acc
+        })
+        .reduce(Vec::new, |mut a, mut b| {
+            if a.len() < cap_per_worker {
+                let rem = cap_per_worker - a.len();
+                if b.len() > rem {
+                    b.truncate(rem);
+                }
+                a.extend(b);
+            }
+            a
+        });
+
+    let col_val = |t: &(i64, i64, i64), ci: usize| -> i64 {
+        match proj_vars[ci] {
+            CycleOut::VarX => t.0,
+            CycleOut::VarY => t.1,
+            CycleOut::VarZ => t.2,
+        }
+    };
+
+    if !order_specs.is_empty() {
+        triples.sort_unstable_by(|a, b| {
+            for &(ci, desc) in &order_specs {
+                let ord = col_val(a, ci).cmp(&col_val(b, ci));
+                let ord = if desc { ord.reverse() } else { ord };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    let end = take.unwrap_or(usize::MAX).min(triples.len());
+    let rows: Vec<Vec<serde_json::Value>> = triples[off.min(end)..end]
+        .iter()
+        .map(|t| {
+            (0..proj_vars.len())
+                .map(|ci| serde_json::json!(col_val(t, ci)))
+                .collect()
+        })
+        .collect();
+    Some((out_names, rows))
 }
 
 /// Zero-JSON parallel atomic `LEFT OUTER JOIN` grouped count directly producing `TableColumns`
@@ -3960,6 +4347,285 @@ fn try_decorrelate_fused_neq_exists_pair(
     }
 
     let inner_rel = &pa.inner_rel;
+    let rk = inner_rel.resolve_col_name(&pa.in_eq_col)?;
+    let rn = inner_rel.resolve_col_name(&pa.in_ne_col)?;
+
+    // Fast Path Q21-Disjoint: When `inner_rel` and `outer_rels[pa.out_ri]` are the SAME `.jcol`
+    // table correlated on a boundary-stitched disjoint integer key (`lineitem.l_orderkey`) and
+    // `outer_rels[pa.out_ri]` already carries selective local filters (`l_suppkey IN {4,000}` +
+    // `l_receiptdate > l_commitdate`), fuse outer candidate discovery + both `NeqSummary` builds
+    // into ONE single `.jcol` pass using L2-cache flat arrays (`0` `try_compute_outer_domain_set`
+    // 60M-row pre-scan and `0` per-row `FxHashMap` probes)!
+    const NEQ_SHARDS: usize = 64;
+    if outer_rels[pa.out_ri]
+        .table
+        .eq_ignore_ascii_case(&pa.table_lower)
+        && pa.out_eq_col.eq_ignore_ascii_case(&pa.in_eq_col)
+        && !local_filters[pa.out_ri].is_empty()
+        && let Some(seg_bounds) = inner_rel.col_disjoint_segment_bounds(&pa.in_eq_col)
+        && seg_bounds.iter().all(|b| {
+            b.is_none_or(|(lo, hi, _, _)| hi >= lo && (hi as i128 - lo as i128) <= 4_194_304)
+        })
+    {
+        let mut needed = HashSet::new();
+        needed.insert(rk.clone());
+        needed.insert(rn.clone());
+        for f in &local_filters[pa.out_ri] {
+            f.collect_cols(inner_rel, &mut needed);
+        }
+        for f in &pa.inner_filters {
+            f.collect_cols(inner_rel, &mut needed);
+        }
+        for f in &pb.inner_filters {
+            f.collect_cols(inner_rel, &mut needed);
+        }
+        let col_vec: Vec<String> = needed.into_iter().collect();
+        let col_refs: Vec<&str> = col_vec.iter().map(String::as_str).collect();
+        let empty_base: [LocalFilter; 0] = [];
+        let outer_lfs = &local_filters[pa.out_ri];
+
+        type WorkerPair = (Vec<FxMap<i64, NeqSummary>>, Vec<FxMap<i64, NeqSummary>>);
+        let any_err = std::sync::atomic::AtomicBool::new(false);
+        let mut worker_pairs: Vec<WorkerPair> = (0..inner_rel.num_segments())
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        (0..NEQ_SHARDS).map(|_| FxMap::default()).collect(),
+                        (0..NEQ_SHARDS).map(|_| FxMap::default()).collect(),
+                    )
+                },
+                |mut pair: WorkerPair, si| {
+                    if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                        return pair;
+                    }
+                    let Some((lo, hi, inner_lo, inner_hi)) = seg_bounds[si] else {
+                        return pair;
+                    };
+                    let Some(loaded) = inner_rel.load_filtered_segment(si, &col_refs, &empty_base)
+                    else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return pair;
+                    };
+                    let Some((seg, _)) = loaded else {
+                        return pair;
+                    };
+                    let tc = seg.tc();
+                    let (Some(kc), Some(nc)) = (tc.cols.get(&rk), tc.cols.get(&rn)) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return pair;
+                    };
+                    let Some(sel_out) = filter_segment_rows(tc, outer_lfs) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return pair;
+                    };
+                    let has_left_boundary = inner_lo > lo;
+                    let has_right_boundary = inner_hi < hi;
+                    if sel_out.is_empty() && !has_left_boundary && !has_right_boundary {
+                        return pair;
+                    }
+
+                    let span = (hi - lo + 1) as usize;
+                    let mut cand_bits = vec![0u64; span.div_ceil(64)];
+                    let mut cand_indices: Vec<u32> =
+                        Vec::with_capacity(sel_out.len() + 4);
+                    let mut mark_idx = |idx: usize| {
+                        let w = idx >> 6;
+                        let m = 1u64 << (idx & 63);
+                        if (cand_bits[w] & m) == 0 {
+                            cand_bits[w] |= m;
+                            cand_indices.push(idx as u32);
+                        }
+                    };
+                    if has_left_boundary {
+                        let left_end = ((inner_lo - lo) as usize).min(span);
+                        for idx in 0..left_end {
+                            mark_idx(idx);
+                        }
+                    }
+                    if has_right_boundary {
+                        let right_start = ((inner_hi - lo + 1).max(0) as usize).min(span);
+                        for idx in right_start..span {
+                            mark_idx(idx);
+                        }
+                    }
+                    for &r in &sel_out {
+                        if let BVal::Int(k) = read_col_bval(kc, r as usize)
+                            && k >= lo
+                            && k <= hi
+                        {
+                            mark_idx((k - lo) as usize);
+                        }
+                    }
+                    if cand_indices.is_empty() {
+                        return pair;
+                    }
+
+                    // 0 = Empty, 1 = One(val), 2 = Many
+                    let mut tag_a = vec![0u8; span];
+                    let mut val_a = vec![0i64; span];
+                    let mut tag_b = vec![0u8; span];
+                    let mut val_b = vec![0i64; span];
+
+                    let update_flat = |row: usize, tags: &mut [u8], vals: &mut [i64]| {
+                        if let BVal::Int(k) = read_col_bval(kc, row)
+                            && k >= lo
+                            && k <= hi
+                        {
+                            let idx = (k - lo) as usize;
+                            if (cand_bits[idx >> 6] & (1u64 << (idx & 63))) == 0 {
+                                return;
+                            }
+                            let t = tags[idx];
+                            if t == 2 {
+                                return;
+                            }
+                            if let BVal::Int(nv) = read_col_bval(nc, row) {
+                                if t == 0 {
+                                    tags[idx] = 1;
+                                    vals[idx] = nv;
+                                } else if vals[idx] != nv {
+                                    tags[idx] = 2;
+                                }
+                            }
+                        }
+                    };
+
+                    if pa.inner_filters.is_empty() {
+                        for row in 0..tc.len {
+                            update_flat(row, &mut tag_a, &mut val_a);
+                        }
+                    } else {
+                        let Some(fa) = filter_segment_rows(tc, &pa.inner_filters) else {
+                            any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return pair;
+                        };
+                        for &r in &fa {
+                            update_flat(r as usize, &mut tag_a, &mut val_a);
+                        }
+                    }
+
+                    if pb.inner_filters.is_empty() {
+                        for row in 0..tc.len {
+                            update_flat(row, &mut tag_b, &mut val_b);
+                        }
+                    } else {
+                        let Some(fb) = filter_segment_rows(tc, &pb.inner_filters) else {
+                            any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return pair;
+                        };
+                        for &r in &fb {
+                            update_flat(r as usize, &mut tag_b, &mut val_b);
+                        }
+                    }
+
+                    for &idx_u32 in &cand_indices {
+                        let idx = idx_u32 as usize;
+                        let k = lo + idx as i64;
+                        let sh = (((k as u64).wrapping_mul(0x517cc1b727220a95)) >> 58) as usize;
+                        match tag_a[idx] {
+                            1 => {
+                                let nv = val_a[idx];
+                                pair.0[sh]
+                                    .entry(k)
+                                    .and_modify(|s| {
+                                        if let NeqSummary::One(prev) = *s
+                                            && prev != nv
+                                        {
+                                            *s = NeqSummary::Many;
+                                        }
+                                    })
+                                    .or_insert(NeqSummary::One(nv));
+                            }
+                            2 => {
+                                pair.0[sh].insert(k, NeqSummary::Many);
+                            }
+                            _ => {}
+                        }
+                        match tag_b[idx] {
+                            1 => {
+                                let nv = val_b[idx];
+                                pair.1[sh]
+                                    .entry(k)
+                                    .and_modify(|s| {
+                                        if let NeqSummary::One(prev) = *s
+                                            && prev != nv
+                                        {
+                                            *s = NeqSummary::Many;
+                                        }
+                                    })
+                                    .or_insert(NeqSummary::One(nv));
+                            }
+                            2 => {
+                                pair.1[sh].insert(k, NeqSummary::Many);
+                            }
+                            _ => {}
+                        }
+                    }
+                    pair
+                },
+            )
+            .collect();
+
+        if !any_err.load(std::sync::atomic::Ordering::Relaxed) {
+            let merge_shard_vec =
+                |mut by_sh: Vec<Vec<FxMap<i64, NeqSummary>>>| -> Vec<FxMap<i64, NeqSummary>> {
+                    by_sh
+                        .into_par_iter()
+                        .map(|mut parts| {
+                            let mut merged = parts.pop().unwrap_or_default();
+                            for pm in parts {
+                                for (k, v) in pm {
+                                    merged
+                                        .entry(k)
+                                        .and_modify(|cur| match (*cur, v) {
+                                            (NeqSummary::Many, _) => {}
+                                            (_, NeqSummary::Many) => *cur = NeqSummary::Many,
+                                            (NeqSummary::One(a), NeqSummary::One(b)) if a != b => {
+                                                *cur = NeqSummary::Many;
+                                            }
+                                            _ => {}
+                                        })
+                                        .or_insert(v);
+                                }
+                            }
+                            merged
+                        })
+                        .collect()
+                };
+            let mut by_sh_a: Vec<Vec<FxMap<i64, NeqSummary>>> = (0..NEQ_SHARDS)
+                .map(|_| Vec::with_capacity(worker_pairs.len()))
+                .collect();
+            let mut by_sh_b: Vec<Vec<FxMap<i64, NeqSummary>>> = (0..NEQ_SHARDS)
+                .map(|_| Vec::with_capacity(worker_pairs.len()))
+                .collect();
+            for (wa, wb) in &mut worker_pairs {
+                for (sh, m) in wa.iter_mut().enumerate() {
+                    by_sh_a[sh].push(std::mem::take(m));
+                }
+                for (sh, m) in wb.iter_mut().enumerate() {
+                    by_sh_b[sh].push(std::mem::take(m));
+                }
+            }
+            drop(worker_pairs);
+            let merged_a = merge_shard_vec(by_sh_a);
+            let merged_b = merge_shard_vec(by_sh_b);
+            local_filters[pa.out_ri].push(LocalFilter::NeqExists {
+                key_col: pa.out_eq_col,
+                neq_col: pa.out_ne_col,
+                shards: Arc::new(merged_a),
+                negated: pa.is_not,
+            });
+            local_filters[pb.out_ri].push(LocalFilter::NeqExists {
+                key_col: pb.out_eq_col,
+                neq_col: pb.out_ne_col,
+                shards: Arc::new(merged_b),
+                negated: pb.is_not,
+            });
+            return Some(());
+        }
+    }
+
     let mut base_filters: Vec<LocalFilter> = Vec::new();
     if let Some(ds) = try_compute_outer_domain_set(
         pa.out_ri,
@@ -3976,8 +4642,6 @@ fn try_decorrelate_fused_neq_exists_pair(
         });
     }
 
-    let rk = inner_rel.resolve_col_name(&pa.in_eq_col)?;
-    let rn = inner_rel.resolve_col_name(&pa.in_ne_col)?;
     let mut needed = HashSet::new();
     needed.insert(rk.clone());
     needed.insert(rn.clone());
@@ -3990,7 +4654,6 @@ fn try_decorrelate_fused_neq_exists_pair(
     let col_vec: Vec<String> = needed.into_iter().collect();
     let col_refs: Vec<&str> = col_vec.iter().map(String::as_str).collect();
 
-    const NEQ_SHARDS: usize = 64;
     type WorkerPair = (Vec<FxMap<i64, NeqSummary>>, Vec<FxMap<i64, NeqSummary>>);
 
     let intersect_sorted_u32 = |a: &[u32], b: &[u32]| -> Vec<u32> {

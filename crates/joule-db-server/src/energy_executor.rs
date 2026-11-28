@@ -257,6 +257,14 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.describe_query(sql)
     }
 
+    fn financial_ledger(&self) -> Option<Arc<crate::financial_ledger::FinancialLedger>> {
+        self.inner.financial_ledger()
+    }
+
+    fn world_runtime(&self) -> Option<Arc<crate::world_commit::WorldRuntime>> {
+        self.inner.world_runtime()
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let t_all = std::time::Instant::now();
         // Classify the SQL statement for energy tracking

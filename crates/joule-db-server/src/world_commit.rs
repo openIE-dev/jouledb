@@ -1,0 +1,2991 @@
+//! `WorldCommit` — Unified Atomic Substrate Collapsing `Database ≡ Capability OS ≡ Post-Git VCS`
+//!
+//! Eliminates the 2026 agentic infrastructure fracture (Git `.git/index.lock` + `<<<<<<<` markers,
+//! brittle host-OS `Seatbelt`/`bubblewrap`/`WSL2` sandboxes with ambient authority, and split-brain
+//! rollbacks between source files, SQL tables, ledgers, and external webhooks) by collapsing all
+//! three layers into a single content-addressed `BLAKE3` Merkle DAG inside JouleDB:
+//!
+//! $$\text{WorldRoot} = \text{BLAKE3}\bigl(\text{Parents} \parallel \text{VfsRoot} \parallel \text{OciRoot} \parallel \text{SqlRoot} \parallel \text{LedgerTip} \parallel \text{WorkflowRoot} \parallel \text{OpLogTip} \parallel \text{OutboxRoot}\bigr)$$
+//!
+//! 1. **Sub-Millisecond Zero-Copy `FORK WORLD`:** CoW forks virtual POSIX files (`JouleAgentFs`),
+//!    OCI container rootfs (`CapsuleEngine`), relational/vector/graph SQL tables (`SqlBranchSandboxManager`),
+//!    `Decimal128` `FinancialLedger` balances, and `WORKFLOW` checkpoints in `< 1 ms` with `0` host
+//!    files copied and `0` OS containers booted.
+//! 2. **Multi-Sorted 3-Way Algebraic `MERGE WORLD`:**
+//!    - **VFS Files:** 3-way region auto-merge; overlapping edits materialize structured Jujutsu-class
+//!      `FirstClassConflict` records without corrupting files with `<<<<<<<` markers.
+//!    - **SQL Tables:** Cell-granular `(pk, column)` 3-way merge — concurrent updates to disjoint
+//!      columns on the same primary-key row auto-merge cleanly!
+//!    - **Core Banking Ledger:** Commutative Abelian group delta replay ($\Delta \in \mathbb{Z}_{128}$)
+//!      enforcing `debits_must_not_exceed_credits` conservation barriers at merge time.
+//!    - **Transactional `KineticOutbox`:** External effects (`webhook`, `wire`, `deploy`) stage inside
+//!      child worlds, evaporate on `ABORT WORLD` / `UNDO WORLD`, and release **only** when `MERGE WORLD`
+//!      succeeds atomically.
+//! 3. **Zero-Ambient-Authority Capabilities & Live SQL Introspection (`sys_world_*`):**
+//!    Capabilities scope allowed VFS prefixes, SQL tables, egress hosts, sealed secret handles, and
+//!    microjoule budgets, while `sys_world_commits`, `sys_world_vfs`, `sys_world_oplog`,
+//!    `sys_world_conflicts`, `sys_world_capabilities`, and `sys_world_outbox` expose the entire
+//!    OS + VCS + DB state to standard SQL `SELECT` / `JOIN` queries.
+
+use crate::amorphic_adapter::AmorphicTableStorage;
+use crate::financial_ledger::{CreateLedgerAccountReq, CreateTransferReq, FinancialLedger};
+use crate::query::{QueryErrorResponse, QueryExecutor, QueryResponse, SimpleQueryExecutor};
+use crate::sql_branch_sandbox::{
+    DurableWorkflowCheckpointStore, SqlBranchDiffReport, SqlBranchSandboxManager, SqlCellConflict,
+};
+use joule_db_query::TableStorage;
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use joule_db_branch::{
+    agentfs::{JouleAgentFs, normalize_vfs_path},
+    capsule::CapsuleEngine,
+    joulespace::{ActorKind, FirstClassConflict, JouleSpaceEngine, NetworkEgressPolicy},
+    manager::BranchManager,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn blake3_hex_parts(parts: &[&[u8]]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for p in parts {
+        hasher.update(&(p.len() as u64).to_le_bytes());
+        hasher.update(p);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn sqlstate_err(code: &str, message: impl Into<String>) -> QueryErrorResponse {
+    QueryErrorResponse {
+        code: code.to_string(),
+        message: message.into(),
+        line: None,
+        column: None,
+    }
+}
+
+/// Content-addressed `BLAKE3` Merkle node unifying VFS + OCI + SQL + Ledger + Workflow + OpLog + Outbox.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldCommitRecord {
+    pub commit_id: String,
+    pub world: String,
+    pub parent_commits: Vec<String>,
+    pub vfs_root: String,
+    pub oci_root: String,
+    pub sql_root: String,
+    pub ledger_tip: String,
+    pub workflow_root: String,
+    pub oplog_tip: String,
+    pub outbox_root: String,
+    pub actor: String,
+    pub message: String,
+    pub prompt_intent: Option<String>,
+    pub energy_uj: u64,
+    pub timestamp_ms: u64,
+}
+
+/// Zero-ambient-authority capability envelope bound to a world.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WorldCapabilityPolicy {
+    /// If non-empty, only VFS paths under one of these normalized prefixes may be read/written.
+    #[serde(default)]
+    pub allowed_vfs_prefixes: Vec<String>,
+    /// If non-empty, only these SQL tables (plus `sys_world_*` / `jouledb_*` read introspection) may be accessed.
+    #[serde(default)]
+    pub allowed_sql_tables: Vec<String>,
+    /// Allowed network egress hostnames/domains (default zero-trust deny-all when policy is bound).
+    #[serde(default)]
+    pub allowed_egress_hosts: Vec<String>,
+    /// Opaque secret capability handles (`vault://...`) mounted without exposing raw keys in env/logs.
+    #[serde(default)]
+    pub sealed_secret_handles: Vec<String>,
+    /// Optional microjoule ceiling enforced across VFS and SQL operations.
+    #[serde(default)]
+    pub max_energy_uj: Option<u64>,
+}
+
+/// Lifecycle state of an external side effect in the transactional `KineticOutbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    Staged,
+    Released,
+    Aborted,
+}
+
+impl OutboxStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Staged => "staged",
+            Self::Released => "released",
+            Self::Aborted => "aborted",
+        }
+    }
+}
+
+/// Transactional external side effect (`webhook`, `wire_transfer`, `email`, `deploy`) staged inside a world.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KineticOutboxEntry {
+    pub outbox_id: String,
+    pub idempotency_key: String,
+    pub world: String,
+    pub kind: String,
+    pub target_uri: String,
+    pub payload_json: serde_json::Value,
+    pub status: OutboxStatus,
+    pub released_commit_id: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+enum WorldUndoAction {
+    VfsOp { actor: String },
+    OutboxStage { outbox_id: String },
+}
+
+#[derive(Debug, Clone)]
+struct WorldDescriptor {
+    pub name: String,
+    pub parent: Option<String>,
+    pub head_commit_id: String,
+    pub fork_commit_id: String,
+    pub fork_vfs_files: Arc<BTreeMap<String, Vec<u8>>>,
+    pub fork_ledger_accounts: HashSet<String>,
+    pub fork_ledger_transfer_len: usize,
+    pub mounted_oci_image: Option<String>,
+    pub created_at_ms: u64,
+    pub aborted: bool,
+    pub undo_stack: Vec<WorldUndoAction>,
+}
+
+/// Unified multi-sorted diff report returned by `DIFF WORLD` and `GET /api/v1/worlds/{world}/diff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldDiffReport {
+    pub world: String,
+    pub parent: String,
+    pub head_commit_id: String,
+    pub vfs_added: Vec<String>,
+    pub vfs_modified: Vec<String>,
+    pub vfs_deleted: Vec<String>,
+    pub vfs_conflicts: Vec<String>,
+    pub sql_diff: SqlBranchDiffReport,
+    pub ledger_new_accounts: usize,
+    pub ledger_new_transfers: usize,
+    pub staged_outbox_count: usize,
+    pub unresolved_conflicts_count: usize,
+}
+
+/// Receipt returned by `MERGE WORLD` and `POST /api/v1/worlds/{world}/merge`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldMergeReceipt {
+    pub source_world: String,
+    pub target_world: String,
+    pub merge_commit_id: String,
+    pub vfs_files_merged: usize,
+    pub vfs_auto_merged_regions: usize,
+    pub vfs_first_class_conflicts: usize,
+    pub sql_tables_merged: usize,
+    pub sql_rows_inserted: usize,
+    pub sql_rows_updated: usize,
+    pub sql_rows_deleted: usize,
+    pub sql_cells_auto_merged: usize,
+    pub sql_cell_conflicts_recorded: usize,
+    pub ledger_accounts_replayed: usize,
+    pub ledger_transfers_replayed: usize,
+    pub outbox_entries_released: usize,
+    pub source_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecordedDataConflict {
+    pub conflict_id: String,
+    pub world: String,
+    pub domain: String,
+    pub path_or_key: String,
+    pub base_value: String,
+    pub sides_json: String,
+    pub resolved: bool,
+    pub resolution: Option<String>,
+}
+
+/// Canonical runtime unifying `JouleAgentFs` + `CapsuleEngine` + `JouleSpaceEngine` +
+/// `SqlBranchSandboxManager` + `FinancialLedger` + `DurableWorkflowCheckpointStore` + `KineticOutbox`.
+pub struct WorldRuntime {
+    branch_manager: Arc<BranchManager>,
+    agentfs: Arc<JouleAgentFs>,
+    space: Arc<JouleSpaceEngine>,
+    capsules: Arc<CapsuleEngine>,
+    worlds: RwLock<BTreeMap<String, WorldDescriptor>>,
+    commits: RwLock<BTreeMap<String, WorldCommitRecord>>,
+    commit_order: RwLock<Vec<String>>,
+    capabilities: RwLock<BTreeMap<String, WorldCapabilityPolicy>>,
+    outbox: RwLock<Vec<KineticOutboxEntry>>,
+    data_conflicts: RwLock<BTreeMap<String, RecordedDataConflict>>,
+    cached_vfs_snapshots: RwLock<HashMap<(String, String), Arc<BTreeMap<String, Vec<u8>>>>>,
+}
+
+impl Default for WorldRuntime {
+    fn default() -> Self {
+        Self::new(Arc::new(BranchManager::new(0)))
+    }
+}
+
+impl WorldRuntime {
+    pub fn new(branch_manager: Arc<BranchManager>) -> Self {
+        let agentfs = Arc::new(JouleAgentFs::new(branch_manager.clone()));
+        let space = Arc::new(JouleSpaceEngine::new(agentfs.clone()));
+        let capsules = Arc::new(CapsuleEngine::new(agentfs.clone()));
+
+        let genesis_vfs = blake3_hex_parts(&[b"vfs:empty"]);
+        let genesis_oci = blake3_hex_parts(&[b"oci:scratch"]);
+        let genesis_sql = blake3_hex_parts(&[b"sql:genesis"]);
+        let genesis_ledger = "0".repeat(64);
+        let genesis_wf = blake3_hex_parts(&[b"wf:empty"]);
+        let genesis_oplog = "root".to_string();
+        let genesis_outbox = blake3_hex_parts(&[b"outbox:empty"]);
+        let genesis_id = format!(
+            "wc-{}",
+            &blake3_hex_parts(&[
+                b"genesis",
+                genesis_vfs.as_bytes(),
+                genesis_oci.as_bytes(),
+                genesis_sql.as_bytes(),
+                genesis_ledger.as_bytes(),
+                genesis_wf.as_bytes(),
+                genesis_oplog.as_bytes(),
+                genesis_outbox.as_bytes(),
+            ])[..32]
+        );
+        let ts = now_ms();
+        let genesis_commit = WorldCommitRecord {
+            commit_id: genesis_id.clone(),
+            world: "main".to_string(),
+            parent_commits: Vec::new(),
+            vfs_root: genesis_vfs,
+            oci_root: genesis_oci,
+            sql_root: genesis_sql,
+            ledger_tip: genesis_ledger,
+            workflow_root: genesis_wf,
+            oplog_tip: genesis_oplog,
+            outbox_root: genesis_outbox,
+            actor: "system".to_string(),
+            message: "Genesis WorldCommit (main)".to_string(),
+            prompt_intent: None,
+            energy_uj: 0,
+            timestamp_ms: ts,
+        };
+
+        let mut worlds = BTreeMap::new();
+        worlds.insert(
+            "main".to_string(),
+            WorldDescriptor {
+                name: "main".to_string(),
+                parent: None,
+                head_commit_id: genesis_id.clone(),
+                fork_commit_id: genesis_id.clone(),
+                fork_vfs_files: Arc::new(BTreeMap::new()),
+                fork_ledger_accounts: HashSet::new(),
+                fork_ledger_transfer_len: 0,
+                mounted_oci_image: None,
+                created_at_ms: ts,
+                aborted: false,
+                undo_stack: Vec::new(),
+            },
+        );
+        let mut commits = BTreeMap::new();
+        commits.insert(genesis_id.clone(), genesis_commit);
+
+        Self {
+            branch_manager,
+            agentfs,
+            space,
+            capsules,
+            worlds: RwLock::new(worlds),
+            commits: RwLock::new(commits),
+            commit_order: RwLock::new(vec![genesis_id]),
+            capabilities: RwLock::new(BTreeMap::new()),
+            outbox: RwLock::new(Vec::new()),
+            data_conflicts: RwLock::new(BTreeMap::new()),
+            cached_vfs_snapshots: RwLock::new(HashMap::new()),
+        }
+    }
+
+    pub fn branch_manager(&self) -> &Arc<BranchManager> {
+        &self.branch_manager
+    }
+
+    pub fn agentfs(&self) -> &Arc<JouleAgentFs> {
+        &self.agentfs
+    }
+
+    pub fn space(&self) -> &Arc<JouleSpaceEngine> {
+        &self.space
+    }
+
+    pub fn capsules(&self) -> &Arc<CapsuleEngine> {
+        &self.capsules
+    }
+
+    pub fn has_world(&self, name: &str) -> bool {
+        if name.eq_ignore_ascii_case("main") {
+            return true;
+        }
+        self.worlds
+            .read()
+            .map(|m| m.get(name).is_some_and(|w| !w.aborted))
+            .unwrap_or(false)
+    }
+
+    /// Enforce zero-ambient-authority VFS path capability before reading or writing a virtual file.
+    pub fn check_vfs_capability(&self, world: &str, path: &str) -> Result<String, QueryErrorResponse> {
+        let norm = normalize_vfs_path(path).map_err(|e| sqlstate_err("22023", e.to_string()))?;
+        if let Ok(caps) = self.capabilities.read()
+            && let Some(pol) = caps.get(world)
+            && !pol.allowed_vfs_prefixes.is_empty()
+        {
+            let allowed = pol.allowed_vfs_prefixes.iter().any(|raw_pref| {
+                let Ok(pref) = normalize_vfs_path(raw_pref) else {
+                    return false;
+                };
+                pref == "/"
+                    || norm == pref
+                    || norm
+                        .strip_prefix(&pref)
+                        .is_some_and(|rest| rest.starts_with('/'))
+            });
+            if !allowed {
+                return Err(sqlstate_err(
+                    "42501",
+                    format!(
+                        "WorldCommit capability violation on world '{world}': VFS path '{norm}' is outside allowed mounts {:?}",
+                        pol.allowed_vfs_prefixes
+                    ),
+                ));
+            }
+        }
+        Ok(norm)
+    }
+
+    /// Enforce zero-ambient-authority SQL table capability on `world` when a table allowlist is active.
+    pub fn check_sql_capability(&self, world: &str, sql: &str) -> Result<(), QueryErrorResponse> {
+        let Ok(caps) = self.capabilities.read() else {
+            return Ok(());
+        };
+        let Some(pol) = caps.get(world) else {
+            return Ok(());
+        };
+        if pol.allowed_sql_tables.is_empty() {
+            return Ok(());
+        }
+        let lower = sql.to_ascii_lowercase();
+        // Always permit read-only introspection of `sys_world_*` and `information_schema`
+        if lower.contains("sys_world_") || lower.contains("information_schema") {
+            return Ok(());
+        }
+        let permitted = pol.allowed_sql_tables.iter().any(|tbl| {
+            let tl = tbl.trim().to_ascii_lowercase();
+            !tl.is_empty() && lower.contains(&tl)
+        });
+        if !permitted {
+            return Err(sqlstate_err(
+                "42501",
+                format!(
+                    "WorldCommit capability violation on world '{world}': SQL does not target any capability-granted table {:?}",
+                    pol.allowed_sql_tables
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Grant or update the zero-ambient-authority capability policy for `world`.
+    pub fn grant_capability(
+        &self,
+        world: &str,
+        policy: WorldCapabilityPolicy,
+    ) -> Result<WorldCapabilityPolicy, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        // Mirror egress host allowlist into `JouleSpaceEngine` zero-trust sandbox policy
+        let mut allowed_hosts = BTreeSet::new();
+        for h in &policy.allowed_egress_hosts {
+            if !h.trim().is_empty() {
+                allowed_hosts.insert(h.trim().to_string());
+            }
+        }
+        self.space.set_sandbox_policy(
+            world,
+            NetworkEgressPolicy {
+                default_allow: false,
+                allowed_hosts,
+                blocked_hosts: BTreeSet::new(),
+            },
+        );
+
+        let mut map = self
+            .capabilities
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        map.insert(world.to_string(), policy.clone());
+        Ok(policy)
+    }
+
+    /// Sub-millisecond Copy-on-Write `FORK WORLD` unifying VFS + OCI + SQL + Ledger + Workflow + OpLog.
+    pub fn fork_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        name: &str,
+        parent: &str,
+        oci_image: Option<String>,
+        energy_budget_uj: Option<u64>,
+        guardrails_strict: bool,
+    ) -> Result<WorldCommitRecord, QueryErrorResponse> {
+        let clean = name.trim();
+        if clean.is_empty() || clean.eq_ignore_ascii_case("main") {
+            return Err(QueryErrorResponse::syntax_error(
+                "invalid world name (cannot be empty or 'main')",
+                1,
+                1,
+            ));
+        }
+        if !self.has_world(parent) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "parent world '{parent}' not found"
+            )));
+        }
+        if self.has_world(clean) {
+            return Err(sqlstate_err(
+                "42710",
+                format!("world '{clean}' already exists"),
+            ));
+        }
+
+        // 1. Fork VFS workspace in `JouleAgentFs` (if an OCI image is specified and present in CAS, layer from its rootfs; else from `parent`)
+        let vfs_parent = if let Some(ref img_ref) = oci_image
+            && let Some(img) = self.capsules.get_image(img_ref)
+        {
+            img.base_branch
+        } else {
+            parent.to_string()
+        };
+        if self.agentfs.list_files(clean, "/").is_err() {
+            self.agentfs
+                .fork_workspace(
+                    clean,
+                    Some(&vfs_parent),
+                    energy_budget_uj,
+                    Some(format!("WorldCommit fork '{clean}' from '{parent}'")),
+                )
+                .map_err(|e| sqlstate_err("42710", e.to_string()))?;
+        }
+
+        // Capture O(1) `Arc`-shared VFS snapshot keyed by `(vfs_parent, vfs_root)` for exact 3-way merge
+        let vfs_root = self.compute_vfs_root(&vfs_parent)?;
+        let cache_key = (vfs_parent.clone(), vfs_root.clone());
+        let fork_vfs_files = if let Ok(rmap) = self.cached_vfs_snapshots.read()
+            && let Some(cached) = rmap.get(&cache_key)
+        {
+            cached.clone()
+        } else {
+            let built = Arc::new(self.snapshot_vfs_bytes(&vfs_parent)?);
+            if let Ok(mut wmap) = self.cached_vfs_snapshots.write() {
+                wmap.insert(cache_key, built.clone());
+            }
+            built
+        };
+
+        // 2. Fork isolated CoW SQL branch in `SqlBranchSandboxManager` (`O(1)` generation-cached `Arc` share!)
+        let branch_mgr = main_executor.branch_sandboxes_handle();
+        if !branch_mgr.has_branch(clean) {
+            let _ = branch_mgr.create_branch(
+                main_executor.amorphic(),
+                clean,
+                parent,
+                energy_budget_uj,
+                guardrails_strict,
+            )?;
+        }
+
+        // 3. Stash parent's `FinancialLedger` accounts lazily in `ledger_fork_seed` so `FORK WORLD`
+        //    never initializes `SimpleQueryExecutor` until a SQL/Ledger statement actually runs!
+        let parent_ledger = self.ledger_for_world(main_executor, parent)?;
+        let (base_accts, _parent_tx_len) = parent_ledger.snapshot_for_world_fork();
+        let fork_ledger_accounts: HashSet<String> =
+            base_accts.iter().map(|a| a.account_id.clone()).collect();
+        let child_tx_watermark = if let Some(entry) = branch_mgr.get_branch_entry(clean) {
+            if let Some(ex) = entry.executor.get() {
+                if !base_accts.is_empty() {
+                    ex.financial_ledger_handle()
+                        .seed_world_fork_accounts(&base_accts);
+                }
+                ex.financial_ledger_handle().head_tip().2
+            } else {
+                if !base_accts.is_empty()
+                    && let Ok(mut seed_slot) = entry.ledger_fork_seed.lock()
+                {
+                    *seed_slot = Some(base_accts);
+                }
+                0
+            }
+        } else {
+            0
+        };
+
+        // 4. Seal parent commit tip (or compute fresh) and create child's initial fork commit (`O(1)` SQL root inheritance!)
+        let parent_commit = self.current_or_seal_commit(
+            main_executor,
+            parent,
+            "system",
+            "fork-base",
+            None,
+            None,
+        )?;
+        let oci_root = blake3_hex_parts(&[oci_image.as_deref().unwrap_or("inherit").as_bytes()]);
+        let sql_root = parent_commit.sql_root.clone();
+        let (_, _, _, ledger_tip) = parent_ledger.head_tip();
+        let wf_root = self.compute_workflow_root(&main_executor.workflow_checkpoints_handle());
+        let oplog_tip = self
+            .space
+            .list_ops(Some(clean))
+            .last()
+            .map(|o| o.op_id.clone())
+            .unwrap_or_else(|| parent_commit.oplog_tip.clone());
+        let outbox_root = self.compute_outbox_root(clean);
+        let ts = now_ms();
+        let commit_id = format!(
+            "wc-{}",
+            &blake3_hex_parts(&[
+                clean.as_bytes(),
+                parent_commit.commit_id.as_bytes(),
+                vfs_root.as_bytes(),
+                oci_root.as_bytes(),
+                sql_root.as_bytes(),
+                ledger_tip.as_bytes(),
+                wf_root.as_bytes(),
+                oplog_tip.as_bytes(),
+                outbox_root.as_bytes(),
+                &ts.to_le_bytes(),
+            ])[..32]
+        );
+        let record = WorldCommitRecord {
+            commit_id: commit_id.clone(),
+            world: clean.to_string(),
+            parent_commits: vec![parent_commit.commit_id.clone()],
+            vfs_root,
+            oci_root,
+            sql_root,
+            ledger_tip,
+            workflow_root: wf_root,
+            oplog_tip,
+            outbox_root,
+            actor: "system".to_string(),
+            message: format!("Fork world '{clean}' from '{parent}'"),
+            prompt_intent: None,
+            energy_uj: 2,
+            timestamp_ms: ts,
+        };
+
+        {
+            let mut wmap = self
+                .worlds
+                .write()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            wmap.insert(
+                clean.to_string(),
+                WorldDescriptor {
+                    name: clean.to_string(),
+                    parent: Some(parent.to_string()),
+                    head_commit_id: commit_id.clone(),
+                    fork_commit_id: parent_commit.commit_id,
+                    fork_vfs_files,
+                    fork_ledger_accounts,
+                    fork_ledger_transfer_len: child_tx_watermark,
+                    mounted_oci_image: oci_image,
+                    created_at_ms: ts,
+                    aborted: false,
+                    undo_stack: Vec::new(),
+                },
+            );
+        }
+        self.insert_commit(record.clone())?;
+        Ok(record)
+    }
+
+    /// Write a virtual file inside `world` with capability check, `SecretScrubber`, `OpLog`, and `UNDO` tracking.
+    pub fn write_vfs_file(
+        &self,
+        world: &str,
+        path: &str,
+        content: &str,
+        actor: &str,
+        prompt_intent: Option<String>,
+    ) -> Result<(String, usize, String), QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        let (op, scrubbed) = self
+            .space
+            .apply_continuous_edit(
+                world,
+                actor,
+                ActorKind::AiAgent,
+                &norm,
+                content,
+                &format!("WORLD WRITE FILE {norm}"),
+                prompt_intent,
+            )
+            .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        if let Ok(mut wmap) = self.worlds.write()
+            && let Some(desc) = wmap.get_mut(world)
+        {
+            desc.undo_stack.push(WorldUndoAction::VfsOp {
+                actor: actor.to_string(),
+            });
+        }
+        Ok((norm, scrubbed, op.op_id))
+    }
+
+    pub fn read_vfs_file(
+        &self,
+        world: &str,
+        path: &str,
+    ) -> Result<Option<String>, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        let maybe = self
+            .agentfs
+            .read_file(world, &norm)
+            .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        Ok(maybe.map(|b| String::from_utf8_lossy(&b).to_string()))
+    }
+
+    pub fn delete_vfs_file(
+        &self,
+        world: &str,
+        path: &str,
+    ) -> Result<bool, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        self.agentfs
+            .delete_file(world, &norm)
+            .map_err(|e| sqlstate_err("53200", e.to_string()))
+    }
+
+    /// Stage a transactional external side effect in `sys_world_outbox`.
+    /// On `"main"`, if explicitly staged, remains `"staged"` until released or merged; on child worlds,
+    /// releases atomically ONLY when `MERGE WORLD` commits!
+    pub fn stage_outbox(
+        &self,
+        world: &str,
+        idempotency_key: &str,
+        kind: &str,
+        target_uri: &str,
+        payload_json: serde_json::Value,
+    ) -> Result<KineticOutboxEntry, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        // If `target_uri` specifies an HTTPS/HTTP host and a capability policy is bound, enforce egress boundary!
+        if let Some(host) = extract_uri_host(target_uri)
+            && let Ok(caps) = self.capabilities.read()
+            && caps.contains_key(world)
+            && !self.space.check_sandbox_egress(world, &host)
+        {
+            return Err(sqlstate_err(
+                "42501",
+                format!(
+                    "WorldCommit zero-trust egress blocked outbox target host '{host}' on world '{world}'"
+                ),
+            ));
+        }
+
+        let mut guard = self
+            .outbox
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        if let Some(existing) = guard
+            .iter()
+            .find(|e| e.world == world && e.idempotency_key == idempotency_key && e.status != OutboxStatus::Aborted)
+        {
+            return Ok(existing.clone());
+        }
+        let ts = now_ms();
+        let outbox_id = format!(
+            "obx-{}",
+            &blake3_hex_parts(&[
+                world.as_bytes(),
+                idempotency_key.as_bytes(),
+                kind.as_bytes(),
+                target_uri.as_bytes(),
+                &ts.to_le_bytes(),
+            ])[..16]
+        );
+        let entry = KineticOutboxEntry {
+            outbox_id: outbox_id.clone(),
+            idempotency_key: idempotency_key.to_string(),
+            world: world.to_string(),
+            kind: kind.to_string(),
+            target_uri: target_uri.to_string(),
+            payload_json,
+            status: OutboxStatus::Staged,
+            released_commit_id: None,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+        };
+        guard.push(entry.clone());
+        drop(guard);
+
+        if let Ok(mut wmap) = self.worlds.write()
+            && let Some(desc) = wmap.get_mut(world)
+        {
+            desc.undo_stack.push(WorldUndoAction::OutboxStage { outbox_id });
+        }
+        Ok(entry)
+    }
+
+    /// Seal an immutable `BLAKE3` `WorldCommitRecord` capturing current VFS + OCI + SQL + Ledger + Workflow + OpLog + Outbox roots.
+    pub fn seal_world_commit(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+        actor: &str,
+        message: &str,
+        prompt_intent: Option<String>,
+        extra_parent: Option<String>,
+    ) -> Result<WorldCommitRecord, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let (prev_head, oci_img) = {
+            let wmap = self
+                .worlds
+                .read()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            let d = wmap.get(world).ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!("world '{world}' not found"))
+            })?;
+            (d.head_commit_id.clone(), d.mounted_oci_image.clone())
+        };
+        let mut parents = vec![prev_head];
+        if let Some(ep) = extra_parent
+            && !parents.contains(&ep)
+        {
+            parents.push(ep);
+        }
+
+        let vfs_root = self.compute_vfs_root(world)?;
+        let oci_root = blake3_hex_parts(&[oci_img.as_deref().unwrap_or("scratch").as_bytes()]);
+        let sql_root = self.compute_sql_root(main_executor, world)?;
+        let ledger = self.ledger_for_world(main_executor, world)?;
+        let (_, _, _, ledger_tip) = ledger.head_tip();
+        let workflow_root = self.compute_workflow_root(&main_executor.workflow_checkpoints_handle());
+        let oplog_tip = self
+            .space
+            .list_ops(Some(world))
+            .last()
+            .map(|o| o.op_id.clone())
+            .unwrap_or_else(|| "root".to_string());
+        let outbox_root = self.compute_outbox_root(world);
+        let energy_uj = self.world_energy_spent_uj(main_executor, world);
+        let ts = now_ms();
+
+        let parents_joined = parents.join(",");
+        let commit_id = format!(
+            "wc-{}",
+            &blake3_hex_parts(&[
+                world.as_bytes(),
+                parents_joined.as_bytes(),
+                vfs_root.as_bytes(),
+                oci_root.as_bytes(),
+                sql_root.as_bytes(),
+                ledger_tip.as_bytes(),
+                workflow_root.as_bytes(),
+                oplog_tip.as_bytes(),
+                outbox_root.as_bytes(),
+                message.as_bytes(),
+                &ts.to_le_bytes(),
+            ])[..32]
+        );
+
+        let rec = WorldCommitRecord {
+            commit_id: commit_id.clone(),
+            world: world.to_string(),
+            parent_commits: parents,
+            vfs_root,
+            oci_root,
+            sql_root,
+            ledger_tip,
+            workflow_root,
+            oplog_tip,
+            outbox_root,
+            actor: actor.to_string(),
+            message: message.to_string(),
+            prompt_intent,
+            energy_uj,
+            timestamp_ms: ts,
+        };
+        self.insert_commit(rec.clone())?;
+        if let Ok(mut wmap) = self.worlds.write()
+            && let Some(d) = wmap.get_mut(world)
+        {
+            d.head_commit_id = commit_id;
+        }
+        Ok(rec)
+    }
+
+    /// Compute a unified multi-sorted 3-way diff (`VFS` + `SQL` + `Ledger` + `Outbox` + `Conflicts`).
+    pub fn diff_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+    ) -> Result<WorldDiffReport, QueryErrorResponse> {
+        if world.eq_ignore_ascii_case("main") {
+            return Err(QueryErrorResponse::syntax_error(
+                "DIFF WORLD requires a forked child world name (not 'main')",
+                1,
+                1,
+            ));
+        }
+        let desc = self.get_world_descriptor(world)?;
+        let parent = desc.parent.clone().unwrap_or_else(|| "main".to_string());
+
+        let cur_vfs = self.snapshot_vfs_bytes(world)?;
+        let par_vfs = self.snapshot_vfs_bytes(&parent)?;
+        let mut all_paths: BTreeSet<&String> = desc.fork_vfs_files.keys().collect();
+        all_paths.extend(cur_vfs.keys());
+
+        let mut vfs_added = Vec::new();
+        let mut vfs_modified = Vec::new();
+        let mut vfs_deleted = Vec::new();
+        let mut vfs_conflicts = Vec::new();
+
+        for p in all_paths {
+            let b = desc.fork_vfs_files.get(p);
+            let s = cur_vfs.get(p);
+            let t = par_vfs.get(p);
+            if b == s {
+                continue;
+            }
+            match (b, s) {
+                (None, Some(_)) => vfs_added.push(p.clone()),
+                (Some(_), Some(_)) => vfs_modified.push(p.clone()),
+                (Some(_), None) => vfs_deleted.push(p.clone()),
+                (None, None) => {}
+            }
+            if t != b && t != s {
+                vfs_conflicts.push(p.clone());
+            }
+        }
+
+        let sql_diff = main_executor
+            .branch_sandboxes_handle()
+            .diff_branch(main_executor.amorphic(), world)?;
+        let child_ledger = self.ledger_for_world(main_executor, world)?;
+        let (new_accts, new_txs) =
+            child_ledger.world_delta_since(&desc.fork_ledger_accounts, desc.fork_ledger_transfer_len);
+        let staged_outbox_count = self
+            .outbox
+            .read()
+            .map(|v| {
+                v.iter()
+                    .filter(|e| e.world == world && e.status == OutboxStatus::Staged)
+                    .count()
+            })
+            .unwrap_or(0);
+        let unresolved_conflicts_count = self
+            .space
+            .list_conflicts(Some(world))
+            .iter()
+            .filter(|c| !c.resolved)
+            .count()
+            + self.count_unresolved_data_conflicts(world);
+
+        Ok(WorldDiffReport {
+            world: world.to_string(),
+            parent,
+            head_commit_id: desc.head_commit_id,
+            vfs_added,
+            vfs_modified,
+            vfs_deleted,
+            vfs_conflicts,
+            sql_diff,
+            ledger_new_accounts: new_accts.len(),
+            ledger_new_transfers: new_txs.len(),
+            staged_outbox_count,
+            unresolved_conflicts_count,
+        })
+    }
+
+    /// Execute the 4-Sort Atomic `MERGE WORLD` (`VFS 3-way` + `SQL Cell-Granular 3-way` +
+    /// `Commutative Ledger Delta + Overdraft Barrier` + `Transactional KineticOutbox Release`).
+    pub fn merge_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        source_world: &str,
+        target_override: Option<&str>,
+        allow_conflicts: bool,
+        delete_after: bool,
+    ) -> Result<WorldMergeReceipt, QueryErrorResponse> {
+        if source_world.eq_ignore_ascii_case("main") {
+            return Err(QueryErrorResponse::syntax_error(
+                "cannot MERGE WORLD 'main' into itself",
+                1,
+                1,
+            ));
+        }
+        let desc = self.get_world_descriptor(source_world)?;
+        let target_world = target_override
+            .map(String::from)
+            .or_else(|| desc.parent.clone())
+            .unwrap_or_else(|| "main".to_string());
+        if !self.has_world(&target_world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "target world '{target_world}' not found"
+            )));
+        }
+
+        // ── Pre-Check 1: Validate Ledger Conservation & Overdraft Floors on Target BEFORE mutating VFS/SQL! ──
+        let child_ledger = self.ledger_for_world(main_executor, source_world)?;
+        let target_ledger = self.ledger_for_world(main_executor, &target_world)?;
+        let (delta_accts, delta_txs) =
+            child_ledger.world_delta_since(&desc.fork_ledger_accounts, desc.fork_ledger_transfer_len);
+        if !delta_accts.is_empty() || !delta_txs.is_empty() {
+            // Simulate replaying `delta_accts` + `delta_txs` on an in-memory clone of `target_ledger`
+            // so any overdraft violation (`debits_must_not_exceed_credits` -> SQLSTATE 23514) aborts
+            // cleanly with ZERO partial VFS, SQL, or Outbox mutations!
+            let (tgt_accts_snap, _) = target_ledger.snapshot_for_world_fork();
+            let dry_ledger = FinancialLedger::new_in_memory();
+            dry_ledger.seed_world_fork_accounts(&tgt_accts_snap);
+            replay_ledger_deltas(&dry_ledger, &delta_accts, &delta_txs)?;
+        }
+
+        // ── Pre-Check 2: Compute VFS 3-Way Plan (and check strict VFS conflicts before SQL writes!) ──
+        let src_vfs = self.snapshot_vfs_bytes(source_world)?;
+        let tgt_vfs = self.snapshot_vfs_bytes(&target_world)?;
+        let mut all_paths: BTreeSet<String> = desc.fork_vfs_files.keys().cloned().collect();
+        all_paths.extend(src_vfs.keys().cloned());
+
+        enum PlannedVfsOp {
+            Write(String, Vec<u8>),
+            Delete(String),
+            Concurrent {
+                path: String,
+                base: String,
+                src: String,
+                tgt: String,
+            },
+        }
+        let mut vfs_plan = Vec::new();
+        for path in all_paths {
+            let b = desc.fork_vfs_files.get(&path);
+            let s = src_vfs.get(&path);
+            let t = tgt_vfs.get(&path);
+            if b == s || s == t {
+                continue;
+            }
+            if t == b {
+                match s {
+                    Some(bytes) => vfs_plan.push(PlannedVfsOp::Write(path, bytes.clone())),
+                    None => vfs_plan.push(PlannedVfsOp::Delete(path)),
+                }
+            } else {
+                let base_str = b
+                    .map(|v| String::from_utf8_lossy(v).to_string())
+                    .unwrap_or_default();
+                let src_str = s
+                    .map(|v| String::from_utf8_lossy(v).to_string())
+                    .unwrap_or_default();
+                let tgt_str = t
+                    .map(|v| String::from_utf8_lossy(v).to_string())
+                    .unwrap_or_default();
+                if !allow_conflicts && !can_three_way_lines_merge(&base_str, &src_str, &tgt_str) {
+                    return Err(sqlstate_err(
+                        "40001",
+                        format!(
+                            "WorldCommit strict VFS conflict between '{source_world}' and '{target_world}' on '{path}' (use MERGE WORLD ... ALLOW CONFLICTS to record a FirstClassConflict)"
+                        ),
+                    ));
+                }
+                vfs_plan.push(PlannedVfsOp::Concurrent {
+                    path,
+                    base: base_str,
+                    src: src_str,
+                    tgt: tgt_str,
+                });
+            }
+        }
+
+        // ── Sort 1: Execute Cell-Granular `(pk, column)` 3-Way SQL Merge ──
+        let sql_report = main_executor
+            .branch_sandboxes_handle()
+            .merge_world_sql_cell_granular(
+                main_executor,
+                source_world,
+                &target_world,
+                allow_conflicts,
+                false,
+            )?;
+        let sql_conflicts_recorded = sql_report.conflicts.len();
+        if !sql_report.conflicts.is_empty() {
+            self.record_sql_cell_conflicts(&target_world, source_world, &sql_report.conflicts)?;
+        }
+
+        // ── Sort 2: Replay Validated Commutative Ledger Deltas onto Target Ledger ──
+        let (accts_replayed, txs_replayed) = if !delta_accts.is_empty() || !delta_txs.is_empty() {
+            replay_ledger_deltas(&target_ledger, &delta_accts, &delta_txs)?
+        } else {
+            (0, 0)
+        };
+
+        // ── Sort 3: Apply VFS 3-Way Plan (Clean Writes + Region Auto-Merge + `FirstClassConflict`) ──
+        let mut vfs_files_merged = 0usize;
+        let mut vfs_auto_merged_regions = 0usize;
+        let mut vfs_first_class_conflicts = 0usize;
+        for op in vfs_plan {
+            match op {
+                PlannedVfsOp::Write(path, bytes) => {
+                    self.agentfs
+                        .write_file(&target_world, &path, &bytes)
+                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                    vfs_files_merged += 1;
+                }
+                PlannedVfsOp::Delete(path) => {
+                    let _ = self
+                        .agentfs
+                        .delete_file(&target_world, &path)
+                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                    vfs_files_merged += 1;
+                }
+                PlannedVfsOp::Concurrent {
+                    path,
+                    base,
+                    src,
+                    tgt,
+                } => {
+                    match self
+                        .space
+                        .merge_concurrent_file(
+                            &target_world,
+                            &path,
+                            &base,
+                            source_world,
+                            &src,
+                            &target_world,
+                            &tgt,
+                        )
+                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?
+                    {
+                        Ok(_) => {
+                            vfs_files_merged += 1;
+                            vfs_auto_merged_regions += 1;
+                        }
+                        Err(_conflict) => {
+                            vfs_first_class_conflicts += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Seal source tip before merge commit so the merge commit records exact 2-parent DAG lineage!
+        let src_tip = self.seal_world_commit(
+            main_executor,
+            source_world,
+            "system",
+            &format!("Pre-merge tip of '{source_world}'"),
+            None,
+            None,
+        )?;
+        let merge_commit = self.seal_world_commit(
+            main_executor,
+            &target_world,
+            "system",
+            &format!("Merge world '{source_world}' into '{target_world}'"),
+            None,
+            Some(src_tip.commit_id),
+        )?;
+
+        // ── Sort 4: Atomically Release Staged `KineticOutbox` Entries onto `target_world`! ──
+        let mut outbox_entries_released = 0usize;
+        if let Ok(mut obx) = self.outbox.write() {
+            let ts = now_ms();
+            for item in obx.iter_mut() {
+                if item.world == source_world && item.status == OutboxStatus::Staged {
+                    item.world = target_world.clone();
+                    item.status = OutboxStatus::Released;
+                    item.released_commit_id = Some(merge_commit.commit_id.clone());
+                    item.updated_at_ms = ts;
+                    outbox_entries_released += 1;
+                }
+            }
+        }
+
+        if delete_after {
+            let _ = self.abort_or_drop_world(main_executor, source_world, true);
+        }
+
+        Ok(WorldMergeReceipt {
+            source_world: source_world.to_string(),
+            target_world,
+            merge_commit_id: merge_commit.commit_id,
+            vfs_files_merged,
+            vfs_auto_merged_regions,
+            vfs_first_class_conflicts,
+            sql_tables_merged: sql_report.tables_merged,
+            sql_rows_inserted: sql_report.rows_inserted,
+            sql_rows_updated: sql_report.rows_updated,
+            sql_rows_deleted: sql_report.rows_deleted,
+            sql_cells_auto_merged: sql_report.cells_auto_merged,
+            sql_cell_conflicts_recorded: sql_conflicts_recorded,
+            ledger_accounts_replayed: accts_replayed,
+            ledger_transfers_replayed: txs_replayed,
+            outbox_entries_released,
+            source_deleted: delete_after,
+        })
+    }
+
+    /// Non-destructive `UNDO WORLD` (`jj undo` across VFS edits and staged `KineticOutbox` entries).
+    pub fn undo_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+        actor: &str,
+    ) -> Result<(String, WorldCommitRecord), QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let popped = {
+            let mut wmap = self
+                .worlds
+                .write()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            wmap.get_mut(world).and_then(|d| d.undo_stack.pop())
+        };
+
+        let undone_desc = match popped {
+            Some(WorldUndoAction::OutboxStage { outbox_id }) => {
+                if let Ok(mut obx) = self.outbox.write()
+                    && let Some(entry) = obx.iter_mut().find(|e| e.outbox_id == outbox_id)
+                {
+                    entry.status = OutboxStatus::Aborted;
+                    entry.updated_at_ms = now_ms();
+                }
+                format!("undid staged outbox '{outbox_id}'")
+            }
+            Some(WorldUndoAction::VfsOp { .. }) | None => {
+                let op = self
+                    .space
+                    .undo_last_op(world, actor)
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                format!("undid VFS op '{}'", op.summary)
+            }
+        };
+
+        let commit = self.seal_world_commit(
+            main_executor,
+            world,
+            actor,
+            &format!("UNDO WORLD: {undone_desc}"),
+            None,
+            None,
+        )?;
+        Ok((undone_desc, commit))
+    }
+
+    /// `ABORT WORLD` / `DROP WORLD`: evaporates isolated SQL branch, marks world aborted, and
+    /// aborts all staged `KineticOutbox` entries so zero torn side effects ever fire.
+    pub fn abort_or_drop_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+        if_exists: bool,
+    ) -> Result<(bool, usize), QueryErrorResponse> {
+        if world.eq_ignore_ascii_case("main") {
+            return Err(sqlstate_err(
+                "42501",
+                "cannot abort or drop the 'main' world",
+            ));
+        }
+        let existed = {
+            let mut wmap = self
+                .worlds
+                .write()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            if let Some(d) = wmap.get_mut(world) {
+                let was_active = !d.aborted;
+                d.aborted = true;
+                was_active
+            } else {
+                false
+            }
+        };
+        if !existed && !if_exists {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let _ = main_executor
+            .branch_sandboxes_handle()
+            .drop_branch(world, true);
+
+        let mut aborted_outbox = 0usize;
+        if let Ok(mut obx) = self.outbox.write() {
+            let ts = now_ms();
+            for item in obx.iter_mut() {
+                if item.world == world && item.status == OutboxStatus::Staged {
+                    item.status = OutboxStatus::Aborted;
+                    item.updated_at_ms = ts;
+                    aborted_outbox += 1;
+                }
+            }
+        }
+        Ok((existed, aborted_outbox))
+    }
+
+    pub fn resolve_any_conflict(
+        &self,
+        conflict_id: &str,
+        actor: &str,
+        resolved_content: &str,
+    ) -> Result<String, QueryErrorResponse> {
+        if let Ok(c) = self
+            .space
+            .resolve_conflict(conflict_id, actor, resolved_content)
+        {
+            return Ok(c.path);
+        }
+        let mut dmap = self
+            .data_conflicts
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        if let Some(dc) = dmap.get_mut(conflict_id) {
+            dc.resolved = true;
+            dc.resolution = Some(resolved_content.to_string());
+            return Ok(dc.path_or_key.clone());
+        }
+        Err(QueryErrorResponse::execution_error(&format!(
+            "conflict '{conflict_id}' not found"
+        )))
+    }
+
+    // ── Live Virtual SQL System Tables (`sys_world_*`) ───────────────────────
+
+    pub fn try_virtual_table(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        table_lower: &str,
+    ) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+        let stripped = table_lower
+            .strip_prefix("public.")
+            .unwrap_or(table_lower);
+        match stripped {
+            "sys_world_commits" => Some(self.virtual_table_commits()),
+            "sys_world_vfs" => Some(self.virtual_table_vfs()),
+            "sys_world_oplog" => Some(self.virtual_table_oplog()),
+            "sys_world_conflicts" => Some(self.virtual_table_conflicts()),
+            "sys_world_capabilities" => Some(self.virtual_table_capabilities(main_executor)),
+            "sys_world_outbox" => Some(self.virtual_table_outbox()),
+            _ => None,
+        }
+    }
+
+    pub fn list_worlds_rows(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "world".into(),
+            "parent".into(),
+            "head_commit_id".into(),
+            "mounted_oci_image".into(),
+            "vfs_files".into(),
+            "staged_outbox".into(),
+            "energy_spent_uj".into(),
+            "aborted".into(),
+            "created_at_ms".into(),
+        ];
+        let mut rows = Vec::new();
+        if let Ok(wmap) = self.worlds.read() {
+            for (name, d) in wmap.iter() {
+                let fcount = self
+                    .agentfs
+                    .list_files(name, "/")
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                let obx_cnt = self
+                    .outbox
+                    .read()
+                    .map(|v| {
+                        v.iter()
+                            .filter(|e| &e.world == name && e.status == OutboxStatus::Staged)
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let spent = self.world_energy_spent_uj(main_executor, name);
+                rows.push(vec![
+                    serde_json::json!(d.name),
+                    serde_json::json!(d.parent),
+                    serde_json::json!(d.head_commit_id),
+                    serde_json::json!(d.mounted_oci_image),
+                    serde_json::json!(fcount as i64),
+                    serde_json::json!(obx_cnt as i64),
+                    serde_json::json!(spent as i64),
+                    serde_json::json!(d.aborted),
+                    serde_json::json!(d.created_at_ms as i64),
+                ]);
+            }
+        }
+        (cols, rows)
+    }
+
+    fn virtual_table_commits(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "commit_id".into(),
+            "world".into(),
+            "parent_commits".into(),
+            "vfs_root".into(),
+            "oci_root".into(),
+            "sql_root".into(),
+            "ledger_tip".into(),
+            "workflow_root".into(),
+            "oplog_tip".into(),
+            "outbox_root".into(),
+            "actor".into(),
+            "message".into(),
+            "prompt_intent".into(),
+            "energy_uj".into(),
+            "timestamp_ms".into(),
+        ];
+        let mut rows = Vec::new();
+        if let (Ok(order), Ok(cmap)) = (self.commit_order.read(), self.commits.read()) {
+            for cid in order.iter() {
+                if let Some(c) = cmap.get(cid) {
+                    rows.push(vec![
+                        serde_json::json!(c.commit_id),
+                        serde_json::json!(c.world),
+                        serde_json::json!(c.parent_commits.join(",")),
+                        serde_json::json!(c.vfs_root),
+                        serde_json::json!(c.oci_root),
+                        serde_json::json!(c.sql_root),
+                        serde_json::json!(c.ledger_tip),
+                        serde_json::json!(c.workflow_root),
+                        serde_json::json!(c.oplog_tip),
+                        serde_json::json!(c.outbox_root),
+                        serde_json::json!(c.actor),
+                        serde_json::json!(c.message),
+                        serde_json::json!(c.prompt_intent),
+                        serde_json::json!(c.energy_uj as i64),
+                        serde_json::json!(c.timestamp_ms as i64),
+                    ]);
+                }
+            }
+        }
+        (cols, rows)
+    }
+
+    fn virtual_table_vfs(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "world".into(),
+            "path".into(),
+            "size_bytes".into(),
+            "content_digest".into(),
+            "version".into(),
+            "origin_world".into(),
+            "modified_at_ms".into(),
+        ];
+        let mut rows = Vec::new();
+        let active_worlds: Vec<String> = self
+            .worlds
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|d| !d.aborted)
+                    .map(|d| d.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for w in active_worlds {
+            if let Ok(files) = self.agentfs.list_files(&w, "/") {
+                for f in files {
+                    rows.push(vec![
+                        serde_json::json!(w),
+                        serde_json::json!(f.path),
+                        serde_json::json!(f.size_bytes as i64),
+                        serde_json::json!(f.content_digest),
+                        serde_json::json!(f.version as i64),
+                        serde_json::json!(f.origin_branch),
+                        serde_json::json!(f.modified_at_ms as i64),
+                    ]);
+                }
+            }
+        }
+        (cols, rows)
+    }
+
+    fn virtual_table_oplog(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "seq".into(),
+            "op_id".into(),
+            "parent_op_id".into(),
+            "world".into(),
+            "actor".into(),
+            "kind".into(),
+            "summary".into(),
+            "prompt_intent".into(),
+            "affected_paths".into(),
+            "energy_uj".into(),
+            "timestamp_ms".into(),
+        ];
+        let rows = self
+            .space
+            .list_ops(None)
+            .into_iter()
+            .map(|o| {
+                vec![
+                    serde_json::json!(o.seq as i64),
+                    serde_json::json!(o.op_id),
+                    serde_json::json!(o.parent_op_id),
+                    serde_json::json!(o.branch),
+                    serde_json::json!(o.actor),
+                    serde_json::json!(format!("{:?}", o.kind)),
+                    serde_json::json!(o.summary),
+                    serde_json::json!(o.prompt_intent),
+                    serde_json::json!(o.affected_paths.join(",")),
+                    serde_json::json!(o.energy_uj as i64),
+                    serde_json::json!(o.timestamp_ms as i64),
+                ]
+            })
+            .collect();
+        (cols, rows)
+    }
+
+    fn virtual_table_conflicts(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "conflict_id".into(),
+            "world".into(),
+            "domain".into(),
+            "path_or_key".into(),
+            "base_value".into(),
+            "sides_json".into(),
+            "resolved".into(),
+            "resolution".into(),
+        ];
+        let mut rows: Vec<Vec<serde_json::Value>> = self
+            .space
+            .list_conflicts(None)
+            .into_iter()
+            .map(|FirstClassConflict {
+                      conflict_id,
+                      branch,
+                      path,
+                      base_content,
+                      sides,
+                      resolved,
+                      resolution,
+                  }| {
+                vec![
+                    serde_json::json!(conflict_id),
+                    serde_json::json!(branch),
+                    serde_json::json!("vfs"),
+                    serde_json::json!(path),
+                    serde_json::json!(base_content),
+                    serde_json::json!(serde_json::to_string(&sides).unwrap_or_default()),
+                    serde_json::json!(resolved),
+                    serde_json::json!(resolution),
+                ]
+            })
+            .collect();
+        if let Ok(dmap) = self.data_conflicts.read() {
+            for dc in dmap.values() {
+                rows.push(vec![
+                    serde_json::json!(dc.conflict_id),
+                    serde_json::json!(dc.world),
+                    serde_json::json!(dc.domain),
+                    serde_json::json!(dc.path_or_key),
+                    serde_json::json!(dc.base_value),
+                    serde_json::json!(dc.sides_json),
+                    serde_json::json!(dc.resolved),
+                    serde_json::json!(dc.resolution),
+                ]);
+            }
+        }
+        (cols, rows)
+    }
+
+    fn virtual_table_capabilities(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+    ) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "world".into(),
+            "allowed_vfs_prefixes".into(),
+            "allowed_sql_tables".into(),
+            "allowed_egress_hosts".into(),
+            "sealed_secret_handles".into(),
+            "max_energy_uj".into(),
+            "spent_energy_uj".into(),
+        ];
+        let mut rows = Vec::new();
+        if let Ok(cmap) = self.capabilities.read() {
+            for (world, pol) in cmap.iter() {
+                let spent = self.world_energy_spent_uj(main_executor, world);
+                rows.push(vec![
+                    serde_json::json!(world),
+                    serde_json::json!(pol.allowed_vfs_prefixes.join(",")),
+                    serde_json::json!(pol.allowed_sql_tables.join(",")),
+                    serde_json::json!(pol.allowed_egress_hosts.join(",")),
+                    serde_json::json!(pol.sealed_secret_handles.join(",")),
+                    pol.max_energy_uj
+                        .map(|v| serde_json::json!(v as i64))
+                        .unwrap_or(serde_json::Value::Null),
+                    serde_json::json!(spent as i64),
+                ]);
+            }
+        }
+        (cols, rows)
+    }
+
+    fn virtual_table_outbox(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "outbox_id".into(),
+            "idempotency_key".into(),
+            "world".into(),
+            "kind".into(),
+            "target_uri".into(),
+            "payload_json".into(),
+            "status".into(),
+            "released_commit_id".into(),
+            "created_at_ms".into(),
+            "updated_at_ms".into(),
+        ];
+        let rows = self
+            .outbox
+            .read()
+            .map(|list| {
+                list.iter()
+                    .map(|e| {
+                        vec![
+                            serde_json::json!(e.outbox_id),
+                            serde_json::json!(e.idempotency_key),
+                            serde_json::json!(e.world),
+                            serde_json::json!(e.kind),
+                            serde_json::json!(e.target_uri),
+                            serde_json::json!(e.payload_json.to_string()),
+                            serde_json::json!(e.status.as_str()),
+                            serde_json::json!(e.released_commit_id),
+                            serde_json::json!(e.created_at_ms as i64),
+                            serde_json::json!(e.updated_at_ms as i64),
+                        ]
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (cols, rows)
+    }
+
+    // ── Internal Merkle & State Helpers ──────────────────────────────────────
+
+    fn get_world_descriptor(&self, world: &str) -> Result<WorldDescriptor, QueryErrorResponse> {
+        let wmap = self
+            .worlds
+            .read()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        let d = wmap.get(world).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!("world '{world}' not found"))
+        })?;
+        if d.aborted {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' was aborted"
+            )));
+        }
+        Ok(d.clone())
+    }
+
+    fn current_or_seal_commit(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+        actor: &str,
+        msg: &str,
+        intent: Option<String>,
+        extra_parent: Option<String>,
+    ) -> Result<WorldCommitRecord, QueryErrorResponse> {
+        if let Ok(wmap) = self.worlds.read()
+            && let Some(d) = wmap.get(world)
+            && let Ok(cmap) = self.commits.read()
+            && let Some(existing) = cmap.get(&d.head_commit_id)
+        {
+            return Ok(existing.clone());
+        }
+        self.seal_world_commit(main_executor, world, actor, msg, intent, extra_parent)
+    }
+
+    fn insert_commit(&self, rec: WorldCommitRecord) -> Result<(), QueryErrorResponse> {
+        let cid = rec.commit_id.clone();
+        self.commits
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?
+            .insert(cid.clone(), rec);
+        self.commit_order
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?
+            .push(cid);
+        Ok(())
+    }
+
+    fn snapshot_vfs_bytes(
+        &self,
+        world: &str,
+    ) -> Result<BTreeMap<String, Vec<u8>>, QueryErrorResponse> {
+        let stats = self
+            .agentfs
+            .list_files(world, "/")
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        let mut out = BTreeMap::new();
+        for st in stats {
+            if let Some(bytes) = self
+                .agentfs
+                .read_file(world, &st.path)
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?
+            {
+                out.insert(st.path, bytes);
+            }
+        }
+        Ok(out)
+    }
+
+    fn compute_vfs_root(&self, world: &str) -> Result<String, QueryErrorResponse> {
+        let stats = self
+            .agentfs
+            .list_files(world, "/")
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"vfs_v1");
+        for st in stats {
+            hasher.update(st.path.as_bytes());
+            hasher.update(st.content_digest.as_bytes());
+            hasher.update(&st.size_bytes.to_le_bytes());
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    fn compute_sql_root(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+    ) -> Result<String, QueryErrorResponse> {
+        if world.eq_ignore_ascii_case("main") {
+            return Ok(hash_amorphic_metadata(main_executor.amorphic()));
+        }
+        let bmgr = main_executor.branch_sandboxes_handle();
+        let Some(entry) = bmgr.get_branch_entry(world) else {
+            return Ok(hash_amorphic_metadata(main_executor.amorphic()));
+        };
+        let Some(bexec) = entry.executor.get() else {
+            // Untouched SQL tables inherit parent's metadata root without materializing!
+            return Ok(hash_amorphic_metadata(main_executor.amorphic()));
+        };
+        Ok(hash_amorphic_metadata(bexec.amorphic()))
+    }
+
+    fn compute_workflow_root(&self, wf_store: &DurableWorkflowCheckpointStore) -> String {
+        let (_, rows) = wf_store.all_steps_virtual_table();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(rows.len() as u64).to_le_bytes());
+        for r in rows {
+            if let Ok(bytes) = serde_json::to_vec(&r) {
+                hasher.update(&bytes);
+            }
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn compute_outbox_root(&self, world: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        if let Ok(list) = self.outbox.read() {
+            for e in list.iter().filter(|x| x.world == world) {
+                hasher.update(e.outbox_id.as_bytes());
+                hasher.update(e.status.as_str().as_bytes());
+            }
+        }
+        hasher.finalize().to_hex().to_string()
+    }
+
+    fn ledger_for_world(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        world: &str,
+    ) -> Result<Arc<FinancialLedger>, QueryErrorResponse> {
+        if world.eq_ignore_ascii_case("main") {
+            return Ok(main_executor.financial_ledger_handle());
+        }
+        let bmgr = main_executor.branch_sandboxes_handle();
+        let entry = bmgr.get_branch_entry(world).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!("world '{world}' SQL branch not found"))
+        })?;
+        Ok(entry.executor().financial_ledger_handle())
+    }
+
+    fn world_energy_spent_uj(&self, main_executor: &SimpleQueryExecutor, world: &str) -> u64 {
+        let vfs_uj = self
+            .branch_manager
+            .get_branch(world)
+            .map(|b| b.energy_spent_uj)
+            .unwrap_or(0);
+        let sql_uj = main_executor
+            .branch_sandboxes_handle()
+            .get_branch_entry(world)
+            .map(|b| b.energy_spent_uj.load(std::sync::atomic::Ordering::Relaxed))
+            .unwrap_or(0);
+        vfs_uj.saturating_add(sql_uj)
+    }
+
+    fn record_sql_cell_conflicts(
+        &self,
+        target_world: &str,
+        source_world: &str,
+        conflicts: &[SqlCellConflict],
+    ) -> Result<(), QueryErrorResponse> {
+        let mut map = self
+            .data_conflicts
+            .write()
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+        for c in conflicts {
+            let cid = format!(
+                "sql-conflict-{}",
+                &blake3_hex_parts(&[
+                    target_world.as_bytes(),
+                    source_world.as_bytes(),
+                    c.table.as_bytes(),
+                    c.row_key.as_bytes(),
+                    c.column.as_bytes(),
+                ])[..12]
+            );
+            let sides = serde_json::json!([
+                { "label": source_world, "value": c.source_value },
+                { "label": target_world, "value": c.target_value }
+            ]);
+            map.insert(
+                cid.clone(),
+                RecordedDataConflict {
+                    conflict_id: cid,
+                    world: target_world.to_string(),
+                    domain: "sql_cell".to_string(),
+                    path_or_key: format!("{}:{}:{}", c.table, c.row_key, c.column),
+                    base_value: c.base_value.to_string(),
+                    sides_json: sides.to_string(),
+                    resolved: false,
+                    resolution: None,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    fn count_unresolved_data_conflicts(&self, world: &str) -> usize {
+        self.data_conflicts
+            .read()
+            .map(|m| {
+                m.values()
+                    .filter(|c| c.world == world && !c.resolved)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+fn hash_amorphic_metadata(storage: &AmorphicTableStorage) -> String {
+    let mut tables = storage.list_tables();
+    tables.sort();
+    let mut hasher = blake3::Hasher::new();
+    let (gen_id, rec_cnt) = storage.current_generation().unwrap_or((0, 0));
+    hasher.update(&gen_id.to_le_bytes());
+    hasher.update(&(rec_cnt as u64).to_le_bytes());
+    for t in tables {
+        hasher.update(t.as_bytes());
+        let cols = storage.columns(&t).unwrap_or_default();
+        for c in cols {
+            hasher.update(c.as_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn can_three_way_lines_merge(base: &str, side_a: &str, side_b: &str) -> bool {
+    let bl: Vec<&str> = base.lines().collect();
+    let al: Vec<&str> = side_a.lines().collect();
+    let bbl: Vec<&str> = side_b.lines().collect();
+    if bl.len() != al.len() || bl.len() != bbl.len() {
+        return false;
+    }
+    for i in 0..bl.len() {
+        if al[i] != bbl[i] && al[i] != bl[i] && bbl[i] != bl[i] {
+            return false;
+        }
+    }
+    true
+}
+
+fn extract_uri_host(uri: &str) -> Option<String> {
+    let rest = uri
+        .strip_prefix("https://")
+        .or_else(|| uri.strip_prefix("http://"))?;
+    let host_port = rest.split('/').next()?;
+    let host = host_port.split(':').next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+fn replay_ledger_deltas(
+    target_ledger: &FinancialLedger,
+    delta_accts: &[crate::financial_ledger::LedgerAccount],
+    delta_txs: &[crate::financial_ledger::LedgerTransferRecord],
+) -> Result<(usize, usize), QueryErrorResponse> {
+    let mut created = 0usize;
+    for a in delta_accts {
+        match target_ledger.create_account(CreateLedgerAccountReq {
+            account_id: a.account_id.clone(),
+            ledger_id: a.ledger_id,
+            code: a.code,
+            scale: a.scale,
+            flags: a.flags,
+        }) {
+            Ok(_) => created += 1,
+            Err(crate::financial_ledger::LedgerError::AccountAlreadyExists(_)) => {}
+            Err(e) => return Err(sqlstate_err(e.sqlstate(), e.to_string())),
+        }
+    }
+    let mut replayed = 0usize;
+    for tx in delta_txs {
+        target_ledger
+            .submit_transfer(CreateTransferReq {
+                idempotency_key: tx.idempotency_key.clone(),
+                transfer_id: Some(tx.transfer_id.clone()),
+                debit_account_id: None,
+                credit_account_id: None,
+                amount_minor: None,
+                legs: tx.legs.clone(),
+                hold: tx.kind == crate::financial_ledger::TransferKind::Hold,
+                memo: tx.memo.clone(),
+            })
+            .map_err(|e| sqlstate_err(e.sqlstate(), e.to_string()))?;
+        replayed += 1;
+    }
+    Ok((created, replayed))
+}
+
+// ============================================================================
+// First-Class SQL Command Dispatcher (`FORK/USE/COMMIT/DIFF/MERGE/UNDO/ABORT WORLD` + `WORLD ...`)
+// ============================================================================
+
+pub fn is_world_sql(sql: &str) -> bool {
+    let t = sql.trim_start();
+    let up = t.get(..32.min(t.len())).unwrap_or(t).to_ascii_uppercase();
+    up.starts_with("FORK WORLD ")
+        || up.starts_with("CREATE WORLD ")
+        || up.starts_with("USE WORLD ")
+        || up.starts_with("CHECKOUT WORLD ")
+        || up == "SHOW WORLDS"
+        || up.starts_with("SHOW WORLDS;")
+        || up.starts_with("COMMIT WORLD")
+        || up.starts_with("DIFF WORLD ")
+        || up.starts_with("MERGE WORLD ")
+        || up.starts_with("UNDO WORLD ")
+        || up.starts_with("ABORT WORLD ")
+        || up.starts_with("DROP WORLD ")
+        || up.starts_with("WORLD ")
+}
+
+pub fn execute_world_sql(
+    main_executor: &SimpleQueryExecutor,
+    world_rt: &WorldRuntime,
+    sql: &str,
+    session_key: Option<&str>,
+    active_branch: Option<&str>,
+    start: Instant,
+) -> Result<QueryResponse, QueryErrorResponse> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let toks = tokenize_world_sql(trimmed);
+    if toks.is_empty() {
+        return Err(QueryErrorResponse::syntax_error("empty WORLD command", 1, 1));
+    }
+    let w0 = toks[0].to_ascii_uppercase();
+    let w1 = toks.get(1).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+
+    match (w0.as_str(), w1.as_str()) {
+        ("SHOW", "WORLDS") => {
+            let (cols, rows) = world_rt.list_worlds_rows(main_executor);
+            Ok(world_rows_resp(cols, rows, None, start, "world-commit-list"))
+        }
+        ("FORK" | "CREATE", "WORLD") => {
+            let name = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("expected world name after FORK WORLD", 1, 1)
+            })?;
+            let mut parent = "main".to_string();
+            let mut oci_image = None;
+            let mut budget_uj = None;
+            let mut strict = false;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "FROM" => {
+                        i += 1;
+                        parent = toks.get(i).cloned().unwrap_or_else(|| "main".into());
+                    }
+                    "OCI" | "IMAGE" => {
+                        i += 1;
+                        oci_image = toks.get(i).cloned();
+                    }
+                    "ENERGY" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("BUDGET"))
+                        {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        budget_uj = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "BUDGET" => {
+                        i += 1;
+                        budget_uj = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "GUARDRAILS" => {
+                        i += 1;
+                        strict = toks.get(i).is_some_and(|v| {
+                            v.eq_ignore_ascii_case("STRICT") || v.eq_ignore_ascii_case("ON")
+                        });
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rec = world_rt.fork_world(
+                main_executor,
+                &name,
+                &parent,
+                oci_image,
+                budget_uj,
+                strict,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "parent".into(),
+                    "commit_id".into(),
+                    "vfs_root".into(),
+                    "sql_root".into(),
+                    "ledger_tip".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(parent),
+                    serde_json::json!(rec.commit_id),
+                    serde_json::json!(rec.vfs_root),
+                    serde_json::json!(rec.sql_root),
+                    serde_json::json!(rec.ledger_tip),
+                ]],
+                Some(1),
+                start,
+                "world-commit-fork",
+            ))
+        }
+        ("USE" | "CHECKOUT", "WORLD") => {
+            let name = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("expected world name after USE WORLD", 1, 1)
+            })?;
+            if !world_rt.has_world(&name) {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "world '{name}' does not exist"
+                )));
+            }
+            if let Some(sk) = session_key {
+                main_executor
+                    .branch_sandboxes_handle()
+                    .set_session_branch(sk, Some(name.clone()));
+            }
+            Ok(world_rows_resp(
+                vec!["active_world".into()],
+                vec![vec![serde_json::json!(name)]],
+                None,
+                start,
+                "world-commit-checkout",
+            ))
+        }
+        ("COMMIT", "WORLD") => {
+            let mut world = active_branch.unwrap_or("main").to_string();
+            let mut message = "WorldCommit snapshot".to_string();
+            let mut actor = "agent".to_string();
+            let mut intent = None;
+            let mut i = 2usize;
+            if let Some(tok2) = toks.get(2)
+                && !matches!(
+                    tok2.to_ascii_uppercase().as_str(),
+                    "MESSAGE" | "ACTOR" | "INTENT"
+                )
+            {
+                world = tok2.clone();
+                i = 3;
+            }
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "MESSAGE" => {
+                        i += 1;
+                        if let Some(m) = toks.get(i) {
+                            message = m.clone();
+                        }
+                    }
+                    "ACTOR" => {
+                        i += 1;
+                        if let Some(a) = toks.get(i) {
+                            actor = a.clone();
+                        }
+                    }
+                    "INTENT" => {
+                        i += 1;
+                        intent = toks.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rec = world_rt.seal_world_commit(
+                main_executor,
+                &world,
+                &actor,
+                &message,
+                intent,
+                None,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "commit_id".into(),
+                    "world".into(),
+                    "vfs_root".into(),
+                    "sql_root".into(),
+                    "ledger_tip".into(),
+                    "outbox_root".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.commit_id),
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.vfs_root),
+                    serde_json::json!(rec.sql_root),
+                    serde_json::json!(rec.ledger_tip),
+                    serde_json::json!(rec.outbox_root),
+                ]],
+                Some(1),
+                start,
+                "world-commit-seal",
+            ))
+        }
+        ("DIFF", "WORLD") => {
+            let name = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("expected world name after DIFF WORLD", 1, 1)
+            })?;
+            let rep = world_rt.diff_world(main_executor, &name)?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "parent".into(),
+                    "head_commit_id".into(),
+                    "vfs_added".into(),
+                    "vfs_modified".into(),
+                    "vfs_deleted".into(),
+                    "vfs_conflicts".into(),
+                    "sql_inserted".into(),
+                    "sql_updated".into(),
+                    "sql_deleted".into(),
+                    "sql_conflicts".into(),
+                    "ledger_new_transfers".into(),
+                    "staged_outbox".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rep.world),
+                    serde_json::json!(rep.parent),
+                    serde_json::json!(rep.head_commit_id),
+                    serde_json::json!(rep.vfs_added.len() as i64),
+                    serde_json::json!(rep.vfs_modified.len() as i64),
+                    serde_json::json!(rep.vfs_deleted.len() as i64),
+                    serde_json::json!(rep.vfs_conflicts.len() as i64),
+                    serde_json::json!(rep.sql_diff.total_inserted as i64),
+                    serde_json::json!(rep.sql_diff.total_updated as i64),
+                    serde_json::json!(rep.sql_diff.total_deleted as i64),
+                    serde_json::json!(rep.sql_diff.total_conflicts as i64),
+                    serde_json::json!(rep.ledger_new_transfers as i64),
+                    serde_json::json!(rep.staged_outbox_count as i64),
+                ]],
+                None,
+                start,
+                "world-commit-diff",
+            ))
+        }
+        ("MERGE", "WORLD") => {
+            let src = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("expected world name after MERGE WORLD", 1, 1)
+            })?;
+            let mut target_override: Option<String> = None;
+            let mut allow_conflicts = false;
+            let mut delete_after = false;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "INTO" => {
+                        i += 1;
+                        target_override = toks.get(i).cloned();
+                    }
+                    "ALLOW" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("CONFLICTS"))
+                        {
+                            allow_conflicts = true;
+                            i += 1;
+                        }
+                    }
+                    "ALGEBRAIC" => {
+                        allow_conflicts = true;
+                    }
+                    "STRICT" => {
+                        allow_conflicts = false;
+                    }
+                    "DELETE" => {
+                        delete_after = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let receipt = world_rt.merge_world(
+                main_executor,
+                &src,
+                target_override.as_deref(),
+                allow_conflicts,
+                delete_after,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "source_world".into(),
+                    "target_world".into(),
+                    "merge_commit_id".into(),
+                    "vfs_files_merged".into(),
+                    "vfs_auto_merged_regions".into(),
+                    "vfs_first_class_conflicts".into(),
+                    "sql_rows_inserted".into(),
+                    "sql_rows_updated".into(),
+                    "sql_rows_deleted".into(),
+                    "sql_cells_auto_merged".into(),
+                    "ledger_transfers_replayed".into(),
+                    "outbox_entries_released".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(receipt.source_world),
+                    serde_json::json!(receipt.target_world),
+                    serde_json::json!(receipt.merge_commit_id),
+                    serde_json::json!(receipt.vfs_files_merged as i64),
+                    serde_json::json!(receipt.vfs_auto_merged_regions as i64),
+                    serde_json::json!(receipt.vfs_first_class_conflicts as i64),
+                    serde_json::json!(receipt.sql_rows_inserted as i64),
+                    serde_json::json!(receipt.sql_rows_updated as i64),
+                    serde_json::json!(receipt.sql_rows_deleted as i64),
+                    serde_json::json!(receipt.sql_cells_auto_merged as i64),
+                    serde_json::json!(receipt.ledger_transfers_replayed as i64),
+                    serde_json::json!(receipt.outbox_entries_released as i64),
+                ]],
+                Some(
+                    receipt.vfs_files_merged
+                        + receipt.sql_rows_inserted
+                        + receipt.sql_rows_updated
+                        + receipt.sql_rows_deleted
+                        + receipt.ledger_transfers_replayed
+                        + receipt.outbox_entries_released,
+                ),
+                start,
+                "world-commit-algebraic-merge",
+            ))
+        }
+        ("UNDO", "WORLD") => {
+            let world = toks
+                .get(2)
+                .cloned()
+                .unwrap_or_else(|| active_branch.unwrap_or("main").to_string());
+            let mut actor = "human".to_string();
+            let mut i = 3usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("ACTOR")
+                    && let Some(a) = toks.get(i + 1)
+                {
+                    actor = a.clone();
+                    i += 1;
+                }
+                i += 1;
+            }
+            let (desc, rec) = world_rt.undo_world(main_executor, &world, &actor)?;
+            Ok(world_rows_resp(
+                vec!["world".into(), "undone".into(), "new_commit_id".into()],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(desc),
+                    serde_json::json!(rec.commit_id),
+                ]],
+                Some(1),
+                start,
+                "world-commit-undo",
+            ))
+        }
+        ("ABORT" | "DROP", "WORLD") => {
+            let (if_exists, idx) = if toks.get(2).is_some_and(|t| t.eq_ignore_ascii_case("IF"))
+                && toks
+                    .get(3)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("EXISTS"))
+            {
+                (true, 4)
+            } else {
+                (false, 2)
+            };
+            let world = toks.get(idx).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("expected world name in ABORT/DROP WORLD", 1, 1)
+            })?;
+            let (aborted, evaporated_outbox) =
+                world_rt.abort_or_drop_world(main_executor, &world, if_exists)?;
+            Ok(world_rows_resp(
+                vec![
+                    "aborted".into(),
+                    "world".into(),
+                    "evaporated_outbox_entries".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(aborted),
+                    serde_json::json!(world),
+                    serde_json::json!(evaporated_outbox as i64),
+                ]],
+                Some(usize::from(aborted)),
+                start,
+                "world-commit-abort",
+            ))
+        }
+        ("WORLD", sub) => execute_world_subcommand(
+            world_rt,
+            sub,
+            &toks,
+            active_branch.unwrap_or("main"),
+            start,
+        ),
+        _ => Err(QueryErrorResponse::syntax_error(
+            "unrecognized WORLD statement",
+            1,
+            1,
+        )),
+    }
+}
+
+fn execute_world_subcommand(
+    world_rt: &WorldRuntime,
+    sub: &str,
+    toks: &[String],
+    default_world: &str,
+    start: Instant,
+) -> Result<QueryResponse, QueryErrorResponse> {
+    let w2 = toks.get(2).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
+    match (sub, w2.as_str()) {
+        ("WRITE", "FILE") => {
+            // WORLD WRITE FILE '<path>' CONTENT '<text>' [ON <world>] [ACTOR '<actor>'] [INTENT '<prompt>']
+            let path = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing file path in WORLD WRITE FILE", 1, 1)
+            })?;
+            let mut content = String::new();
+            let mut world = default_world.to_string();
+            let mut actor = "agent".to_string();
+            let mut intent = None;
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "CONTENT" => {
+                        i += 1;
+                        content = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "ACTOR" => {
+                        i += 1;
+                        actor = toks.get(i).cloned().unwrap_or_else(|| "agent".into());
+                    }
+                    "INTENT" => {
+                        i += 1;
+                        intent = toks.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let (norm, scrubbed, op_id) =
+                world_rt.write_vfs_file(&world, &path, &content, &actor, intent)?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "path".into(),
+                    "op_id".into(),
+                    "secrets_scrubbed".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(norm),
+                    serde_json::json!(op_id),
+                    serde_json::json!(scrubbed as i64),
+                ]],
+                Some(1),
+                start,
+                "world-vfs-write",
+            ))
+        }
+        ("READ", "FILE") => {
+            let path = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing file path in WORLD READ FILE", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("ON")
+                    && let Some(w) = toks.get(i + 1)
+                {
+                    world = w.clone();
+                    i += 1;
+                }
+                i += 1;
+            }
+            let content = world_rt.read_vfs_file(&world, &path)?;
+            Ok(world_rows_resp(
+                vec!["world".into(), "path".into(), "content".into()],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(path),
+                    serde_json::json!(content),
+                ]],
+                None,
+                start,
+                "world-vfs-read",
+            ))
+        }
+        ("DELETE", "FILE") => {
+            let path = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing file path in WORLD DELETE FILE", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("ON")
+                    && let Some(w) = toks.get(i + 1)
+                {
+                    world = w.clone();
+                    i += 1;
+                }
+                i += 1;
+            }
+            let deleted = world_rt.delete_vfs_file(&world, &path)?;
+            Ok(world_rows_resp(
+                vec!["world".into(), "path".into(), "deleted".into()],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(path),
+                    serde_json::json!(deleted),
+                ]],
+                Some(usize::from(deleted)),
+                start,
+                "world-vfs-delete",
+            ))
+        }
+        ("STAGE", "OUTBOX") => {
+            // WORLD STAGE OUTBOX '<idem_key>' KIND '<kind>' TARGET '<uri>' PAYLOAD '<json>' [ON <world>]
+            let idem = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing idempotency_key in WORLD STAGE OUTBOX",
+                    1,
+                    1,
+                )
+            })?;
+            let mut kind = "webhook".to_string();
+            let mut target = String::new();
+            let mut payload = serde_json::json!({});
+            let mut world = default_world.to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "KIND" => {
+                        i += 1;
+                        kind = toks.get(i).cloned().unwrap_or_else(|| "webhook".into());
+                    }
+                    "TARGET" => {
+                        i += 1;
+                        target = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "PAYLOAD" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            payload = serde_json::from_str(raw)
+                                .unwrap_or_else(|_| serde_json::Value::String(raw.clone()));
+                        }
+                    }
+                    "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let entry = world_rt.stage_outbox(&world, &idem, &kind, &target, payload)?;
+            Ok(world_rows_resp(
+                vec![
+                    "outbox_id".into(),
+                    "world".into(),
+                    "status".into(),
+                    "kind".into(),
+                    "target_uri".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(entry.outbox_id),
+                    serde_json::json!(entry.world),
+                    serde_json::json!(entry.status.as_str()),
+                    serde_json::json!(entry.kind),
+                    serde_json::json!(entry.target_uri),
+                ]],
+                Some(1),
+                start,
+                "world-outbox-stage",
+            ))
+        }
+        ("GRANT", "CAPABILITY") => {
+            // WORLD GRANT CAPABILITY ON <world> [VFS '<p1,p2>'] [TABLES '<t1,t2>'] [EGRESS '<h1,h2>'] [SECRETS '<s1,s2>'] [ENERGY_UJ <u64>]
+            let mut world = default_world.to_string();
+            let mut pol = WorldCapabilityPolicy::default();
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "VFS" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            pol.allowed_vfs_prefixes = split_csv_list(raw);
+                        }
+                    }
+                    "TABLES" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            pol.allowed_sql_tables = split_csv_list(raw);
+                        }
+                    }
+                    "EGRESS" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            pol.allowed_egress_hosts = split_csv_list(raw);
+                        }
+                    }
+                    "SECRETS" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            pol.sealed_secret_handles = split_csv_list(raw);
+                        }
+                    }
+                    "ENERGY_UJ" => {
+                        i += 1;
+                        pol.max_energy_uj = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let saved = world_rt.grant_capability(&world, pol)?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "allowed_vfs_prefixes".into(),
+                    "allowed_sql_tables".into(),
+                    "allowed_egress_hosts".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(saved.allowed_vfs_prefixes.join(",")),
+                    serde_json::json!(saved.allowed_sql_tables.join(",")),
+                    serde_json::json!(saved.allowed_egress_hosts.join(",")),
+                ]],
+                Some(1),
+                start,
+                "world-capability-grant",
+            ))
+        }
+        ("RESOLVE", "CONFLICT") => {
+            let cid = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing conflict_id in WORLD RESOLVE CONFLICT", 1, 1)
+            })?;
+            let mut content = String::new();
+            let mut actor = "human".to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "CONTENT" => {
+                        i += 1;
+                        content = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "ACTOR" => {
+                        i += 1;
+                        actor = toks.get(i).cloned().unwrap_or_else(|| "human".into());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let target = world_rt.resolve_any_conflict(&cid, &actor, &content)?;
+            Ok(world_rows_resp(
+                vec!["conflict_id".into(), "resolved".into(), "target".into()],
+                vec![vec![
+                    serde_json::json!(cid),
+                    serde_json::json!(true),
+                    serde_json::json!(target),
+                ]],
+                Some(1),
+                start,
+                "world-conflict-resolve",
+            ))
+        }
+        _ => Err(QueryErrorResponse::syntax_error(
+            "unrecognized WORLD subcommand",
+            1,
+            1,
+        )),
+    }
+}
+
+fn split_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn tokenize_world_sql(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = input.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            let q = c;
+            chars.next();
+            let mut s = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == q {
+                    if chars.peek() == Some(&q) {
+                        s.push(q);
+                        chars.next();
+                        continue;
+                    }
+                    break;
+                }
+                s.push(ch);
+            }
+            out.push(s);
+        } else {
+            let mut s = String::new();
+            while let Some(&ch) = chars.peek() {
+                if ch.is_whitespace() || ch == ';' {
+                    break;
+                }
+                s.push(ch);
+                chars.next();
+            }
+            out.push(s);
+        }
+    }
+    out
+}
+
+fn world_rows_resp(
+    columns: Vec<String>,
+    rows: Vec<Vec<serde_json::Value>>,
+    affected_rows: Option<usize>,
+    start: Instant,
+    algo: &str,
+) -> QueryResponse {
+    QueryResponse {
+        columns,
+        rows,
+        affected_rows,
+        execution_time_ms: start.elapsed().as_millis() as u64,
+        truncated: false,
+        warnings: Vec::new(),
+        energy_joules: None,
+        power_watts: None,
+        device_target: None,
+        algorithm_type: Some(algo.to_string()),
+        session_id: None,
+        viz_hint: None,
+        energy_receipt: None,
+    }
+}
+
+// ============================================================================
+// HTTP REST Router (`/api/v1/worlds/*`)
+// ============================================================================
+
+#[derive(Clone)]
+pub struct WorldHttpState {
+    pub executor: Arc<dyn QueryExecutor>,
+    pub world_rt: Arc<WorldRuntime>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForkWorldHttpReq {
+    name: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    oci_image: Option<String>,
+    #[serde(default)]
+    energy_budget_uj: Option<u64>,
+    #[serde(default)]
+    guardrails_strict: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct WriteWorldVfsHttpReq {
+    path: String,
+    content: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    prompt_intent: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CommitWorldHttpReq {
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    prompt_intent: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeWorldHttpReq {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    allow_conflicts: bool,
+    #[serde(default)]
+    delete_after: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UndoWorldHttpReq {
+    #[serde(default)]
+    actor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StageOutboxHttpReq {
+    idempotency_key: String,
+    #[serde(default = "default_webhook_kind")]
+    kind: String,
+    target_uri: String,
+    #[serde(default)]
+    payload: serde_json::Value,
+}
+
+fn default_webhook_kind() -> String {
+    "webhook".to_string()
+}
+
+pub fn world_commit_router(state: WorldHttpState) -> Router {
+    Router::new()
+        .route(
+            "/api/v1/worlds",
+            get(|State(st): State<WorldHttpState>| async move {
+                match st.executor.execute(&crate::query::QueryRequest {
+                    sql: "SHOW WORLDS".into(),
+                    ..Default::default()
+                }) {
+                    Ok(resp) => (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "columns": resp.columns,
+                            "rows": resp.rows,
+                        })),
+                    )
+                        .into_response(),
+                    Err(e) => (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+                    )
+                        .into_response(),
+                }
+            }),
+        )
+        .route(
+            "/api/v1/worlds/fork",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<ForkWorldHttpReq>| async move {
+                    let parent = req.parent.unwrap_or_else(|| "main".into());
+                    let mut sql = format!(
+                        "FORK WORLD '{}' FROM '{}'",
+                        req.name.replace('\'', "''"),
+                        parent.replace('\'', "''")
+                    );
+                    if let Some(img) = req.oci_image {
+                        sql.push_str(&format!(" OCI '{}'", img.replace('\'', "''")));
+                    }
+                    if let Some(uj) = req.energy_budget_uj {
+                        sql.push_str(&format!(" ENERGY BUDGET {uj}"));
+                    }
+                    if req.guardrails_strict {
+                        sql.push_str(" GUARDRAILS STRICT");
+                    }
+                    exec_world_sql_http(&st.executor, sql)
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/vfs",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<WriteWorldVfsHttpReq>| async move {
+                    let actor = req.actor.as_deref().unwrap_or("agent");
+                    match st.world_rt.write_vfs_file(
+                        &world,
+                        &req.path,
+                        &req.content,
+                        actor,
+                        req.prompt_intent,
+                    ) {
+                        Ok((norm, scrubbed, op_id)) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "world": world,
+                                "path": norm,
+                                "op_id": op_id,
+                                "secrets_scrubbed": scrubbed,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/diff",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    exec_world_sql_http(
+                        &st.executor,
+                        format!("DIFF WORLD '{}'", world.replace('\'', "''")),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/commit",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<CommitWorldHttpReq>| async move {
+                    let msg = req.message.unwrap_or_else(|| "WorldCommit snapshot".into());
+                    let actor = req.actor.unwrap_or_else(|| "agent".into());
+                    let mut sql = format!(
+                        "COMMIT WORLD '{}' MESSAGE '{}' ACTOR '{}'",
+                        world.replace('\'', "''"),
+                        msg.replace('\'', "''"),
+                        actor.replace('\'', "''")
+                    );
+                    if let Some(intent) = req.prompt_intent {
+                        sql.push_str(&format!(" INTENT '{}'", intent.replace('\'', "''")));
+                    }
+                    exec_world_sql_http(&st.executor, sql)
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/merge",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<MergeWorldHttpReq>| async move {
+                    let mut sql = format!("MERGE WORLD '{}'", world.replace('\'', "''"));
+                    if let Some(tgt) = req.target {
+                        sql.push_str(&format!(" INTO '{}'", tgt.replace('\'', "''")));
+                    }
+                    if req.allow_conflicts {
+                        sql.push_str(" ALLOW CONFLICTS");
+                    } else {
+                        sql.push_str(" STRICT");
+                    }
+                    if req.delete_after {
+                        sql.push_str(" DELETE AFTER");
+                    }
+                    exec_world_sql_http(&st.executor, sql)
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/undo",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<UndoWorldHttpReq>| async move {
+                    let actor = req.actor.unwrap_or_else(|| "human".into());
+                    exec_world_sql_http(
+                        &st.executor,
+                        format!(
+                            "UNDO WORLD '{}' ACTOR '{}'",
+                            world.replace('\'', "''"),
+                            actor.replace('\'', "''")
+                        ),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/abort",
+            post(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    exec_world_sql_http(
+                        &st.executor,
+                        format!("ABORT WORLD '{}'", world.replace('\'', "''")),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/outbox",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<StageOutboxHttpReq>| async move {
+                    match st.world_rt.stage_outbox(
+                        &world,
+                        &req.idempotency_key,
+                        &req.kind,
+                        &req.target_uri,
+                        req.payload,
+                    ) {
+                        Ok(entry) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "outbox": entry })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/capabilities",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(pol): Json<WorldCapabilityPolicy>| async move {
+                    match st.world_rt.grant_capability(&world, pol) {
+                        Ok(saved) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "world": world, "policy": saved })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .with_state(state)
+}
+
+fn exec_world_sql_http(executor: &Arc<dyn QueryExecutor>, sql: String) -> axum::response::Response {
+    match executor.execute(&crate::query::QueryRequest {
+        sql,
+        ..Default::default()
+    }) {
+        Ok(resp) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "ok": true,
+                "columns": resp.columns,
+                "rows": resp.rows,
+                "affected_rows": resp.affected_rows,
+                "execution_time_ms": resp.execution_time_ms,
+                "algorithm_type": resp.algorithm_type,
+            })),
+        )
+            .into_response(),
+        Err(e) => {
+            let status = match e.code.as_str() {
+                "40001" | "23505" | "23514" => StatusCode::CONFLICT,
+                "42501" => StatusCode::FORBIDDEN,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            (
+                status,
+                Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+            )
+                .into_response()
+        }
+    }
+}

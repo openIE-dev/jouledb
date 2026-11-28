@@ -37,9 +37,9 @@ use std::sync::{Arc, RwLock};
 /// Shared runtime state for `JouleCapsule`, `JouleSpace`, + 360° Global Ecosystem Parity endpoints.
 pub struct SwotCapsuleRuntime {
     /// Post-Docker OCI + CoW `JouleCapsule` engine.
-    pub capsules: CapsuleEngine,
+    pub capsules: Arc<CapsuleEngine>,
     /// Post-Git (`Zed Delta` + `Jujutsu`), Docker Sandboxes, LiveKit Room & Mesh `JouleSpace` engine.
-    pub space: JouleSpaceEngine,
+    pub space: Arc<JouleSpaceEngine>,
     /// Scratch directory for ephemeral rootfs materialization during `exec_in_capsule`.
     pub scratch_dir: PathBuf,
     /// Tri-Modal (`BM25 ⋈ RaBitQ ⋈ HDC`) + ACORN-2-hop index.
@@ -55,18 +55,26 @@ pub struct SwotCapsuleRuntime {
 }
 
 impl SwotCapsuleRuntime {
-    /// Construct a new runtime sharing the server's `BranchManager` and `QueryExecutor`.
+    /// Construct a new runtime sharing the server's `WorldRuntime` (when present) or `BranchManager`.
     pub fn new(
         branch_manager: Arc<BranchManager>,
         executor: Arc<dyn QueryExecutor>,
         db_path: &str,
     ) -> Arc<Self> {
-        let agentfs = Arc::new(JouleAgentFs::new(branch_manager));
+        let (capsules, space) = if let Some(wrt) = executor.world_runtime() {
+            (wrt.capsules().clone(), wrt.space().clone())
+        } else {
+            let agentfs = Arc::new(JouleAgentFs::new(branch_manager));
+            (
+                Arc::new(CapsuleEngine::new(agentfs.clone())),
+                Arc::new(JouleSpaceEngine::new(agentfs)),
+            )
+        };
         let scratch_dir = PathBuf::from(format!("{db_path}/capsule-scratch"));
         let _ = std::fs::create_dir_all(&scratch_dir);
         Arc::new(Self {
-            capsules: CapsuleEngine::new(agentfs.clone()),
-            space: JouleSpaceEngine::new(agentfs),
+            capsules,
+            space,
             scratch_dir,
             hybrid_index: RwLock::new(TriModalRrfIndex::new(64)),
             semantic_catalog: RwLock::new(SemanticCatalog::new()),

@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.19.0"
+version = "0.20.0"
 edition = "2021"
 rust-version = "1.74"
-description = "Energy-metered multi-model Rust database (0.19.0 pre-1.0 preview) — durable NVMe double-entry ledger, sub-millisecond lazy CoW SQL branching, Kinetic Ontology Actions, JouleRoute quota waterfall, Orthogonal Super-Adapters, DuckLake/Lance Blob v2, SQL AI_* functions, and pure-.jcol analytics. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.20.0 pre-1.0 preview) — WorldCommit (DB = Capability OS = Post-Git VCS: 0.133 ms FORK WORLD, 0.318 ms 4-sort MERGE WORLD), RaBitQ/CSR-WCOJ/DBSP SQL, durable NVMe double-entry ledger, Kinetic Ontology, and pure-.jcol analytics. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

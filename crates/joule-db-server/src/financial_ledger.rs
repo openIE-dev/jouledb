@@ -485,6 +485,64 @@ impl FinancialLedger {
         self.persistent
     }
 
+    /// O(1) snapshot of `(seq, accounts_len, transfers_len, head_hash)` for `WorldCommit` Merkle roots.
+    pub fn head_tip(&self) -> (u64, usize, usize, String) {
+        match self.inner.lock() {
+            Ok(st) => (
+                st.seq,
+                st.accounts.len(),
+                st.transfers.len(),
+                st.head_hash.clone(),
+            ),
+            Err(_) => (0, 0, 0, "0".repeat(64)),
+        }
+    }
+
+    /// Snapshot current ledger accounts and committed transfer watermark for an isolated `FORK WORLD`.
+    pub fn snapshot_for_world_fork(&self) -> (Vec<LedgerAccount>, usize) {
+        match self.inner.lock() {
+            Ok(st) => (st.accounts.clone(), st.transfers.len()),
+            Err(_) => (Vec::new(), 0),
+        }
+    }
+
+    /// Seed an ephemeral child world's `FinancialLedger` with parent account balances at fork point.
+    pub fn seed_world_fork_accounts(&self, base_accounts: &[LedgerAccount]) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.accounts.clear();
+            st.account_index.clear();
+            for (idx, acct) in base_accounts.iter().enumerate() {
+                st.account_index.insert(acct.account_id.clone(), idx);
+                st.accounts.push(acct.clone());
+            }
+        }
+    }
+
+    /// Extract newly created accounts and newly committed transfer journal entries since a world fork.
+    pub fn world_delta_since(
+        &self,
+        base_account_ids: & std::collections::HashSet<String>,
+        base_transfer_len: usize,
+    ) -> (Vec<LedgerAccount>, Vec<LedgerTransferRecord>) {
+        match self.inner.lock() {
+            Ok(st) => {
+                let new_accts = st
+                    .accounts
+                    .iter()
+                    .filter(|a| !base_account_ids.contains(&a.account_id))
+                    .cloned()
+                    .collect();
+                let new_txs = if base_transfer_len < st.transfers.len() {
+                    st.transfers[base_transfer_len..].to_vec()
+                } else {
+                    Vec::new()
+                };
+                (new_accts, new_txs)
+            }
+            Err(_) => (Vec::new(), Vec::new()),
+        }
+    }
+
     pub fn open(dir_or_file: impl AsRef<Path>) -> Result<Self, LedgerError> {
         let p = dir_or_file.as_ref();
         let wal_path = if p.extension().is_some_and(|e| e == "jwal") {
@@ -1491,26 +1549,31 @@ pub fn execute_ledger_sql(
             })
         }
         "TRANSFER" | "HOLD" => {
-            // LEDGER TRANSFER|HOLD <amount_minor> FROM <debit> TO <credit> IDEMPOTENCY [KEY] '<key>' [HOLD_ID '<hid>'] [MEMO '<memo>']
+            // Supports both:
+            //   LEDGER TRANSFER|HOLD <amount_minor> FROM <debit> TO <credit> IDEMPOTENCY [KEY] '<key>' ...
+            //   LEDGER TRANSFER|HOLD FROM <debit> TO <credit> AMOUNT <amount_minor> IDEMPOTENCY [KEY] '<key>' ...
             let is_hold = sub0 == "HOLD";
-            let amt_minor: i128 = tokens
+            let (mut amt_opt, mut i) = if let Some(parsed) = tokens
                 .get(1)
                 .and_then(|s| s.replace('_', "").parse::<i128>().ok())
-                .ok_or_else(|| {
-                    QueryErrorResponse::syntax_error(
-                        "expected integer minor-unit amount after TRANSFER/HOLD",
-                        1,
-                        1,
-                    )
-                })?;
+            {
+                (Some(parsed), 2usize)
+            } else {
+                (None, 1usize)
+            };
             let mut from_acct = None;
             let mut to_acct = None;
             let mut idem_key = None;
             let mut hold_id = None;
             let mut memo = None;
-            let mut i = 2usize;
             while i < tokens.len() {
                 match tokens[i].to_ascii_uppercase().as_str() {
+                    "AMOUNT" => {
+                        i += 1;
+                        amt_opt = tokens
+                            .get(i)
+                            .and_then(|s| s.replace('_', "").parse::<i128>().ok());
+                    }
                     "FROM" => {
                         i += 1;
                         from_acct = tokens.get(i).cloned();
@@ -1544,6 +1607,13 @@ pub fn execute_ledger_sql(
                 }
                 i += 1;
             }
+            let amt_minor = amt_opt.ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "expected integer minor-unit amount after TRANSFER/HOLD or AMOUNT",
+                    1,
+                    1,
+                )
+            })?;
             let receipt = ledger
                 .submit_transfer(CreateTransferReq {
                     idempotency_key: idem_key.unwrap_or_default(),

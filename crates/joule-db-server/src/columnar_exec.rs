@@ -6463,9 +6463,193 @@ pub fn execute_segmented(
         });
     }
 
-    let active_segs: Vec<usize> = (0..dt.segments.len())
-        .filter(|&si| seg_verdict(dt, &proto_tc, si, &raw_preds) != SegVerdict::Skip)
+    let active_segs: Vec<(usize, SegVerdict)> = (0..dt.segments.len())
+        .filter_map(|si| {
+            let v = seg_verdict(dt, &proto_tc, si, &raw_preds);
+            (v != SegVerdict::Skip).then_some((si, v))
+        })
         .collect();
+
+    // Fast zero-`Arc<str>` segment WHERE evaluator:
+    // 1. `SegVerdict::AllMatch` skips reading `where_cols` from disk completely (`sel = None`).
+    // 2. Text columns used exclusively in `Pred::Cmp { col, op, lit: Lit::S(_) }` (`l_shipdate`
+    //    in `Q01`, `Q06`, `Q14`, `Q15`) evaluate directly over raw `.jcol` dictionary bytes +
+    //    `u8`/`u16` codes (`0` `Arc<str>` heap allocations, instant dictionary `AllMatch`/`Skip`!).
+    let raw_text_cmp_only_cols: HashSet<&str> = where_cols
+        .iter()
+        .copied()
+        .filter(|&wc| {
+            matches!(proto_tc.cols.get(wc), Some(Col::Text(..)))
+                && !rest_cols.contains(&wc)
+                && raw_preds.iter().all(|p| match p {
+                    Pred::Cmp {
+                        col,
+                        op:
+                            Operator::Eq
+                            | Operator::Ne
+                            | Operator::Lt
+                            | Operator::Le
+                            | Operator::Gt
+                            | Operator::Ge,
+                        lit: Lit::S(_),
+                    } if *col == wc => true,
+                    Pred::Cmp { col, .. }
+                    | Pred::In { col, .. }
+                    | Pred::IsNull { col, .. }
+                    | Pred::Like { col, .. } => *col != wc,
+                })
+        })
+        .collect();
+    let non_raw_where_cols: Vec<&str> = where_cols
+        .iter()
+        .copied()
+        .filter(|wc| !raw_text_cmp_only_cols.contains(wc))
+        .collect();
+    let non_raw_preds: Vec<Pred> = if raw_text_cmp_only_cols.is_empty() {
+        Vec::new()
+    } else {
+        raw_preds
+            .iter()
+            .filter(|p| match p {
+                Pred::Cmp { col, .. } => !raw_text_cmp_only_cols.contains(*col),
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    };
+
+    let load_and_eval_where_seg =
+        |si: usize, verdict: SegVerdict| -> Option<(TableColumns, Option<Vec<u32>>)> {
+            let seg_len = dt.segments[si].len as usize;
+            let empty_tc = || TableColumns {
+                len: seg_len,
+                col_order: Vec::new(),
+                cols: HashMap::new(),
+                text_index: HashMap::new(),
+                zones: HashMap::new(),
+            };
+            if verdict == SegVerdict::AllMatch || raw_preds.is_empty() {
+                return Some((empty_tc(), None));
+            }
+            if raw_text_cmp_only_cols.is_empty() {
+                let seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+                return Some((seg_tc, sel));
+            }
+
+            // Evaluate numeric/non-raw `WHERE` predicates first (`Q06`: `l_discount` + `l_quantity` -> ~4%!),
+            // then filter surviving rows against raw `.jcol` text slices with `0` `Arc<str>` allocations!
+            let (seg_tc, mut cur_sel): (TableColumns, Option<Vec<u32>>) =
+                if non_raw_where_cols.is_empty() {
+                    (empty_tc(), None)
+                } else {
+                    let tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
+                    let s = eval_segment_where(&tc, &non_raw_preds)?;
+                    if let Some(ref v) = s
+                        && v.is_empty()
+                    {
+                        return Some((tc, s));
+                    }
+                    (tc, s)
+                };
+
+            for &tcol in &raw_text_cmp_only_cols {
+                let Some(ts) = dt.read_raw_text_slice(si, tcol).ok()? else {
+                    let fallback_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                    let sel = eval_segment_where(&fallback_tc, &raw_preds)?;
+                    return Some((fallback_tc, sel));
+                };
+                if ts.dict_len == 0 {
+                    return Some((seg_tc, Some(Vec::new())));
+                }
+                let mut ok = vec![true; ts.dict_len];
+                for p in &raw_preds {
+                    if let Pred::Cmp {
+                        col,
+                        op,
+                        lit: Lit::S(lit_s),
+                    } = p
+                        && *col == tcol
+                    {
+                        let lb = lit_s.as_bytes();
+                        for (di, slot) in ok.iter_mut().enumerate() {
+                            if *slot {
+                                let db = ts.dict_bytes(di);
+                                *slot = match op {
+                                    Operator::Eq => db == lb,
+                                    Operator::Ne => db != lb,
+                                    Operator::Lt => db < lb,
+                                    Operator::Le => db <= lb,
+                                    Operator::Gt => db > lb,
+                                    Operator::Ge => db >= lb,
+                                    _ => false,
+                                };
+                            }
+                        }
+                    }
+                }
+                if !ok.iter().any(|&b| b) {
+                    return Some((seg_tc, Some(Vec::new())));
+                }
+                let ci_meta = dt.col_index.get(tcol).map(|&ci| &dt.segments[si].cols[ci]);
+                let no_nulls = ci_meta.is_some_and(|m| m.null_count == 0);
+                if no_nulls && ok.iter().all(|&b| b) {
+                    // Every dictionary value in this segment satisfies all predicates (`Q01` AllMatch!)
+                    continue;
+                }
+                let codes_raw = &ts.raw[ts.codes_off..];
+                let code_ok = |ri: usize| -> bool {
+                    match ts.code_width {
+                        1 => {
+                            let b = codes_raw[ri];
+                            b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
+                        }
+                        2 => {
+                            let u = u16::from_le_bytes([codes_raw[ri * 2], codes_raw[ri * 2 + 1]]);
+                            u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
+                        }
+                        4 => {
+                            let base = ri * 4;
+                            let u = u32::from_le_bytes([
+                                codes_raw[base],
+                                codes_raw[base + 1],
+                                codes_raw[base + 2],
+                                codes_raw[base + 3],
+                            ]);
+                            u != NULL_CODE && (u as usize) < ok.len() && ok[u as usize]
+                        }
+                        _ => false,
+                    }
+                };
+                cur_sel = match cur_sel {
+                    Some(prev) => {
+                        let mut next = Vec::with_capacity(prev.len());
+                        for r in prev {
+                            if code_ok(r as usize) {
+                                next.push(r);
+                            }
+                        }
+                        if next.is_empty() {
+                            return Some((seg_tc, Some(next)));
+                        }
+                        Some(next)
+                    }
+                    None => {
+                        let mut next = Vec::new();
+                        for ri in 0..ts.seg_len {
+                            if code_ok(ri) {
+                                next.push(ri as u32);
+                            }
+                        }
+                        if next.is_empty() {
+                            return Some((seg_tc, Some(next)));
+                        }
+                        Some(next)
+                    }
+                };
+            }
+            Some((seg_tc, cur_sel))
+        };
 
     // ------------------------------------------------------------------------
     // Case A: Ungrouped Aggregations (`Q2, Q3, Q4, Q5, Q29`)
@@ -6487,7 +6671,7 @@ pub fn execute_segmented(
                 .collect();
             let raw_ok = active_segs
                 .par_iter()
-                .map(|&si| -> Option<()> {
+                .map(|&(si, _)| -> Option<()> {
                     let ts = dt.read_raw_text_slice(si, text_cn).ok()??;
                     if ts.dict_len == 0 {
                         return Some(());
@@ -6562,9 +6746,8 @@ pub fn execute_segmented(
 
         let seg_accs: Vec<Vec<Acc>> = active_segs
             .par_iter()
-            .map(|&si| -> Option<Vec<Acc>> {
-                let mut seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
-                let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+            .map(|&(si, verdict)| -> Option<Vec<Acc>> {
+                let (mut seg_tc, sel) = load_and_eval_where_seg(si, verdict)?;
                 if let Some(ref v) = sel
                     && v.is_empty()
                 {
@@ -6893,13 +7076,12 @@ pub fn execute_segmented(
 
     // Helper that scans one segment and emits `(hash, GKey, first_ord, count_or_accs)`
     // Either using segment-local `HKey` pre-aggregation or direct row scatter (`bypass_local`).
-    let scan_one_seg = |si: usize,
+    let scan_one_seg = |(si, verdict): (usize, SegVerdict),
                         bypass_local: bool,
                         hash_mask: u64,
                         hash_target: u64|
      -> Option<(usize, Vec<(u64, GKey, u64, u64, Vec<Acc>)>)> {
-        let mut seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
-        let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+        let (mut seg_tc, sel) = load_and_eval_where_seg(si, verdict)?;
         if let Some(ref v) = sel
             && v.is_empty()
         {
@@ -6965,6 +7147,166 @@ pub fn execute_segmented(
             }
             let n_emitted = out.len();
             return Some((n_emitted, out));
+        }
+
+        // Low-Cardinality Flat Dictionary `GROUP BY` Fast Path (`TPC-H Q01`):
+        // When grouping by 1 or 2 `Col::Text` dictionary columns with `(d0+1)*(d1+1) <= 4,096`
+        // and numeric `CountStar`/`Count`/`Sum`/`Avg` aggregates, index directly into L1-cache
+        // flat slots (`0` `FxHashMap` probes, `0` per-row type-tree checks, and deduplicated
+        // `SUM`/`AVG` expression evaluation across 60M rows!).
+        let dict_dims: Option<(
+            &[u32],
+            usize,
+            Option<(&[u32], usize)>,
+        )> = match key_vcols.as_slice() {
+            [VCol::Phys(Col::Text(c0, d0))] if d0.len() < 4096 => {
+                Some((c0.as_slice(), d0.len() + 1, None))
+            }
+            [VCol::Phys(Col::Text(c0, d0)), VCol::Phys(Col::Text(c1, d1))]
+                if (d0.len() + 1).saturating_mul(d1.len() + 1) <= 4096 =>
+            {
+                Some((
+                    c0.as_slice(),
+                    d0.len() + 1,
+                    Some((c1.as_slice(), d1.len() + 1)),
+                ))
+            }
+            _ => None,
+        };
+        if let Some((c0, s0, second_opt)) = dict_dims
+            && !count_star_only
+            && seg_aggs.iter().all(|(k, vc)| match k {
+                AggKind::CountStar | AggKind::Count => true,
+                AggKind::Sum | AggKind::Avg => vc.as_ref().is_some_and(VCol::is_numeric),
+                _ => false,
+            })
+        {
+            enum FastDictAgg<'v> {
+                CountStar,
+                Count(&'v VCol<'v>),
+                IntSum(&'v VCol<'v>),
+                FloatSum(&'v VCol<'v>),
+                Dup(usize),
+            }
+            let mut fast_specs: Vec<FastDictAgg> = Vec::with_capacity(nagg);
+            let mut arg_exprs: Vec<Option<&Expression>> = Vec::with_capacity(nagg);
+            for (oi, &(kind, ref vc_opt)) in seg_aggs.iter().enumerate() {
+                let arg_e = match agg_defs[oi].0 {
+                    Expression::Function { args, .. } => args.first(),
+                    _ => None,
+                };
+                if matches!(kind, AggKind::Sum | AggKind::Avg)
+                    && let Some(ae) = arg_e
+                    && let Some(prev_oi) = (0..oi).find(|&pj| {
+                        matches!(seg_aggs[pj].0, AggKind::Sum | AggKind::Avg)
+                            && arg_exprs[pj] == Some(ae)
+                    })
+                {
+                    fast_specs.push(FastDictAgg::Dup(prev_oi));
+                    arg_exprs.push(Some(ae));
+                    continue;
+                }
+                arg_exprs.push(arg_e);
+                match (kind, vc_opt.as_ref()) {
+                    (AggKind::CountStar, _) => fast_specs.push(FastDictAgg::CountStar),
+                    (AggKind::Count, Some(vc)) => fast_specs.push(FastDictAgg::Count(vc)),
+                    (AggKind::Sum | AggKind::Avg, Some(vc)) if vc.is_int_like() => {
+                        fast_specs.push(FastDictAgg::IntSum(vc))
+                    }
+                    (AggKind::Sum | AggKind::Avg, Some(vc)) => {
+                        fast_specs.push(FastDictAgg::FloatSum(vc))
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            let s1 = second_opt.map_or(1, |(_, d)| d);
+            let nslots = s0 * s1;
+            let mut slot_first = vec![u32::MAX; nslots];
+            let mut slot_accs: Vec<Acc> = (0..nslots * nagg).map(|_| Acc::default()).collect();
+            let active_specs: Vec<(usize, &FastDictAgg)> = fast_specs
+                .iter()
+                .enumerate()
+                .filter(|(_, fs)| !matches!(fs, FastDictAgg::Dup(_)))
+                .collect();
+
+            let mut visit_dict_row = |ri: usize| {
+                let k0 = c0[ri];
+                let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                let slot = if let Some((c1, _)) = second_opt {
+                    let k1 = c1[ri];
+                    let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
+                    i0 * s1 + i1
+                } else {
+                    i0
+                };
+                if slot_first[slot] == u32::MAX {
+                    slot_first[slot] = ri as u32;
+                }
+                let base = slot * nagg;
+                for &(oi, fs) in &active_specs {
+                    let a = &mut slot_accs[base + oi];
+                    match fs {
+                        FastDictAgg::CountStar => a.count += 1,
+                        FastDictAgg::Count(vc) => {
+                            if !vc.is_null_at(ri) {
+                                a.count += 1;
+                            }
+                        }
+                        FastDictAgg::IntSum(vc) => {
+                            if let Some(x) = vc.int_at(ri) {
+                                a.count += 1;
+                                a.isum += x as i128;
+                            }
+                        }
+                        FastDictAgg::FloatSum(vc) => {
+                            if let Some(x) = vc.float_at(ri) {
+                                a.count += 1;
+                                neumaier(&mut a.fsum, &mut a.fcomp, x);
+                            }
+                        }
+                        FastDictAgg::Dup(_) => {}
+                    }
+                }
+            };
+
+            match &sel {
+                None => {
+                    for ri in 0..seg_tc.len {
+                        visit_dict_row(ri);
+                    }
+                }
+                Some(rows) => {
+                    for &r in rows {
+                        visit_dict_row(r as usize);
+                    }
+                }
+            }
+
+            let mut out = Vec::new();
+            let mut ng = 0usize;
+            for (slot, &first_ri) in slot_first.iter().enumerate() {
+                if first_ri == u32::MAX {
+                    continue;
+                }
+                ng += 1;
+                let base = slot * nagg;
+                let mut group_accs = Vec::with_capacity(nagg);
+                for (oi, fs) in fast_specs.iter().enumerate() {
+                    if let FastDictAgg::Dup(src_oi) = fs {
+                        group_accs.push(slot_accs[base + *src_oi].clone());
+                    } else {
+                        group_accs.push(slot_accs[base + oi].clone());
+                    }
+                }
+                let gk = build_gkey(gkey_shape, &key_vcols, first_ri as usize);
+                let h = gk.canonical_hash();
+                if (h & hash_mask) != hash_target {
+                    continue;
+                }
+                let ord = seg_base_ord | (first_ri as u64);
+                out.push((h, gk, ord, 0, group_accs));
+            }
+            return Some((ng, out));
         }
 
         // Segment-local pre-aggregation using zero-alloc `HKey`!
@@ -7132,7 +7474,7 @@ pub fn execute_segmented(
 
         let raw_s1_ok = active_segs
             .par_iter()
-            .map(|&si| -> Option<()> {
+            .map(|&(si, _)| -> Option<()> {
                 let ts = dt.read_raw_text_slice(si, text_cn).ok()??;
                 let seg_base_ord = (si as u64) << 32;
                 let empty_code: Option<u32> = if non_empty_pred_only {
@@ -7361,9 +7703,8 @@ pub fn execute_segmented(
         let nslots = span + 1; // last slot = NULL
         let seg_tables: Option<Vec<Vec<(u64, u64, Vec<Acc>)>>> = active_segs
             .par_iter()
-            .map(|&si| -> Option<Vec<(u64, u64, Vec<Acc>)>> {
-                let mut seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
-                let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+            .map(|&(si, verdict)| -> Option<Vec<(u64, u64, Vec<Acc>)>> {
+                let (mut seg_tc, sel) = load_and_eval_where_seg(si, verdict)?;
                 if let Some(ref v) = sel
                     && v.is_empty()
                 {
@@ -7543,7 +7884,7 @@ pub fn execute_segmented(
     let rem_segs = &active_segs[probe_seg_idx + 1..];
     let active_rows: usize = active_segs[probe_seg_idx..]
         .iter()
-        .map(|&si| dt.segments[si].len as usize)
+        .map(|&(si, _)| dt.segments[si].len as usize)
         .sum();
     let bypass_local = seg0_groups > 196_608 && rem_segs.len() >= 2;
 
@@ -7564,8 +7905,8 @@ pub fn execute_segmented(
         let shard0_mtx = std::sync::Mutex::new(shard0);
         let ok_q17 = rem_segs
             .par_iter()
-            .map(|&si| -> Option<()> {
-                let (_, items) = scan_one_seg(si, bypass_local, Q17_MASK, 0)?;
+            .map(|&sv| -> Option<()> {
+                let (_, items) = scan_one_seg(sv, bypass_local, Q17_MASK, 0)?;
                 if !items.is_empty()
                     && let Ok(mut g) = shard0_mtx.lock()
                 {
@@ -7655,9 +7996,8 @@ pub fn execute_segmented(
         let is_i2 = matches!(gkey_shape, GKeyShape::I2);
         let scatter_ok = active_segs[probe_seg_idx..]
             .par_iter()
-            .map(|&si| -> Option<()> {
-                let mut seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
-                let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+            .map(|&(si, verdict)| -> Option<()> {
+                let (mut seg_tc, sel) = load_and_eval_where_seg(si, verdict)?;
                 if let Some(ref v) = sel
                     && v.is_empty()
                 {
@@ -7993,8 +8333,8 @@ pub fn execute_segmented(
 
         let scan_ok = rem_segs
             .par_iter()
-            .map(|&si| -> Option<()> {
-                let (_, items) = scan_one_seg(si, bypass_local, pass_mask, pass as u64)?;
+            .map(|&sv| -> Option<()> {
+                let (_, items) = scan_one_seg(sv, bypass_local, pass_mask, pass as u64)?;
                 let mut buckets: Vec<Vec<(GKey, u64, u64, Vec<Acc>)>> =
                     (0..SHARDS).map(|_| Vec::new()).collect();
                 for (h, gk, ord, cnt, accs) in items {

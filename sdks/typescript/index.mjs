@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.19.0
+ * @openie/jouledb v0.20.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.19.0";
+export const VERSION = "0.20.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -106,6 +106,56 @@ export class JouleDBClient {
   /** Run the 6 fast in-process subsystem smoke checks (`jouledb self-check`). */
   async powerhouseSuite() {
     return this._request("POST", "/api/v1/bench/v1_powerhouse", {});
+  }
+
+  /** Fork an atomic WorldCommit workspace unifying VFS + OCI + SQL + FinancialLedger + OpLog. */
+  async forkWorld(name, options = {}) {
+    return this._request("POST", "/api/v1/worlds/fork", {
+      name,
+      parent: options.parent ?? "main",
+      oci_image: options.ociImage ?? null,
+      energy_budget_uj: options.energyBudgetUj ?? null,
+      guardrails_strict: options.guardrailsStrict ?? false,
+    });
+  }
+
+  /** Write a capability-checked, secret-scrubbed virtual file into a WorldCommit workspace. */
+  async writeWorldFile(world, path, content, actor = "agent", promptIntent = null) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/vfs`, {
+      path,
+      content,
+      actor,
+      prompt_intent: promptIntent,
+    });
+  }
+
+  /** Compute unified multi-sorted 3-way diff across VFS, SQL tables, Ledger, and KineticOutbox. */
+  async diffWorld(world) {
+    return this._request("GET", `/api/v1/worlds/${encodeURIComponent(world)}/diff`);
+  }
+
+  /** Execute 4-sort algebraic MERGE WORLD (VFS + cell-granular SQL + commutative Ledger + Outbox). */
+  async mergeWorld(world, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/merge`, {
+      target: options.target ?? null,
+      allow_conflicts: options.allowConflicts ?? false,
+      delete_after: options.deleteAfter ?? false,
+    });
+  }
+
+  /** Non-destructively revert the most recent VFS or KineticOutbox operation on a world. */
+  async undoWorld(world = "main", actor = "human") {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/undo`, { actor });
+  }
+
+  /** Stage a transactional external side effect released only when MERGE WORLD succeeds. */
+  async stageWorldOutbox(world, idempotencyKey, targetUri, payload = {}, kind = "webhook") {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/outbox`, {
+      idempotency_key: idempotencyKey,
+      kind,
+      target_uri: targetUri,
+      payload,
+    });
   }
 }
 

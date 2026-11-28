@@ -773,6 +773,7 @@ pub(crate) struct CachedTableSchema {
     pub columns: std::sync::Arc<Vec<String>>,
     pub defs: std::sync::Arc<Vec<ColumnDefInfo>>,
     pub has_computed: bool,
+    pub has_decimal: bool,
     pub has_pk: bool,
     pub has_unique: bool,
     pub has_fk: bool,
@@ -782,6 +783,10 @@ pub(crate) struct CachedTableSchema {
 impl CachedTableSchema {
     pub(crate) fn from_parts(cols: Vec<String>, defs: Vec<ColumnDefInfo>) -> Self {
         let has_computed = defs.iter().any(|d| d.computed_expr.is_some());
+        let has_decimal = defs.iter().any(|d| {
+            let u = d.data_type.to_ascii_uppercase();
+            u.starts_with("NUMERIC") || u.starts_with("DECIMAL")
+        });
         let has_pk = defs.iter().any(|d| d.primary_key);
         let has_unique = defs.iter().any(|d| d.unique && !d.primary_key);
         let has_fk = defs.iter().any(|d| d.foreign_key.is_some());
@@ -790,6 +795,7 @@ impl CachedTableSchema {
             columns: std::sync::Arc::new(cols),
             defs: std::sync::Arc::new(defs),
             has_computed,
+            has_decimal,
             has_pk,
             has_unique,
             has_fk,
@@ -807,6 +813,10 @@ pub struct AmorphicTableStorage {
     pub(crate) trigger_count: std::sync::atomic::AtomicUsize,
     /// Atomic count of active fulltext indexes (zero-lock OLTP fast-path when `0`).
     pub(crate) fulltext_index_count: std::sync::atomic::AtomicUsize,
+    /// Atomic count of active SQL views (zero-lock `SELECT` fast-path when `0`).
+    pub(crate) view_count: std::sync::atomic::AtomicUsize,
+    /// Atomic count of active `.jcol` disk-segmented tables (zero-lock OLTP `SELECT` fast-path when `0`).
+    pub(crate) disk_col_count: std::sync::atomic::AtomicUsize,
     /// Columnar snapshots per table, keyed by the store generation they were built at
     col_cache: std::sync::Mutex<
         HashMap<
@@ -832,10 +842,17 @@ impl AmorphicTableStorage {
     pub fn new(store: DurableAmorphicStore) -> Self {
         let db_path = store.path().to_path_buf();
         let recovered_disk = crate::disk_col_segments::DiskColumnTable::open_all(&db_path);
+        let init_disk_cols = recovered_disk.len();
         let init_triggers = store
             .records_equal(
                 TABLE_FIELD,
                 &AmorphicValue::String(TRIGGER_TABLE.to_string()),
+            )
+            .len();
+        let init_views = store
+            .records_equal(
+                TABLE_FIELD,
+                &AmorphicValue::String("__views__".to_string()),
             )
             .len();
         let init_fts = store
@@ -852,6 +869,8 @@ impl AmorphicTableStorage {
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             trigger_count: std::sync::atomic::AtomicUsize::new(init_triggers),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(init_fts),
+            view_count: std::sync::atomic::AtomicUsize::new(init_views),
+            disk_col_count: std::sync::atomic::AtomicUsize::new(init_disk_cols),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(recovered_disk),
         }
@@ -866,6 +885,8 @@ impl AmorphicTableStorage {
             schema_cache: std::sync::RwLock::new(HashMap::new()),
             trigger_count: std::sync::atomic::AtomicUsize::new(0),
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(0),
+            view_count: std::sync::atomic::AtomicUsize::new(0),
+            disk_col_count: std::sync::atomic::AtomicUsize::new(0),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(HashMap::new()),
         }
@@ -973,11 +994,29 @@ impl AmorphicTableStorage {
             .is_ok_and(|c| c.has_computed)
     }
 
+    #[inline]
+    pub fn has_decimal_columns(&self, table: &str) -> bool {
+        if let Ok(sc) = self.schema_cache.read()
+            && let Some(hit) = sc.get(table)
+        {
+            return hit.has_decimal;
+        }
+        let Ok(store) = self.store.read_columns() else {
+            return false;
+        };
+        self.cached_schema_with_store(&store, table)
+            .is_ok_and(|c| c.has_decimal)
+    }
+
     /// Return the out-of-core `.jcol` segmented handle for `table` if spilled to disk.
+    #[inline]
     pub fn disk_column_table(
         &self,
         table: &str,
     ) -> Option<std::sync::Arc<crate::disk_col_segments::DiskColumnTable>> {
+        if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
         self.disk_cols.read().ok()?.get(table).cloned()
     }
 
@@ -994,6 +1033,12 @@ impl AmorphicTableStorage {
     pub(crate) fn materialize_columns(&self, max: usize) -> usize {
         let mut g = self.store.write_bulk().unwrap();
         g.materialize_pending(max).unwrap()
+    }
+
+    /// Return the current `(data_generation, row_count)` tuple for O(1) materialized view watermark checks.
+    #[inline]
+    pub fn current_generation(&self) -> Option<(u64, usize)> {
+        self.store.read_columns().ok().map(|s| s.generation())
     }
 
     /// Return `Some(cols)` ONLY if `col_cache` already holds a snapshot matching

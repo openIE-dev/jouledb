@@ -1872,4 +1872,125 @@ mod tests {
         sec5[48..56].copy_from_slice(&0xa551_59fc_70a8_6981u64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0xbadf_b9d7);
     }
+
+    #[test]
+    fn weightdb_mldsa44_bidir_virtq_and_vcpu_rehoming_match_sel4_h51_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |bytes: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let vrg1 = 0x2d4c_712a_9692_5a4bu64;
+
+        let seal_vrg = |d_idx: u32, u_idx: u32, traps: u32, q_id: u32, sgi: u32, magic: &[u8; 8], m: &[u8]| -> u64 {
+            let mut r = [0u8; 48];
+            r[0..8].copy_from_slice(magic);
+            r[8..12].copy_from_slice(&d_idx.to_le_bytes());
+            r[12..16].copy_from_slice(&u_idx.to_le_bytes());
+            r[16..20].copy_from_slice(&traps.to_le_bytes());
+            r[20..24].copy_from_slice(&q_id.to_le_bytes());
+            r[24..28].copy_from_slice(&42u32.to_le_bytes());
+            r[28..32].copy_from_slice(&sgi.to_le_bytes());
+            r[32..40].copy_from_slice(&fnv1a(m).to_le_bytes());
+            r[40..48].copy_from_slice(&u64::from(crc32_ieee(m)).to_le_bytes());
+            fnv1a(&r)
+        };
+        let vrx0 = seal_vrg(0, 1, 8, 6, 13, b"WAIOSVRX", b"VRES:recall.query:42:OK");
+        let vrg2 = seal_vrg(2, 3, 1, 7, 12, b"WAIOSVRG", b"VCON:status.ping:42");
+        assert_eq!(vrx0, 0x7f84_136e_2029_000d);
+        assert_eq!(vrg2, 0x520e_854d_4b5e_5f30);
+
+        let mut cap_head = [0u8; 48];
+        cap_head[0..8].copy_from_slice(b"WAIOSMIG");
+        cap_head[8..12].copy_from_slice(&1u32.to_le_bytes());
+        cap_head[12..16].copy_from_slice(&2u32.to_le_bytes());
+        cap_head[16..24].copy_from_slice(&0x4000_0140u64.to_le_bytes());
+        cap_head[24..32].copy_from_slice(&0x4000_0F00u64.to_le_bytes());
+        cap_head[32..40].copy_from_slice(&0x3C5u64.to_le_bytes());
+        cap_head[40..44].copy_from_slice(&1u32.to_le_bytes());
+        let cap_fnv = fnv1a(&cap_head);
+
+        let mut mg3 = [0u8; 56];
+        mg3[0..8].copy_from_slice(b"WAIOSMG3");
+        mg3[8..12].copy_from_slice(&1u32.to_le_bytes());
+        mg3[12..16].copy_from_slice(&2u32.to_le_bytes());
+        mg3[16..20].copy_from_slice(&14u32.to_le_bytes());
+        mg3[20..24].copy_from_slice(&13u32.to_le_bytes());
+        mg3[24..28].copy_from_slice(&2u32.to_le_bytes());
+        mg3[28..32].copy_from_slice(&1u32.to_le_bytes());
+        mg3[32..36].copy_from_slice(&8u32.to_le_bytes());
+        mg3[36..40].copy_from_slice(&78u32.to_le_bytes());
+        mg3[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
+        mg3[48..56].copy_from_slice(&cap_fnv.to_le_bytes());
+        let mig_dig = fnv1a(&mg3) ^ vrg1 ^ vrx0;
+        assert_eq!(mig_dig, 0x0a72_8baa_fa23_27c2);
+
+        let mut ret_head = [0u8; 48];
+        ret_head[0..8].copy_from_slice(b"WAIOSRET");
+        ret_head[8..12].copy_from_slice(&2u32.to_le_bytes());
+        ret_head[12..16].copy_from_slice(&1u32.to_le_bytes());
+        ret_head[16..24].copy_from_slice(&0x4000_02B8u64.to_le_bytes());
+        ret_head[24..32].copy_from_slice(&0x4000_0F00u64.to_le_bytes());
+        ret_head[32..40].copy_from_slice(&0x3C5u64.to_le_bytes());
+        ret_head[40..44].copy_from_slice(&2u32.to_le_bytes());
+        let ret_fnv = fnv1a(&ret_head);
+
+        let mut rhm = [0u8; 56];
+        rhm[0..8].copy_from_slice(b"WAIOSRHM");
+        rhm[8..12].copy_from_slice(&2u32.to_le_bytes());
+        rhm[12..16].copy_from_slice(&1u32.to_le_bytes());
+        rhm[16..20].copy_from_slice(&2u32.to_le_bytes());
+        rhm[20..24].copy_from_slice(&12u32.to_le_bytes());
+        rhm[24..28].copy_from_slice(&0x214D_4852u32.to_le_bytes());
+        rhm[28..32].copy_from_slice(&3u32.to_le_bytes());
+        rhm[32..36].copy_from_slice(&1u32.to_le_bytes());
+        rhm[36..40].copy_from_slice(&44u32.to_le_bytes());
+        rhm[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
+        rhm[48..56].copy_from_slice(&ret_fnv.to_le_bytes());
+        let rhm_dig = fnv1a(&rhm) ^ vrg2;
+        assert_eq!(rhm_dig, 0x3560_cc1f_1442_fb04);
+
+        let mut rvm1 = [0u8; 40];
+        rvm1[0..8].copy_from_slice(b"WAIOSRVM");
+        rvm1[8..16].copy_from_slice(&0x4000_2000u64.to_le_bytes());
+        rvm1[16..20].copy_from_slice(&200u32.to_le_bytes());
+        rvm1[20..24].copy_from_slice(&128u32.to_le_bytes());
+        rvm1[24..28].copy_from_slice(&2000u32.to_le_bytes());
+        rvm1[28..32].copy_from_slice(&1u32.to_le_bytes());
+        rvm1[32..36].copy_from_slice(&1u32.to_le_bytes());
+        rvm1[36..40].copy_from_slice(&0x4E49_5053u32.to_le_bytes());
+        let rvm1_dig = fnv1a(&rvm1);
+        assert_eq!(rvm1_dig, 0x764f_d96c_5ce9_ea6c);
+
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0x5497_423b_0c14_396e);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&0xfef7_8cac_002e_30b3u64.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&0x6391_7259u32.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0x5019_16bb_d83c_8556u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0xf27f_c557);
+    }
 }

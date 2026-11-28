@@ -59,6 +59,39 @@ export declare class JouleDBClient {
   bridgeMatrix(): Promise<Record<string, unknown>>;
   chat(prompt: string, model?: string): Promise<Record<string, unknown>>;
   powerhouseSuite(): Promise<Record<string, unknown>>;
+  forkWorld(
+    name: string,
+    options?: {
+      parent?: string;
+      ociImage?: string | null;
+      energyBudgetUj?: number | null;
+      guardrailsStrict?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  writeWorldFile(
+    world: string,
+    path: string,
+    content: string,
+    actor?: string,
+    promptIntent?: string | null
+  ): Promise<Record<string, unknown>>;
+  diffWorld(world: string): Promise<Record<string, unknown>>;
+  mergeWorld(
+    world: string,
+    options?: {
+      target?: string | null;
+      allowConflicts?: boolean;
+      deleteAfter?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  undoWorld(world?: string, actor?: string): Promise<Record<string, unknown>>;
+  stageWorldOutbox(
+    world: string,
+    idempotencyKey: string,
+    targetUri: string,
+    payload?: unknown,
+    kind?: string
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

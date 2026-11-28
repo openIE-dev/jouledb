@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.19.0"
+__version__ = "0.20.0"
 
 
 class JouleDBError(RuntimeError):
@@ -742,6 +742,84 @@ class Connection:
                 "documents": documents,
                 "top_n": top_n,
                 "return_documents": return_documents,
+            },
+        )
+
+    def fork_world(
+        self,
+        name: str,
+        parent: str = "main",
+        oci_image: Optional[str] = None,
+        energy_budget_uj: Optional[int] = None,
+        guardrails_strict: bool = False,
+    ) -> Dict[str, Any]:
+        """Fork an atomic WorldCommit workspace unifying VFS + OCI + SQL + FinancialLedger + OpLog."""
+        return self._json_request(
+            "POST",
+            "/api/v1/worlds/fork",
+            {
+                "name": name,
+                "parent": parent,
+                "oci_image": oci_image,
+                "energy_budget_uj": energy_budget_uj,
+                "guardrails_strict": guardrails_strict,
+            },
+        )
+
+    def write_world_file(
+        self,
+        world: str,
+        path: str,
+        content: str,
+        actor: str = "agent",
+        prompt_intent: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Write a capability-checked, secret-scrubbed virtual file into a WorldCommit workspace."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/vfs",
+            {"path": path, "content": content, "actor": actor, "prompt_intent": prompt_intent},
+        )
+
+    def diff_world(self, world: str) -> Dict[str, Any]:
+        """Compute a unified multi-sorted 3-way diff across VFS, SQL tables, Ledger, and KineticOutbox."""
+        return self._json_request("GET", f"/api/v1/worlds/{world}/diff")
+
+    def merge_world(
+        self,
+        world: str,
+        target: Optional[str] = None,
+        allow_conflicts: bool = False,
+        delete_after: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute a 4-sort algebraic MERGE WORLD (VFS + cell-granular SQL + commutative Ledger + Outbox)."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/merge",
+            {"target": target, "allow_conflicts": allow_conflicts, "delete_after": delete_after},
+        )
+
+    def undo_world(self, world: str = "main", actor: str = "human") -> Dict[str, Any]:
+        """Non-destructively revert the most recent VFS edit or staged outbox action on a world."""
+        return self._json_request("POST", f"/api/v1/worlds/{world}/undo", {"actor": actor})
+
+    def stage_world_outbox(
+        self,
+        world: str,
+        idempotency_key: str,
+        target_uri: str,
+        payload: Any,
+        kind: str = "webhook",
+    ) -> Dict[str, Any]:
+        """Stage a transactional external side effect that only releases when MERGE WORLD commits."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/outbox",
+            {
+                "idempotency_key": idempotency_key,
+                "kind": kind,
+                "target_uri": target_uri,
+                "payload": payload,
             },
         )
 

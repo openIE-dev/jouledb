@@ -1,6 +1,6 @@
-# Benchmarks, Consensus Verification & Subsystem Smoke Tests (`v0.19.0`)
+# Benchmarks, Consensus Verification & Subsystem Smoke Tests (`v0.20.0`)
 
-> **Audit Remediation & Evidence Standard (`v0.19.0`):** Earlier `v0.2.8`–`v1.0.0` documentation presented 36 in-process micro-harnesses and synthetic simulations as *"36 / 36 Certified Global Benchmark Pillars"*, including synthetic frontier AI exam routes (`frontier_exam_routes.rs`). **All synthetic frontier AI benchmark claims remain retracted and `frontier_exam_routes.rs` has been deleted.**
+> **Audit Remediation & Evidence Standard (`v0.20.0`):** Earlier `v0.2.8`–`v1.0.0` documentation presented 36 in-process micro-harnesses and synthetic simulations as *"36 / 36 Certified Global Benchmark Pillars"*, including synthetic frontier AI exam routes (`frontier_exam_routes.rs`). **All synthetic frontier AI benchmark claims remain retracted and `frontier_exam_routes.rs` has been deleted.**
 >
 > Below we strictly separate **(1) reproducible external dataset, multi-table `TPC-H` (`SF=0.1..10.0`), physical-NVMe core-banking & multi-client `pgwire` OLTP, sub-millisecond lazy CoW branching, `LTCB` (`enwik8`/`enwik9`) `Joules-per-Bit` compression, & multi-host WAN consensus evaluations** (with every win, loss, memory profile, and architectural bottleneck reported openly) from **(2) fast in-process functional smoke checks**, and tag every energy figure as **`reported_j`** (hardware RAPL / SMC counters) or **`est_j`** / **`analytical_est`** (modeled).
 
@@ -41,7 +41,7 @@
 ## 2. Official 22-Query `TPC-H` Relational Suite (`tpch_queries()`, 8 Tables, `SF = 0.1`, `1.0` & `10.0`) vs. DuckDB `2.0.1`
 
 - **Harness & Raw Artifacts:** [`bench/tpch_official.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/tpch_official.py), [`tpch_official_sf01.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_official_sf01.json), [`tpch_sf1_v019.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf1_v019.json), **[`tpch_sf10_v019.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf10_v019.json)**.
-- **Methodology:** Generates standard 8-table `TPC-H` Parquet fixtures via DuckDB `dbgen(sf=...)` on physical NVMe (`--work-dir /var/tmp`), loads them into JouleDB `0.19.0` over TCP `pgwire`, and runs all **22 official `tpch_queries()` (`Q01..Q22`)** unmodified via `columnar_join.rs` (boundary-stitched disjoint `.jcol` segment `CompactNumAgg` + `PK-FD` group-by compression + 3-hop semi-join pushdown + fused `NeqExists`) against DuckDB `2.0.1` (`rapl-package` **`reported_j`**).
+- **Methodology:** Generates standard 8-table `TPC-H` Parquet fixtures via DuckDB `dbgen(sf=...)` on physical NVMe (`--work-dir /var/tmp`), loads them into JouleDB `0.20.0` over TCP `pgwire`, and runs all **22 official `tpch_queries()` (`Q01..Q22`)** unmodified via `columnar_join.rs` (boundary-stitched disjoint `.jcol` segment `CompactNumAgg` + `PK-FD` group-by compression + 3-hop semi-join pushdown + fused `NeqExists`) against DuckDB `2.0.1` (`rapl-package` **`reported_j`**).
 
 | `TPC-H` Scale | Total Rows (8 Tables) | Parquet Load (`DuckDB` vs `JouleDB`) | Post-Load RSS (`VmHWM` Peak) | Verified Exact (`Faster`) | Total 22-Query Time (`DuckDB` vs `JouleDB`) | Geomean Latency (`JouleDB / DuckDB`) |
 |---|---:|---:|---:|---:|---:|---:|
@@ -104,6 +104,14 @@
 
 ---
 
-## 6. In-Process Subsystem Smoke Tests (`jouledb self-check`, `est_j`)
+## 6. `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) & Academic Frontier SQL (`v0.20.0`, `reported_j`)
+
+- **Harness & Raw Artifact:** [`bench/v020_academic_sota_bench.py`](https://github.com/openIE-dev/jouledb/blob/main/bench/v020_academic_sota_bench.py), **[`v020_academic_sota_swot_bench.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/v020_academic_sota_swot_bench.json)**, [`tpch_sf10_v020.json`](https://github.com/openIE-dev/jouledb/blob/main/bench/results/tpch_sf10_v020.json) (`rapl-package` **`reported_j`**):
+  - **`WorldCommit` vs. POSIX `git worktree` (`16` Parallel Agents over `25` VFS files + `swarm_state` SQL + `FinancialLedger` + `KineticOutbox`):** **`0.133 ms` median `FORK WORLD` (`p95 0.388 ms`) vs `2.799 ms` `git worktree add` (`21.11×` faster & `3.45×` lower RAPL energy: `1.44 J` vs `4.97 J`)**; **`0.318 ms` median 4-sort algebraic `MERGE WORLD`** (`16` disjoint SQL cells + `16` commutative ledger transfers + `16` outbox releases, `1.50 J`); **`0.277 ms` Keep-Alive CoW branch dry-run**.
+  - **Academic Frontier SQL:** `CREATE INDEX ... USING rabitq` achieves **`18.29×` compression** at **`1.000` Precision@10** (`13.72 ms` build, `2.60 ms` query, `17.05 J` / 50 queries); `CSR-Leapfrog WCOJ` runs cyclic hub-skewed triangle SQL joins **`271.66×–293.79×` faster** than binary joins (`0.73–0.82 ms` vs `215–222 ms`, `3.29 J` / 25 queries); and `DBSP` `ZSet` `REFRESH MATERIALIZED VIEW` completes in **`0.089 ms` watermark No-Op** / **`1.672 ms` symmetric delta**, while `TPC-H SF=10.0` reaches **`4.86×` geomean** (`742.4 MB` RSS, `1.26 GB` `VmHWM`).
+
+---
+
+## 7. In-Process Subsystem Smoke Tests (`jouledb self-check`, `est_j`)
 
 The fast HTTP/CLI self-checks (`jouledb self-check`, `POST /api/v1/bench/industry_suite`, `POST /api/v1/bench/analytic_suite`) execute in `5–40 ms` over small synthetic inputs and report analytical energy estimates (**`energy_evidence: "est_j"`**). They verify internal data-structure invariants during development and **must not** be cited as official TPC-C, ClickBench, TPC-H, JOB, STAC-M3, or Jepsen benchmark results.

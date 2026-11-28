@@ -125,6 +125,7 @@ pub mod vector_index;
 pub mod vector_routes;
 pub mod ward_openai_routes;
 pub mod wasm_reducers;
+pub mod world_commit;
 
 // Re-exports
 pub use auth::{ApiKey, AuthConfig, AuthError, AuthenticationManager, JwtClaims, Session};
@@ -561,6 +562,7 @@ pub struct Server {
     pulse_mesh_runtime: Arc<pulse_mesh_routes::PulseMeshRuntime>,
     joule_route_runtime: Arc<joule_route::JouleRouteRuntime>,
     kinetic_ontology_runtime: Arc<kinetic_ontology::KineticOntologyRuntime>,
+    world_runtime: Arc<world_commit::WorldRuntime>,
 }
 
 /// Database handler for TCP server - bridges TCP protocol to actual database
@@ -785,6 +787,7 @@ impl Server {
         base_executor.attach_durable_ledger_and_workflows(&config.db_path);
         let financial_ledger_handle = base_executor.financial_ledger_handle();
         let kinetic_ontology_handle = base_executor.kinetic_ontology_handle();
+        let world_runtime = base_executor.world_runtime_handle();
         base_executor.set_timeout_config(config.query_timeout_ms, config.slow_query_threshold_ms);
         base_executor.set_max_result_rows(config.max_result_rows);
         if let Some(ref rbac) = rbac_manager {
@@ -872,7 +875,7 @@ impl Server {
         };
 
         let db_path = config.db_path.clone();
-        let branch_manager = Arc::new(joule_db_branch::manager::BranchManager::new(0));
+        let branch_manager = world_runtime.branch_manager().clone();
         let init_ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -976,6 +979,7 @@ impl Server {
             pulse_mesh_runtime,
             joule_route_runtime,
             kinetic_ontology_runtime,
+            world_runtime,
         })
     }
 
@@ -1276,6 +1280,12 @@ impl Server {
             ))
             .merge(kinetic_ontology::kinetic_ontology_router(
                 self.kinetic_ontology_runtime.clone(),
+            ))
+            .merge(world_commit::world_commit_router(
+                world_commit::WorldHttpState {
+                    executor: app_state.query_executor.clone(),
+                    world_rt: self.world_runtime.clone(),
+                },
             ))
             .merge(certification_routes::certification_router(
                 certification_routes::CertificationRuntime {

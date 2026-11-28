@@ -265,6 +265,10 @@ pub trait QueryExecutor: Send + Sync {
     fn financial_ledger(&self) -> Option<Arc<crate::financial_ledger::FinancialLedger>> {
         None
     }
+
+    fn world_runtime(&self) -> Option<Arc<crate::world_commit::WorldRuntime>> {
+        None
+    }
 }
 
 /// Rows per validated insert batch in bulk COPY / file import (one store
@@ -338,6 +342,14 @@ pub fn is_write_sql(sql: &str) -> bool {
         || sql_upper.starts_with("GRANT")
         || sql_upper.starts_with("REVOKE")
         || sql_upper.starts_with("TRUNCATE")
+        || sql_upper.starts_with("FORK ")
+        || sql_upper.starts_with("MERGE ")
+        || sql_upper.starts_with("ABORT ")
+        || sql_upper.starts_with("UNDO ")
+        || sql_upper.starts_with("WORLD WRITE ")
+        || sql_upper.starts_with("WORLD DELETE ")
+        || sql_upper.starts_with("WORLD STAGE ")
+        || sql_upper.starts_with("WORLD GRANT ")
 }
 
 /// Check RBAC write permission for a user.
@@ -480,6 +492,21 @@ pub struct SimpleQueryExecutor {
     workflow_checkpoints: Arc<crate::sql_branch_sandbox::DurableWorkflowCheckpointStore>,
     /// Row-level pessimistic lock manager (`SELECT ... FOR UPDATE [NOWAIT | SKIP LOCKED]`)
     row_lock_manager: Arc<crate::sql_branch_sandbox::RowLockManager>,
+    /// Feldera-class `DBSP` $\mathbb{Z}$-set delta & generation-watermark cache for `MATERIALIZED VIEW`s
+    matview_zset_cache: Arc<
+        std::sync::Mutex<
+            HashMap<
+                String,
+                (
+                    Option<(u64, usize)>,
+                    joule_db_query::dbsp::ZSet<String>,
+                    usize,
+                ),
+            >,
+        >,
+    >,
+    /// Lazily or eagerly initialized unified `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) substrate
+    world_runtime: Arc<std::sync::OnceLock<Arc<crate::world_commit::WorldRuntime>>>,
 }
 
 impl SimpleQueryExecutor {
@@ -519,6 +546,12 @@ impl SimpleQueryExecutor {
                 crate::sql_branch_sandbox::DurableWorkflowCheckpointStore::new_in_memory(),
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
+            matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            world_runtime: Arc::new({
+                let lock = std::sync::OnceLock::new();
+                let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
+                lock
+            }),
         }
     }
 
@@ -556,6 +589,8 @@ impl SimpleQueryExecutor {
                 crate::sql_branch_sandbox::DurableWorkflowCheckpointStore::new_in_memory(),
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
+            matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            world_runtime: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
@@ -622,6 +657,19 @@ impl SimpleQueryExecutor {
         &self,
     ) -> Arc<crate::sql_branch_sandbox::DurableWorkflowCheckpointStore> {
         self.workflow_checkpoints.clone()
+    }
+
+    /// Shared handle to the unified `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) runtime.
+    pub fn world_runtime_handle(&self) -> Arc<crate::world_commit::WorldRuntime> {
+        self.world_runtime
+            .get_or_init(|| Arc::new(crate::world_commit::WorldRuntime::default()))
+            .clone()
+    }
+
+    #[inline]
+    fn world_runtime_ref(&self) -> &Arc<crate::world_commit::WorldRuntime> {
+        self.world_runtime
+            .get_or_init(|| Arc::new(crate::world_commit::WorldRuntime::default()))
     }
 
     /// Back the feature stores' time series with a durable B-tree file.
@@ -710,6 +758,12 @@ impl SimpleQueryExecutor {
                 crate::sql_branch_sandbox::DurableWorkflowCheckpointStore::new_in_memory(),
             ),
             row_lock_manager: Arc::new(crate::sql_branch_sandbox::RowLockManager::new()),
+            matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            world_runtime: Arc::new({
+                let lock = std::sync::OnceLock::new();
+                let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
+                lock
+            }),
         }
     }
 
@@ -1032,6 +1086,10 @@ impl QueryExecutor for SimpleQueryExecutor {
         Some(self.financial_ledger.clone())
     }
 
+    fn world_runtime(&self) -> Option<Arc<crate::world_commit::WorldRuntime>> {
+        Some(self.world_runtime_handle())
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let start = Instant::now();
 
@@ -1229,6 +1287,26 @@ fn is_read_only_query(sql: &str) -> bool {
 /// Detect trailing `FOR UPDATE` / `FOR NO KEY UPDATE` / `FOR SHARE` / `FOR KEY SHARE`
 /// (`[OF tbl] [NOWAIT | SKIP LOCKED]`) on a `SELECT` statement and return
 /// `(table_name, exclusive, wait_policy)`.
+#[inline]
+fn contains_for_row_lock_hint(sql: &str) -> bool {
+    let b = sql.as_bytes();
+    if b.len() < 11 {
+        return false;
+    }
+    let mut i = 0;
+    let end = b.len() - 5;
+    while i <= end {
+        if b[i] == b' '
+            && (b[i + 1] == b'F' || b[i + 1] == b'f')
+            && b[i..i + 5].eq_ignore_ascii_case(b" FOR ")
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 fn parse_trailing_row_lock(
     sql: &str,
 ) -> Option<(String, bool, crate::sql_branch_sandbox::RowLockWaitPolicy)> {
@@ -2161,6 +2239,84 @@ impl SimpleQueryExecutor {
             });
         }
 
+        let resolved_branch = request
+            .branch_id
+            .clone()
+            .or_else(|| {
+                request
+                    .session_id
+                    .as_deref()
+                    .and_then(|sid| self.branch_sandboxes.get_session_branch(sid))
+            })
+            .filter(|b| !b.eq_ignore_ascii_case("main") && !b.is_empty());
+
+        // Unified `WorldCommit` DDL/DML (`FORK/USE/COMMIT/DIFF/MERGE/UNDO/ABORT WORLD` + `WORLD ...`)
+        if crate::world_commit::is_world_sql(&sql) {
+            let effective_sql = if request.args.is_empty() {
+                sql
+            } else {
+                substitute_sql_args_fallback(&sql, &request.args)
+            };
+            return crate::world_commit::execute_world_sql(
+                self,
+                self.world_runtime_ref(),
+                &effective_sql,
+                request.session_id.as_deref(),
+                resolved_branch.as_deref(),
+                start,
+            );
+        }
+
+        // Native CoW SQL Branching (`CREATE/USE/SHOW/DIFF/MERGE/DROP BRANCH`) & Durable Workflows (`WORKFLOW CHECKPOINT/RESUME`)
+        if crate::sql_branch_sandbox::is_branch_or_workflow_sql(&sql) {
+            let effective_sql = if request.args.is_empty() {
+                sql
+            } else {
+                substitute_sql_args_fallback(&sql, &request.args)
+            };
+            return crate::sql_branch_sandbox::execute_branch_or_workflow_sql(
+                self,
+                &self.branch_sandboxes,
+                &self.workflow_checkpoints,
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            );
+        }
+
+        // Enforce agent session & branch blast-radius guardrails, energy budgets, and WorldCommit SQL capabilities BEFORE execution
+        self.branch_sandboxes.check_session_guardrails(
+            request.session_id.as_deref(),
+            resolved_branch.as_deref(),
+            &sql,
+        )?;
+        if let Some(ref bname) = resolved_branch
+            && let Some(wrt) = self.world_runtime.get()
+        {
+            wrt.check_sql_capability(bname, &sql)?;
+        }
+
+        // Route query (including `LEDGER ...` SQL on child worlds!) to isolated Copy-on-Write branch sandbox when active,
+        // except when querying top-level `sys_world_*` system catalog tables directly.
+        if let Some(ref bname) = resolved_branch
+            && !sql.to_ascii_lowercase().contains("sys_world_")
+        {
+            let branch_exec = self
+                .branch_sandboxes
+                .get_branch_executor_for_sql(bname, &sql)?;
+            let mut sub_req = request.clone();
+            sub_req.branch_id = None;
+            let res = branch_exec.execute(&sub_req);
+            if let Ok(ref ok_resp) = res {
+                self.branch_sandboxes.record_energy_uj(
+                    request.session_id.as_deref(),
+                    Some(bname.as_str()),
+                    ok_resp.energy_joules,
+                );
+            }
+            return res;
+        }
+
         // Native Double-Entry Financial Ledger SQL (`LEDGER CREATE ACCOUNT | TRANSFER | HOLD | POST HOLD | VOID HOLD | VERIFY`)
         // plus `SELECT ledger_transfer(...)` / `SELECT ledger_transfer_batch(...)` pgwire functions
         if let Some(fn_res) = crate::financial_ledger::try_execute_ledger_function_sql(
@@ -2199,139 +2355,107 @@ impl SimpleQueryExecutor {
             );
         }
 
-        // Native CoW SQL Branching (`CREATE/USE/SHOW/DIFF/MERGE/DROP BRANCH`) & Durable Workflows (`WORKFLOW CHECKPOINT/RESUME`)
-        if crate::sql_branch_sandbox::is_branch_or_workflow_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
-            } else {
-                substitute_sql_args_fallback(&sql, &request.args)
-            };
-            return crate::sql_branch_sandbox::execute_branch_or_workflow_sql(
-                self,
-                &self.branch_sandboxes,
-                &self.workflow_checkpoints,
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            );
-        }
+        let parsed_row_lock = if sql.len() >= 11 && contains_for_row_lock_hint(&sql) {
+            parse_trailing_row_lock(&sql)
+        } else {
+            None
+        };
 
-        let resolved_branch = request
-            .branch_id
-            .clone()
-            .or_else(|| {
-                request
-                    .session_id
-                    .as_deref()
-                    .and_then(|sid| self.branch_sandboxes.get_session_branch(sid))
-            })
-            .filter(|b| !b.eq_ignore_ascii_case("main") && !b.is_empty());
+        // Fast-path standard SQL keywords (`SELECT`, `UPDATE`, `INSERT`, `DELETE`, `WITH`, `CREATE`, `DROP`, `ALTER`)
+        // to skip 8 multi-language string scanners (`Cypher`, `CQL`, `GraphQL`, `Gremlin`, `SPARQL`, `Datalog`, `SigQL`, `Features`)
+        // on >99.9% of relational OLTP & OLAP statements.
+        let is_plain_sql_lead = {
+            let trimmed = sql.trim_start();
+            let b = trimmed.as_bytes();
+            (b.len() >= 7
+                && (b[..7].eq_ignore_ascii_case(b"SELECT ")
+                    || b[..7].eq_ignore_ascii_case(b"UPDATE ")
+                    || b[..7].eq_ignore_ascii_case(b"INSERT ")
+                    || b[..7].eq_ignore_ascii_case(b"DELETE ")
+                    || b[..7].eq_ignore_ascii_case(b"CREATE ")))
+                && !trimmed.contains('{') // SPARQL `SELECT ?x WHERE { ... }` uses `{`
+        };
 
-        // Enforce agent session & branch blast-radius guardrails and energy budgets BEFORE execution
-        self.branch_sandboxes.check_session_guardrails(
-            request.session_id.as_deref(),
-            resolved_branch.as_deref(),
-            &sql,
-        )?;
+        if !is_plain_sql_lead {
+            // Detect query language and dispatch accordingly
+            if crate::cypher_executor::is_cypher_query(&sql) {
+                let cypher_sql = {
+                    let t = sql.trim();
+                    if t.to_uppercase().starts_with("CYPHER ") {
+                        t[7..].trim_start().to_string()
+                    } else {
+                        t.to_string()
+                    }
+                };
+                let mut cypher_parser = joule_db_query::cypher::CypherParser::new();
+                return match cypher_parser.parse(&cypher_sql) {
+                    Ok(query) => crate::cypher_executor::execute_cypher(&query, &self.amorphic, start),
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
 
-        // Route query to isolated Copy-on-Write branch sandbox when active
-        if let Some(ref bname) = resolved_branch {
-            let branch_exec = self
-                .branch_sandboxes
-                .get_branch_executor_for_sql(bname, &sql)?;
-            let mut sub_req = request.clone();
-            sub_req.branch_id = None;
-            let res = branch_exec.execute(&sub_req);
-            if let Ok(ref ok_resp) = res {
-                self.branch_sandboxes.record_energy_uj(
-                    request.session_id.as_deref(),
-                    Some(bname.as_str()),
-                    ok_resp.energy_joules,
+            if crate::cql_executor::is_cql_query(&sql) {
+                let mut cql_parser = joule_db_query::cql::CqlParser::new();
+                return match cql_parser.parse(&sql) {
+                    Ok(query) => crate::cql_executor::execute_cql(&query, &self.amorphic, start),
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
+
+            if crate::graphql_executor::is_graphql_query(&sql) {
+                let mut gql_parser = joule_db_query::graphql::GraphqlParser::new();
+                return match gql_parser.parse(&sql) {
+                    Ok(query) => {
+                        crate::graphql_executor::execute_graphql(&query, &self.amorphic, start)
+                    }
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
+
+            // Gremlin: graph traversals (g.V().out().has()...)
+            if crate::gremlin_executor::is_gremlin_query(&sql) {
+                let mut gremlin_parser = joule_db_query::gremlin::GremlinParser::new();
+                return match gremlin_parser.parse(&sql) {
+                    Ok(query) => {
+                        crate::gremlin_executor::execute_gremlin(&query, &self.amorphic, start)
+                    }
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
+
+            // SPARQL: RDF/knowledge graph queries (PREFIX ... SELECT ?x WHERE { ... })
+            if crate::sparql_executor::is_sparql_query(&sql) {
+                let mut sparql_parser = joule_db_query::sparql::SparqlParser::new();
+                return match sparql_parser.parse(&sql) {
+                    Ok(query) => crate::sparql_executor::execute_sparql(&query, &self.amorphic, start),
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
+
+            // Datalog: recursive logic queries (rules :- body. ?- query.)
+            if crate::datalog_executor::is_datalog_query(&sql) {
+                let mut datalog_parser = joule_db_query::datalog::DatalogParser::new();
+                return match datalog_parser.parse(&sql) {
+                    Ok(program) => {
+                        crate::datalog_executor::execute_datalog(&program, &self.amorphic, start)
+                    }
+                    Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+                };
+            }
+
+            // SigQL: signal-processing queries (FROM ... TRANSFORM/AGGREGATE/CORRELATE)
+            if crate::sigql_executor::is_sigql_query(&sql) {
+                return crate::sigql_executor::execute_sigql(&sql, &self.amorphic, start);
+            }
+
+            // Feature stores: timeseries, vector, fulltext, embeddings, columnar
+            if crate::features_bridge::is_feature_query(&sql) {
+                return crate::features_bridge::execute_feature_query(
+                    &sql,
+                    &self.feature_stores,
+                    start,
                 );
             }
-            return res;
-        }
-
-        let parsed_row_lock = parse_trailing_row_lock(&sql);
-
-        // Detect query language and dispatch accordingly
-        if crate::cypher_executor::is_cypher_query(&sql) {
-            let cypher_sql = {
-                let t = sql.trim();
-                if t.to_uppercase().starts_with("CYPHER ") {
-                    t[7..].trim_start().to_string()
-                } else {
-                    t.to_string()
-                }
-            };
-            let mut cypher_parser = joule_db_query::cypher::CypherParser::new();
-            return match cypher_parser.parse(&cypher_sql) {
-                Ok(query) => crate::cypher_executor::execute_cypher(&query, &self.amorphic, start),
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        if crate::cql_executor::is_cql_query(&sql) {
-            let mut cql_parser = joule_db_query::cql::CqlParser::new();
-            return match cql_parser.parse(&sql) {
-                Ok(query) => crate::cql_executor::execute_cql(&query, &self.amorphic, start),
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        if crate::graphql_executor::is_graphql_query(&sql) {
-            let mut gql_parser = joule_db_query::graphql::GraphqlParser::new();
-            return match gql_parser.parse(&sql) {
-                Ok(query) => {
-                    crate::graphql_executor::execute_graphql(&query, &self.amorphic, start)
-                }
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        // Gremlin: graph traversals (g.V().out().has()...)
-        if crate::gremlin_executor::is_gremlin_query(&sql) {
-            let mut gremlin_parser = joule_db_query::gremlin::GremlinParser::new();
-            return match gremlin_parser.parse(&sql) {
-                Ok(query) => {
-                    crate::gremlin_executor::execute_gremlin(&query, &self.amorphic, start)
-                }
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        // SPARQL: RDF/knowledge graph queries (PREFIX ... SELECT ?x WHERE { ... })
-        if crate::sparql_executor::is_sparql_query(&sql) {
-            let mut sparql_parser = joule_db_query::sparql::SparqlParser::new();
-            return match sparql_parser.parse(&sql) {
-                Ok(query) => crate::sparql_executor::execute_sparql(&query, &self.amorphic, start),
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        // Datalog: recursive logic queries (rules :- body. ?- query.)
-        if crate::datalog_executor::is_datalog_query(&sql) {
-            let mut datalog_parser = joule_db_query::datalog::DatalogParser::new();
-            return match datalog_parser.parse(&sql) {
-                Ok(program) => {
-                    crate::datalog_executor::execute_datalog(&program, &self.amorphic, start)
-                }
-                Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
-            };
-        }
-
-        // SigQL: signal-processing queries (FROM ... TRANSFORM/AGGREGATE/CORRELATE)
-        if crate::sigql_executor::is_sigql_query(&sql) {
-            return crate::sigql_executor::execute_sigql(&sql, &self.amorphic, start);
-        }
-
-        // Feature stores: timeseries, vector, fulltext, embeddings, columnar
-        if crate::features_bridge::is_feature_query(&sql) {
-            return crate::features_bridge::execute_feature_query(
-                &sql,
-                &self.feature_stores,
-                start,
-            );
         }
 
         // Default: SQL parser (with per-thread AST cache)
@@ -3620,6 +3744,9 @@ impl SimpleQueryExecutor {
             other => {
                 if let Some(ledger_tbl) = self.financial_ledger.try_virtual_table(other) {
                     return Ok(Some(ledger_tbl));
+                }
+                if let Some(world_tbl) = self.world_runtime_ref().try_virtual_table(self, other) {
+                    return Ok(Some(world_tbl));
                 }
                 Ok(None)
             }
@@ -6389,7 +6516,15 @@ impl SimpleQueryExecutor {
 
                 // Route through specialized index builders based on method
                 match idx.method.as_deref() {
-                    Some("HNSW") | Some("IVF") | Some("IVFFLAT") | Some("LSH") => {
+                    Some("HNSW")
+                    | Some("HNSW_CORE")
+                    | Some("HNSW_SQ")
+                    | Some("IVF")
+                    | Some("IVFFLAT")
+                    | Some("IVF_PQ")
+                    | Some("LSH")
+                    | Some("RABITQ")
+                    | Some("RABITQ_RERANK") => {
                         // Vector index — register metadata and delegate to VectorIndexManager
                         let column = col_names[0].clone();
                         let norm_method = match idx.method.as_deref() {
@@ -7112,33 +7247,41 @@ impl SimpleQueryExecutor {
                 let _ = self.amorphic.drop_table(&mv_table);
                 let _ = self.amorphic.drop_materialized_view(name);
 
-                // Create the backing table with the result columns
+                // Create the backing table with the result columns and batch-populate via
+                // a single atomic WAL batch (`1` `GroupSync` flush instead of `N` per-row commits!)
+                // while seeding the `DBSP` `ZSet` watermark state (`Budiu et al., VLDB 2023`).
+                let mut zset_items: Vec<(String, i64)> = Vec::with_capacity(inner_resp.rows.len());
                 if !inner_resp.columns.is_empty() && !inner_resp.rows.is_empty() {
                     let columns: Vec<String> = inner_resp.columns.clone();
                     self.amorphic
                         .create_table(&mv_table, &columns)
                         .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
 
-                    // Insert all materialized rows
-                    for row in &inner_resp.rows {
-                        let mut fields = std::collections::HashMap::new();
-                        for (i, col) in columns.iter().enumerate() {
-                            if let Some(val) = row.get(i) {
-                                fields.insert(col.clone(), val.clone());
-                            }
-                        }
-                        let json = serde_json::to_string(&fields).map_err(|e| {
-                            QueryErrorResponse::execution_error(&format!(
-                                "Failed to serialize row: {}",
-                                e
-                            ))
-                        })?;
-                        self.amorphic
-                            .ingest_with_table(&json, &mv_table)
-                            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                    let mut ops: Vec<crate::amorphic_adapter::AtomicBatchOp> =
+                        Vec::with_capacity(inner_resp.rows.len());
+                    for (ri, row) in inner_resp.rows.iter().enumerate() {
+                        let canonical_key = serde_json::to_string(row).unwrap_or_default();
+                        zset_items.push((canonical_key, 1));
+                        let values: Vec<AstValue> = row
+                            .iter()
+                            .map(crate::json_ops::json_to_ast_value)
+                            .collect();
+                        ops.push(crate::amorphic_adapter::AtomicBatchOp::Insert {
+                            key_idx: ri,
+                            table: mv_table.clone(),
+                            row: joule_db_query::executor::RowData {
+                                columns: columns.clone(),
+                                values,
+                            },
+                        });
                     }
+                    let (_, sync) = self
+                        .amorphic
+                        .apply_atomic_batch_deferred(ops)
+                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                    sync.wait_durable()
+                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
                 } else if !inner_resp.columns.is_empty() {
-                    // Empty result set — just create the table structure
                     let columns: Vec<String> = inner_resp.columns.clone();
                     self.amorphic
                         .create_table(&mv_table, &columns)
@@ -7149,6 +7292,18 @@ impl SimpleQueryExecutor {
                 self.amorphic
                     .create_materialized_view(name, query_sql, &mv_table)
                     .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+
+                let seeded_gen = self.amorphic.current_generation();
+                if let Ok(mut cache) = self.matview_zset_cache.lock() {
+                    cache.insert(
+                        name.to_string(),
+                        (
+                            seeded_gen,
+                            joule_db_query::dbsp::ZSet::from_weighted(zset_items),
+                            inner_resp.rows.len(),
+                        ),
+                    );
+                }
 
                 Ok(QueryResponse {
                     columns: vec!["result".to_string()],
@@ -7164,7 +7319,7 @@ impl SimpleQueryExecutor {
                     energy_joules: None,
                     power_watts: None,
                     device_target: None,
-                    algorithm_type: None,
+                    algorithm_type: Some("DBSP-ZSet-Seed".to_string()),
                     session_id: None,
                     viz_hint: None,
                     energy_receipt: None,
@@ -7184,9 +7339,39 @@ impl SimpleQueryExecutor {
                         ))
                     })?;
 
-                // Re-parse and re-execute the original query
-                let mut parser = joule_db_query::sql::SqlParser::new();
-                let refresh_stmt = parser.parse(&query_sql).map_err(|e| {
+                // Fast Path 1 (`DBSP` Generation Watermark): if store generation is unchanged
+                // since the last seed/refresh, return in O(1) with zero SQL re-execution or WAL I/O!
+                let cur_gen = self.amorphic.current_generation();
+                let prev_state = self
+                    .matview_zset_cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.get(name).cloned());
+                if let Some((Some(pg), _, prev_len)) = &prev_state
+                    && cur_gen == Some(*pg)
+                {
+                    return Ok(QueryResponse {
+                        columns: vec!["result".to_string()],
+                        rows: vec![vec![serde_json::Value::String(format!(
+                            "Materialized view '{}' refreshed with {} rows (unchanged watermark)",
+                            name, prev_len
+                        ))]],
+                        affected_rows: Some(*prev_len),
+                        execution_time_ms: start.elapsed().as_millis() as u64,
+                        truncated: false,
+                        warnings: Vec::new(),
+                        energy_joules: None,
+                        power_watts: None,
+                        device_target: None,
+                        algorithm_type: Some("DBSP-ZSet-Watermark-NoOp".to_string()),
+                        session_id: None,
+                        viz_hint: None,
+                        energy_receipt: None,
+                    });
+                }
+
+                // Re-parse and re-execute the defining SELECT query
+                let refresh_stmt = parse_sql_cached(&query_sql).map_err(|e| {
                     QueryErrorResponse::execution_error(&format!(
                         "Failed to parse materialized view query: {}",
                         e
@@ -7204,27 +7389,130 @@ impl SimpleQueryExecutor {
 
                 let inner_resp =
                     self.execute_select(&refresh_query, &[], None, start, session_id, None)?;
-
-                // Clear and repopulate the backing table
-                let _ = self.amorphic.delete_all(&mv_table);
-
                 let columns: Vec<String> = inner_resp.columns.clone();
-                for row in &inner_resp.rows {
-                    let mut fields = std::collections::HashMap::new();
-                    for (i, col) in columns.iter().enumerate() {
-                        if let Some(val) = row.get(i) {
-                            fields.insert(col.clone(), val.clone());
+                let new_zset = joule_db_query::dbsp::ZSet::from_weighted(
+                    inner_resp
+                        .rows
+                        .iter()
+                        .map(|r| (serde_json::to_string(r).unwrap_or_default(), 1i64)),
+                );
+
+                // Fast Path 2 (`DBSP` Symmetric Delta `Δ = Z_new - Z_old`):
+                // Apply ONLY net retracted (`weight < 0`) and inserted (`weight > 0`) rows
+                // in a single atomic WAL batch when `|Δ| < |Z_new|`!
+                let mut algo_tag = "DBSP-ZSet-BatchRebuild";
+                let mut applied_incrementally = false;
+                if let Some((_, ref old_zset, _)) = prev_state {
+                    let delta = new_zset.add(&old_zset.negate());
+                    if delta.is_empty() {
+                        algo_tag = "DBSP-ZSet-ZeroDelta";
+                        applied_incrementally = true;
+                    } else if delta.support_len() <= inner_resp.rows.len()
+                        && let Ok(existing_rows) = self.amorphic.scan_with_ids(&mv_table)
+                    {
+                        let mut existing_by_key: HashMap<String, Vec<u64>> = HashMap::new();
+                        for (rid, rdata) in existing_rows {
+                            let jvals: Vec<serde_json::Value> =
+                                rdata.values.iter().map(ast_value_to_json).collect();
+                            let k = serde_json::to_string(&jvals).unwrap_or_default();
+                            existing_by_key.entry(k).or_default().push(rid);
+                        }
+                        let mut ops: Vec<crate::amorphic_adapter::AtomicBatchOp> = Vec::new();
+                        let mut can_apply_delta = true;
+                        let mut ins_seq = 0usize;
+                        for (row_key, w) in delta.iter() {
+                            if w < 0 {
+                                let need = (-w) as usize;
+                                if let Some(ids) = existing_by_key.get_mut(row_key)
+                                    && ids.len() >= need
+                                {
+                                    for _ in 0..need {
+                                        if let Some(id) = ids.pop() {
+                                            ops.push(
+                                                crate::amorphic_adapter::AtomicBatchOp::Delete {
+                                                    id,
+                                                },
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    can_apply_delta = false;
+                                    break;
+                                }
+                            } else if w > 0 {
+                                let Ok(jvals) =
+                                    serde_json::from_str::<Vec<serde_json::Value>>(row_key)
+                                else {
+                                    can_apply_delta = false;
+                                    break;
+                                };
+                                let ast_vals: Vec<AstValue> = jvals
+                                    .iter()
+                                    .map(crate::json_ops::json_to_ast_value)
+                                    .collect();
+                                for _ in 0..(w as usize) {
+                                    ops.push(crate::amorphic_adapter::AtomicBatchOp::Insert {
+                                        key_idx: ins_seq,
+                                        table: mv_table.clone(),
+                                        row: joule_db_query::executor::RowData {
+                                            columns: columns.clone(),
+                                            values: ast_vals.clone(),
+                                        },
+                                    });
+                                    ins_seq += 1;
+                                }
+                            }
+                        }
+                        if can_apply_delta {
+                            let (_, sync) = self
+                                .amorphic
+                                .apply_atomic_batch_deferred(ops)
+                                .map_err(|e| {
+                                    QueryErrorResponse::execution_error(&e.to_string())
+                                })?;
+                            sync.wait_durable().map_err(|e| {
+                                QueryErrorResponse::execution_error(&e.to_string())
+                            })?;
+                            algo_tag = "DBSP-ZSet-IncrementalDelta";
+                            applied_incrementally = true;
                         }
                     }
-                    let json = serde_json::to_string(&fields).map_err(|e| {
-                        QueryErrorResponse::execution_error(&format!(
-                            "Failed to serialize row: {}",
-                            e
-                        ))
-                    })?;
-                    self.amorphic
-                        .ingest_with_table(&json, &mv_table)
-                        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                }
+
+                if !applied_incrementally {
+                    let _ = self.amorphic.delete_all(&mv_table);
+                    if !columns.is_empty() && !inner_resp.rows.is_empty() {
+                        if !self.amorphic.has_table(&mv_table) {
+                            let _ = self.amorphic.create_table(&mv_table, &columns);
+                        }
+                        let mut ops: Vec<crate::amorphic_adapter::AtomicBatchOp> =
+                            Vec::with_capacity(inner_resp.rows.len());
+                        for (ri, row) in inner_resp.rows.iter().enumerate() {
+                            let values: Vec<AstValue> = row
+                                .iter()
+                                .map(crate::json_ops::json_to_ast_value)
+                                .collect();
+                            ops.push(crate::amorphic_adapter::AtomicBatchOp::Insert {
+                                key_idx: ri,
+                                table: mv_table.clone(),
+                                row: joule_db_query::executor::RowData {
+                                    columns: columns.clone(),
+                                    values,
+                                },
+                            });
+                        }
+                        let (_, sync) = self
+                            .amorphic
+                            .apply_atomic_batch_deferred(ops)
+                            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                        sync.wait_durable()
+                            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                    }
+                }
+
+                let final_gen = self.amorphic.current_generation();
+                if let Ok(mut cache) = self.matview_zset_cache.lock() {
+                    cache.insert(name.to_string(), (final_gen, new_zset, inner_resp.rows.len()));
                 }
 
                 Ok(QueryResponse {
@@ -7241,7 +7529,7 @@ impl SimpleQueryExecutor {
                     energy_joules: None,
                     power_watts: None,
                     device_target: None,
-                    algorithm_type: None,
+                    algorithm_type: Some(algo_tag.to_string()),
                     session_id: None,
                     viz_hint: None,
                     energy_receipt: None,
@@ -7249,6 +7537,9 @@ impl SimpleQueryExecutor {
             }
 
             SqlStatement::DropMaterializedView { name, if_exists } => {
+                if let Ok(mut cache) = self.matview_zset_cache.lock() {
+                    cache.remove(name);
+                }
                 let existed = self
                     .amorphic
                     .drop_materialized_view(name)
@@ -8244,12 +8535,7 @@ impl SimpleQueryExecutor {
         // Tables with exact DECIMAL / NUMERIC columns bypass the `f64` `.jcol` / `col_cache`
         // paths so `SUM`, `+`, `-`, `*`, and `=` execute via exact 128-bit fixed-point
         // `Decimal128` without IEEE-754 penny drift (even after bulk segmented inserts).
-        if let Ok(defs) = self.amorphic.get_column_defs(table)
-            && defs.iter().any(|d| {
-                let u = d.data_type.to_ascii_uppercase();
-                u.starts_with("NUMERIC") || u.starts_with("DECIMAL")
-            })
-        {
+        if self.amorphic.has_decimal_columns(table) {
             return None;
         }
         let t0 = Instant::now();

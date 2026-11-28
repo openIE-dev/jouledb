@@ -589,6 +589,8 @@ impl AmorphicTableStorage {
         if let Ok(mut dc) = self.disk_cols.write()
             && let Some(dt) = dc.remove(table)
         {
+            self.disk_col_count
+                .store(dc.len(), std::sync::atomic::Ordering::Relaxed);
             count += dt.total_rows;
             let _ =
                 crate::disk_col_segments::DiskColumnTable::remove_table_files(&self.db_path, table);
@@ -991,6 +993,8 @@ impl AmorphicTableStorage {
                 .map_err(|e| QueryError::ExecutionError(format!("append .jcol failed: {e}")))?;
 
             dc_guard.insert(table.to_string(), std::sync::Arc::new(dt_owned));
+            self.disk_col_count
+                .store(dc_guard.len(), std::sync::atomic::Ordering::Relaxed);
             drop(dc_guard);
 
             if std::env::var_os("JOULEDB_INGEST_TRACE").is_some() {

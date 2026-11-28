@@ -1,6 +1,7 @@
 //! Vector Index Manager — bridges HNSW/LSH/IVF/SQ/PQ indexes with SQL execution
 
 use joule_db_core::index::hnsw::{DistanceMetric as CoreDistanceMetric, HnswConfig, HnswIndex};
+use joule_db_core::index::rabitq::{RaBitQConfig, RaBitQIndex};
 use joule_db_hdc::manifold::{
     DistanceMetric, HNSWIndex, IVFIndex, LSHIndex, ProductQuantizer, ScalarQuantizer,
 };
@@ -8,7 +9,7 @@ use joule_db_query::executor::TableStorage;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-/// A live vector index (HNSW, LSH, IVF, HNSW+SQ, IVF+PQ, or HNSW-Core)
+/// A live vector index (HNSW, LSH, IVF, HNSW+SQ, IVF+PQ, HNSW-Core, or SIGMOD-2024 RaBitQ)
 pub enum VectorIndex {
     Hnsw(HNSWIndex),
     Lsh(LSHIndex),
@@ -17,6 +18,8 @@ pub enum VectorIndex {
     IvfPq(IVFIndex, ProductQuantizer),
     /// Pure-Rust HNSW from joule-db-core (no HDC dependency, u64 row IDs)
     HnswCore(HnswIndex, HashMap<u64, String>, HashMap<String, u64>, u64),
+    /// SIGMOD 2024 `RaBitQ` (`32x` 1-bit FWHT + `POPCNT` unbiased estimator with error bounds)
+    RaBitQ(RaBitQIndex, HashMap<u64, String>, HashMap<String, u64>, u64),
 }
 
 /// Metadata + live index for a single vector index
@@ -224,6 +227,55 @@ impl VectorIndexManager {
                     .store(indexes.len(), std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
+            "RABITQ" | "RABITQ_RERANK" => {
+                let rerank_factor = options
+                    .get("rerank_factor")
+                    .and_then(|v| v.parse::<usize>().ok());
+                let use_rerank = method.eq_ignore_ascii_case("RABITQ_RERANK")
+                    || rerank_factor.is_some_and(|rf| rf > 1)
+                    || options
+                        .get("exact_rerank")
+                        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+                let mut cfg = RaBitQConfig::new(dim);
+                if let Some(seed) = options.get("seed").and_then(|v| v.parse::<u64>().ok()) {
+                    cfg.seed = seed;
+                }
+                if use_rerank {
+                    cfg = cfg.with_exact_rerank(rerank_factor.unwrap_or(4));
+                }
+                let mut id_to_str: HashMap<u64, String> = HashMap::with_capacity(rows.len());
+                let mut str_to_id: HashMap<String, u64> = HashMap::with_capacity(rows.len());
+                let mut batch_items: Vec<(u64, Vec<f32>)> = Vec::with_capacity(rows.len());
+                let mut next_id: u64 = 0;
+                for (row_id, vector) in rows {
+                    if vector.len() != dim {
+                        return Err(format!(
+                            "RaBitQ vector dimension mismatch: expected {}, got {}",
+                            dim,
+                            vector.len()
+                        ));
+                    }
+                    id_to_str.insert(next_id, row_id.clone());
+                    str_to_id.insert(row_id, next_id);
+                    batch_items.push((next_id, vector));
+                    next_id += 1;
+                }
+                let rabitq = RaBitQIndex::build_batch(cfg, &batch_items);
+                let info = VectorIndexInfo {
+                    index: VectorIndex::RaBitQ(rabitq, id_to_str, str_to_id, next_id),
+                    table: table.to_string(),
+                    column: column.to_string(),
+                    metric,
+                };
+                let mut indexes = self
+                    .indexes
+                    .write()
+                    .map_err(|e| format!("lock error: {}", e))?;
+                indexes.insert(name.to_string(), info);
+                self.count
+                    .store(indexes.len(), std::sync::atomic::Ordering::Relaxed);
+                return Ok(());
+            }
             _ => {
                 let max_connections = options
                     .get("m")
@@ -319,6 +371,18 @@ impl VectorIndexManager {
                 id_to_str.insert(id, row_id.clone());
                 str_to_id.insert(row_id, id);
             }
+            VectorIndex::RaBitQ(rabitq, id_to_str, str_to_id, next_id) => {
+                let id = if let Some(&existing) = str_to_id.get(&row_id) {
+                    existing
+                } else {
+                    let nid = *next_id;
+                    *next_id += 1;
+                    id_to_str.insert(nid, row_id.clone());
+                    str_to_id.insert(row_id, nid);
+                    nid
+                };
+                rabitq.insert(id, &vector);
+            }
         }
         Ok(())
     }
@@ -391,6 +455,33 @@ impl VectorIndexManager {
                 .into_iter()
                 .filter_map(|(id, dist)| id_to_str.get(&id).map(|s| (s.clone(), dist)))
                 .collect(),
+            VectorIndex::RaBitQ(rabitq, id_to_str, _, _) => {
+                let oversample = if matches!(info.metric, DistanceMetric::Cosine) {
+                    k.saturating_mul(2).max(k)
+                } else {
+                    k
+                };
+                let mut hits: Vec<(String, f32)> = rabitq
+                    .search(query_vector, oversample)
+                    .into_iter()
+                    .filter_map(|hit| {
+                        let sid = id_to_str.get(&hit.id)?.clone();
+                        let dist = match info.metric {
+                            DistanceMetric::Cosine => 1.0 - hit.cosine_similarity,
+                            DistanceMetric::InnerProduct => {
+                                // Reconstruct negative dot product from cosine * ||x|| * ||q|| or squared_l2
+                                let q_sq: f32 = query_vector.iter().map(|v| v * v).sum();
+                                -hit.cosine_similarity * q_sq.sqrt().max(1e-12)
+                            }
+                            _ => hit.squared_l2.max(0.0).sqrt(),
+                        };
+                        Some((sid, dist))
+                    })
+                    .collect();
+                hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                hits.truncate(k);
+                hits
+            }
         };
 
         Ok(results)

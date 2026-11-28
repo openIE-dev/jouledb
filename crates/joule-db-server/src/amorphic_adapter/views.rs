@@ -55,6 +55,14 @@ impl AmorphicTableStorage {
         store
             .ingest_json(&view_json.to_string())
             .map_err(amorphic_error)?;
+        let n_views = store
+            .records_equal(
+                TABLE_FIELD,
+                &AmorphicValue::String("__views__".to_string()),
+            )
+            .len();
+        self.view_count
+            .store(n_views, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -79,12 +87,24 @@ impl AmorphicTableStorage {
         for id in ids {
             store.delete(id).map_err(amorphic_error)?;
         }
+        let n_views = store
+            .records_equal(
+                TABLE_FIELD,
+                &AmorphicValue::String("__views__".to_string()),
+            )
+            .len();
+        self.view_count
+            .store(n_views, std::sync::atomic::Ordering::Relaxed);
 
         Ok(())
     }
 
     /// Get a view's query SQL and optional column aliases.
+    #[inline]
     pub fn get_view(&self, name: &str) -> Option<(String, Option<Vec<String>>)> {
+        if self.view_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+            return None;
+        }
         let store = self.store.read_columns().ok()?;
         let result = store.query_equals("__view_name__", &AmorphicValue::String(name.to_string()));
         let records = result.records();

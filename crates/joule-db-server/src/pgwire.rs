@@ -1592,13 +1592,10 @@ fn run_statement_inner(
     }
     // RBAC: check write permission before executing
     crate::query::check_write_permission(&conn_state.user_id, &conn_state.roles, sql)?;
+    let has_jouledb_guc = conn_state.has_custom_guardrails
+        || contains_ascii_ci(sql.as_bytes(), b"jouledb.");
     let effective_session = conn_state.session_id.clone().or_else(|| {
-        Some(conn_state.conn_guard_key.clone()).filter(|_| {
-            sql.trim_start()
-                .get(..11)
-                .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB"))
-                || conn_state.has_custom_guardrails
-        })
+        has_jouledb_guc.then(|| conn_state.conn_guard_key.clone())
     });
     let request = QueryRequest {
         sql: strip_pg_catalog(sql),
@@ -1606,23 +1603,15 @@ fn run_statement_inner(
         args: args.to_vec(),
         explain: false,
         limit: None,
-        session_id: conn_state.session_id.clone().or_else(|| {
-            if conn_state.has_custom_guardrails
-                || sql.trim_start().to_ascii_uppercase().contains("JOULEDB.")
-            {
-                effective_session
-            } else {
-                None
-            }
-        }),
+        session_id: conn_state.session_id.clone().or(effective_session),
         query_timeout_ms,
         branch_id: conn_state.active_branch.clone(),
         tenant_id: None,
     };
     if sql
         .trim_start()
-        .to_ascii_uppercase()
-        .starts_with("SET JOULEDB.")
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB."))
     {
         conn_state.has_custom_guardrails = true;
     }
@@ -1783,8 +1772,35 @@ fn type_info_lookup(sql: &str) -> Option<QueryResponse> {
 
 /// `pg_catalog.pg_class` -> `pg_class` (the catalog tables live unqualified),
 /// skipping string literals.
+#[inline]
+fn contains_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    let first = needle_lower[0];
+    let first_up = first.to_ascii_uppercase();
+    let end = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        let b = haystack[i];
+        if (b == first || b == first_up)
+            && haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub(crate) fn strip_pg_catalog(sql: &str) -> String {
     const P: &str = "pg_catalog.";
+    if !contains_ascii_ci(sql.as_bytes(), P.as_bytes()) {
+        return sql.to_string();
+    }
     let mut out = String::with_capacity(sql.len());
     let mut in_str = false;
     let mut i = 0;

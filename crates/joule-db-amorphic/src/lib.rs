@@ -2306,7 +2306,11 @@ impl AmorphicStore {
         fields: HashMap<String, Value>,
     ) -> AmorphicResult<()> {
         for (field, value) in &fields {
-            self.field_index.entry(field.clone()).or_default().push(id);
+            if let Some(ids) = self.field_index.get_mut(field) {
+                ids.push(id);
+            } else {
+                self.field_index.insert(field.clone(), vec![id]);
+            }
 
             let value_hash = Self::hash_value(field, value);
             self.value_index.entry(value_hash).or_default().push(id);
@@ -2318,12 +2322,15 @@ impl AmorphicStore {
             }
 
             if let Some(num) = value.as_f64() {
-                self.numeric_index
-                    .entry(field.clone())
-                    .or_default()
-                    .entry(OrderedFloat(num))
-                    .or_default()
-                    .push(id);
+                if let Some(bt) = self.numeric_index.get_mut(field) {
+                    bt.entry(OrderedFloat(num)).or_default().push(id);
+                } else {
+                    let mut bt = BTreeMap::new();
+                    let mut vids = ValueIds::default();
+                    vids.push(id);
+                    bt.insert(OrderedFloat(num), vids);
+                    self.numeric_index.insert(field.clone(), bt);
+                }
             }
 
             self.columnar.record_value(field, id, value);
@@ -2331,7 +2338,7 @@ impl AmorphicStore {
 
         let record = AmorphicRecord {
             id,
-            hologram: BinaryHV::zeros(DIMENSION),
+            hologram: BinaryHV::zeros(0),
             fields,
             edges: vec![],
             timestamp: None,
@@ -3627,9 +3634,9 @@ impl AmorphicStore {
                 record.fields.clone()
             };
             let old_hologram = if is_deferred {
-                BinaryHV::zeros(DIMENSION)
+                BinaryHV::zeros(0)
             } else if defer_holo {
-                std::mem::replace(&mut record.hologram, BinaryHV::zeros(DIMENSION))
+                std::mem::replace(&mut record.hologram, BinaryHV::zeros(0))
             } else {
                 record.hologram.clone()
             };
@@ -3641,13 +3648,15 @@ impl AmorphicStore {
             self.data_generation = self.data_generation.wrapping_add(1);
         } else if defer_holo {
             if (id as usize) <= self.hologram_array.len() {
-                self.hologram_array[(id - 1) as usize] = BinaryHV::zeros(DIMENSION);
+                self.hologram_array[(id - 1) as usize] = BinaryHV::zeros(0);
             }
-            self.hologram.remove_one(id, &old_hologram);
-            for table_idx in 0..self.lsh_bit_positions.len() {
-                let h_old = self.lsh_hash_for_table(&old_hologram, table_idx);
-                if let Some(ids) = self.lsh_tables[table_idx].get_mut(&h_old) {
-                    ids.retain(|&x| x != id);
+            if !old_hologram.as_words().is_empty() {
+                self.hologram.remove_one(id, &old_hologram);
+                for table_idx in 0..self.lsh_bit_positions.len() {
+                    let h_old = self.lsh_hash_for_table(&old_hologram, table_idx);
+                    if let Some(ids) = self.lsh_tables[table_idx].get_mut(&h_old) {
+                        ids.retain(|&x| x != id);
+                    }
                 }
             }
             if self.deferred_set.insert(id) {
@@ -3703,12 +3712,15 @@ impl AmorphicStore {
             self.value_index.entry(new_hash).or_default().push(id);
 
             if let Some(new_num) = new_value.as_f64() {
-                self.numeric_index
-                    .entry(field.clone())
-                    .or_default()
-                    .entry(OrderedFloat(new_num))
-                    .or_default()
-                    .push(id);
+                if let Some(bt) = self.numeric_index.get_mut(field) {
+                    bt.entry(OrderedFloat(new_num)).or_default().push(id);
+                } else {
+                    let mut bt = BTreeMap::new();
+                    let mut vids = ValueIds::default();
+                    vids.push(id);
+                    bt.insert(OrderedFloat(new_num), vids);
+                    self.numeric_index.insert(field.clone(), bt);
+                }
             }
 
             if field == "name" || field == "_name" {

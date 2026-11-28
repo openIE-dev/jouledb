@@ -58,18 +58,29 @@ pub struct SqlBranchEntry {
     pub energy_budget_uj: Option<u64>,
     pub energy_spent_uj: Arc<AtomicU64>,
     pub guardrails_strict: bool,
-    pub base_tables: HashMap<String, TableBaseSnapshot>,
+    pub base_tables: Arc<HashMap<String, TableBaseSnapshot>>,
     /// Tables that have been lazily materialized into `executor` on first SQL reference.
     pub materialized_tables: Mutex<HashSet<String>>,
-    /// Lazily constructed isolated executor (`CREATE BRANCH` avoids WGPU/HDC init until first query).
+    /// Optional parent `FinancialLedger` account balances seeded lazily on first `executor()` init.
+    pub ledger_fork_seed: Mutex<Option<Vec<crate::financial_ledger::LedgerAccount>>>,
+    /// Lazily constructed isolated executor (`CREATE BRANCH` / `FORK WORLD` avoids WGPU/HDC init until first query).
     pub executor: OnceLock<Arc<SimpleQueryExecutor>>,
 }
 
 impl SqlBranchEntry {
     #[inline]
     pub fn executor(&self) -> &Arc<SimpleQueryExecutor> {
-        self.executor
-            .get_or_init(|| Arc::new(SimpleQueryExecutor::new_ephemeral_branch()))
+        self.executor.get_or_init(|| {
+            let ex = Arc::new(SimpleQueryExecutor::new_ephemeral_branch());
+            if let Ok(mut guard) = self.ledger_fork_seed.lock()
+                && let Some(seed_accts) = guard.take()
+                && !seed_accts.is_empty()
+            {
+                ex.financial_ledger_handle()
+                    .seed_world_fork_accounts(&seed_accts);
+            }
+            ex
+        })
     }
 }
 
@@ -107,11 +118,37 @@ pub struct SqlBranchMergeReport {
     pub branch_deleted: bool,
 }
 
+/// Structured cell-level SQL conflict detected during `MERGE WORLD`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlCellConflict {
+    pub table: String,
+    pub row_key: String,
+    pub column: String,
+    pub base_value: serde_json::Value,
+    pub source_value: serde_json::Value,
+    pub target_value: serde_json::Value,
+}
+
+/// Result of a cell-granular `(pk, column)` 3-way SQL merge for `WorldCommit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlCellMergeReport {
+    pub branch: String,
+    pub target: String,
+    pub tables_merged: usize,
+    pub rows_inserted: usize,
+    pub rows_updated: usize,
+    pub rows_deleted: usize,
+    pub cells_auto_merged: usize,
+    pub conflicts: Vec<SqlCellConflict>,
+    pub branch_deleted: bool,
+}
+
 /// Manages isolated Copy-on-Write SQL branches + per-session active branch & guardrail settings.
 pub struct SqlBranchSandboxManager {
     branches: RwLock<HashMap<String, Arc<SqlBranchEntry>>>,
     session_branches: RwLock<HashMap<String, String>>,
     session_guardrails: RwLock<HashMap<String, SessionGuardrailPolicy>>,
+    cached_main_base: Mutex<Option<((u64, usize), Arc<HashMap<String, TableBaseSnapshot>>)>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -135,6 +172,7 @@ impl SqlBranchSandboxManager {
             branches: RwLock::new(HashMap::new()),
             session_branches: RwLock::new(HashMap::new()),
             session_guardrails: RwLock::new(HashMap::new()),
+            cached_main_base: Mutex::new(None),
         }
     }
 
@@ -302,6 +340,70 @@ impl SqlBranchSandboxManager {
             .unwrap_or(false)
     }
 
+    pub fn get_branch_entry(&self, name: &str) -> Option<Arc<SqlBranchEntry>> {
+        self.branches.read().ok().and_then(|m| m.get(name).cloned())
+    }
+
+    /// Cell-granular `(pk, column)` 3-way algebraic SQL merge for `WorldCommit` (`MERGE WORLD`).
+    /// Disjoint column updates on the same primary-key row auto-merge cleanly; true single-cell
+    /// collisions reject with `SQLSTATE 40001` unless `allow_conflicts` is true.
+    pub fn merge_world_sql_cell_granular(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        name: &str,
+        target_world: &str,
+        allow_conflicts: bool,
+        delete_after: bool,
+    ) -> Result<SqlCellMergeReport, QueryErrorResponse> {
+        let entry = {
+            let bmap = self
+                .branches
+                .read()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            bmap.get(name).cloned().ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!("world '{name}' not found"))
+            })?
+        };
+
+        if target_world.eq_ignore_ascii_case("main") {
+            let report = apply_cell_granular_three_way_merge(
+                &entry,
+                main_executor,
+                "main",
+                allow_conflicts,
+                delete_after,
+            )?;
+            if delete_after {
+                let _ = self.drop_branch(name, true);
+            }
+            Ok(report)
+        } else {
+            let pe = {
+                let bmap = self
+                    .branches
+                    .read()
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                bmap.get(target_world).cloned().ok_or_else(|| {
+                    QueryErrorResponse::execution_error(&format!(
+                        "target world '{target_world}' not found"
+                    ))
+                })?
+            };
+            materialize_all_branch_tables(&pe)?;
+            let report = apply_cell_granular_three_way_merge(
+                &entry,
+                pe.executor(),
+                target_world,
+                allow_conflicts,
+                delete_after,
+            )?;
+            if delete_after {
+                let _ = self.drop_branch(name, true);
+            }
+            Ok(report)
+        }
+    }
+
     /// Fork an isolated SQL branch from `main` (or an existing parent branch).
     pub fn create_branch(
         &self,
@@ -353,13 +455,46 @@ impl SqlBranchSandboxManager {
             return Ok(arc);
         };
 
-        let entry = build_branch_entry_from_storage(
-            source_amorphic,
-            clean,
-            parent,
-            energy_budget_uj,
-            guardrails_strict,
-        )?;
+        let cur_gen = source_amorphic.current_generation();
+        let shared_base = if let Some(gen_key) = cur_gen
+            && let Ok(guard) = self.cached_main_base.lock()
+            && let Some((cached_gen, ref cached_arc)) = *guard
+            && cached_gen == gen_key
+        {
+            Some(cached_arc.clone())
+        } else {
+            None
+        };
+
+        let entry = match shared_base {
+            Some(base_tables) => SqlBranchEntry {
+                name: clean.to_string(),
+                parent: parent.to_string(),
+                created_at_ms: now_ms(),
+                energy_budget_uj,
+                energy_spent_uj: Arc::new(AtomicU64::new(0)),
+                guardrails_strict,
+                base_tables,
+                materialized_tables: Mutex::new(HashSet::new()),
+                ledger_fork_seed: Mutex::new(None),
+                executor: OnceLock::new(),
+            },
+            None => {
+                let built = build_branch_entry_from_storage(
+                    source_amorphic,
+                    clean,
+                    parent,
+                    energy_budget_uj,
+                    guardrails_strict,
+                )?;
+                if let Some(gen_key) = cur_gen
+                    && let Ok(mut guard) = self.cached_main_base.lock()
+                {
+                    *guard = Some((gen_key, built.base_tables.clone()));
+                }
+                built
+            }
+        };
         let mut wmap = self
             .branches
             .write()
@@ -1195,8 +1330,9 @@ fn build_branch_entry_from_storage(
         energy_budget_uj,
         energy_spent_uj: Arc::new(AtomicU64::new(0)),
         guardrails_strict,
-        base_tables,
+        base_tables: Arc::new(base_tables),
         materialized_tables: Mutex::new(HashSet::new()),
+        ledger_fork_seed: Mutex::new(None),
         executor: OnceLock::new(),
     })
 }
@@ -1215,7 +1351,7 @@ fn build_branch_entry_from_parent_branch(
         .map(|g| g.clone())
         .unwrap_or_default();
 
-    for (table, pbase) in &parent_entry.base_tables {
+    for (table, pbase) in parent_entry.base_tables.iter() {
         if !parent_mat.contains(table) {
             base_tables.insert(table.clone(), pbase.clone());
         }
@@ -1253,8 +1389,9 @@ fn build_branch_entry_from_parent_branch(
         energy_budget_uj,
         energy_spent_uj: Arc::new(AtomicU64::new(0)),
         guardrails_strict,
-        base_tables,
+        base_tables: Arc::new(base_tables),
         materialized_tables: Mutex::new(HashSet::new()),
+        ledger_fork_seed: Mutex::new(None),
         executor: OnceLock::new(),
     })
 }
@@ -1275,7 +1412,7 @@ fn materialize_all_branch_tables(entry: &SqlBranchEntry) -> Result<(), QueryErro
         .materialized_tables
         .lock()
         .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
-    for (table, base) in &entry.base_tables {
+    for (table, base) in entry.base_tables.iter() {
         if !mat.contains(table) {
             materialize_one_branch_table(entry, table, base)?;
             mat.insert(table.clone());
@@ -1324,7 +1461,7 @@ fn materialize_referenced_branch_tables(
         .materialized_tables
         .lock()
         .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
-    for (table, base) in &entry.base_tables {
+    for (table, base) in entry.base_tables.iter() {
         if mat.contains(table) {
             continue;
         }
@@ -1613,6 +1750,312 @@ fn apply_three_way_merge(
         rows_inserted,
         rows_updated,
         rows_deleted,
+        branch_deleted: delete_after,
+    })
+}
+
+fn apply_cell_granular_three_way_merge(
+    entry: &SqlBranchEntry,
+    target_exec: &SimpleQueryExecutor,
+    target_name: &str,
+    allow_conflicts: bool,
+    delete_after: bool,
+) -> Result<SqlCellMergeReport, QueryErrorResponse> {
+    let Some(branch_exec) = entry.executor.get() else {
+        return Ok(SqlCellMergeReport {
+            branch: entry.name.clone(),
+            target: target_name.to_string(),
+            tables_merged: 0,
+            rows_inserted: 0,
+            rows_updated: 0,
+            rows_deleted: 0,
+            cells_auto_merged: 0,
+            conflicts: Vec::new(),
+            branch_deleted: delete_after,
+        });
+    };
+
+    let branch_storage = branch_exec.amorphic();
+    let target_storage = target_exec.amorphic();
+    let materialized: HashSet<String> = entry
+        .materialized_tables
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
+    let mut all_tables: HashSet<String> = entry.base_tables.keys().cloned().collect();
+    for t in branch_storage.list_tables() {
+        all_tables.insert(t);
+    }
+    let mut sorted_tables: Vec<String> = all_tables.into_iter().collect();
+    sorted_tables.sort();
+
+    // Phase 1: Dry-run algebraic validation across all mutated tables BEFORE writing to `target_exec`!
+    struct PlannedTableOps {
+        table: String,
+        is_new_table: bool,
+        columns: Vec<String>,
+        col_defs: Vec<ColumnDefInfo>,
+        pk_col: Option<String>,
+        deletes: Vec<Vec<serde_json::Value>>,
+        updates: Vec<(Vec<serde_json::Value>, Vec<serde_json::Value>)>, // (old_target_row, merged_row)
+        inserts: Vec<Vec<serde_json::Value>>,
+    }
+
+    let mut planned: Vec<PlannedTableOps> = Vec::new();
+    let mut conflicts: Vec<SqlCellConflict> = Vec::new();
+    let mut cells_auto_merged = 0usize;
+
+    for table in sorted_tables {
+        if let Some(base) = entry.base_tables.get(&table) {
+            if !materialized.contains(&table) {
+                continue;
+            }
+            let base_keyed = base.keyed_rows();
+            let b_rows = snapshot_table_rows(branch_storage, &table, &base.columns);
+            let p_rows = snapshot_table_rows(target_storage, &table, &base.columns);
+            let b_map = index_rows_by_key(&b_rows, base.primary_key_idx);
+            let p_map = index_rows_by_key(&p_rows, base.primary_key_idx);
+
+            let mut all_keys: Vec<&String> = base_keyed.keys().chain(b_map.keys()).collect();
+            all_keys.sort();
+            all_keys.dedup();
+
+            let pk_col = base
+                .primary_key_idx
+                .and_then(|idx| base.columns.get(idx))
+                .cloned();
+            let mut deletes = Vec::new();
+            let mut updates = Vec::new();
+            let mut inserts = Vec::new();
+
+            for k in all_keys {
+                let base_v = base_keyed.get(k);
+                let src_v = b_map.get(k);
+                let tgt_v = p_map.get(k);
+
+                if base_v == src_v {
+                    continue;
+                }
+
+                match (base_v, src_v, tgt_v) {
+                    (None, Some(sr), None) => {
+                        inserts.push(sr.clone());
+                    }
+                    (None, Some(sr), Some(tr)) => {
+                        if sr != tr {
+                            conflicts.push(SqlCellConflict {
+                                table: table.clone(),
+                                row_key: k.clone(),
+                                column: "__pk_insert__".to_string(),
+                                base_value: serde_json::Value::Null,
+                                source_value: serde_json::Value::Array(sr.clone()),
+                                target_value: serde_json::Value::Array(tr.clone()),
+                            });
+                        }
+                    }
+                    (Some(br), None, Some(tr)) => {
+                        if tr == br {
+                            deletes.push(tr.clone());
+                        } else {
+                            conflicts.push(SqlCellConflict {
+                                table: table.clone(),
+                                row_key: k.clone(),
+                                column: "__row_delete__".to_string(),
+                                base_value: serde_json::Value::Array(br.clone()),
+                                source_value: serde_json::Value::Null,
+                                target_value: serde_json::Value::Array(tr.clone()),
+                            });
+                        }
+                    }
+                    (Some(_), None, None) => {}
+                    (Some(br), Some(sr), None) => {
+                        conflicts.push(SqlCellConflict {
+                            table: table.clone(),
+                            row_key: k.clone(),
+                            column: "__row_deleted_on_target__".to_string(),
+                            base_value: serde_json::Value::Array(br.clone()),
+                            source_value: serde_json::Value::Array(sr.clone()),
+                            target_value: serde_json::Value::Null,
+                        });
+                    }
+                    (Some(br), Some(sr), Some(tr)) => {
+                        if tr == sr {
+                            continue;
+                        }
+                        if tr == br {
+                            updates.push((tr.clone(), sr.clone()));
+                            continue;
+                        }
+                        // Both `source` and `target` modified row `k` since fork:
+                        // Perform column-by-column `(pk, col)` 3-way algebraic merge!
+                        let ncols = base.columns.len();
+                        let mut merged_row = Vec::with_capacity(ncols);
+                        let mut row_has_conflict = false;
+                        let mut src_contributed = 0usize;
+                        let mut tgt_contributed = 0usize;
+                        for ci in 0..ncols {
+                            let bv = br.get(ci).unwrap_or(&serde_json::Value::Null);
+                            let sv = sr.get(ci).unwrap_or(&serde_json::Value::Null);
+                            let tv = tr.get(ci).unwrap_or(&serde_json::Value::Null);
+                            if sv == bv {
+                                if tv != bv {
+                                    tgt_contributed += 1;
+                                }
+                                merged_row.push(tv.clone());
+                            } else if tv == bv || sv == tv {
+                                src_contributed += 1;
+                                merged_row.push(sv.clone());
+                            } else {
+                                row_has_conflict = true;
+                                let col_name = base
+                                    .columns
+                                    .get(ci)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("col_{ci}"));
+                                conflicts.push(SqlCellConflict {
+                                    table: table.clone(),
+                                    row_key: k.clone(),
+                                    column: col_name,
+                                    base_value: bv.clone(),
+                                    source_value: sv.clone(),
+                                    target_value: tv.clone(),
+                                });
+                                merged_row.push(tv.clone());
+                            }
+                        }
+                        if !row_has_conflict && merged_row != *tr {
+                            if src_contributed > 0 && tgt_contributed > 0 {
+                                cells_auto_merged += src_contributed + tgt_contributed;
+                            }
+                            updates.push((tr.clone(), merged_row));
+                        }
+                    }
+                    (None, None, _) => {}
+                }
+            }
+
+            if !deletes.is_empty() || !updates.is_empty() || !inserts.is_empty() {
+                planned.push(PlannedTableOps {
+                    table,
+                    is_new_table: false,
+                    columns: base.columns.clone(),
+                    col_defs: base.col_defs.clone(),
+                    pk_col,
+                    deletes,
+                    updates,
+                    inserts,
+                });
+            }
+        } else {
+            let cols = branch_storage.columns(&table).unwrap_or_default();
+            let col_defs = branch_storage.get_column_defs(&table).unwrap_or_default();
+            let b_rows = snapshot_table_rows(branch_storage, &table, &cols);
+            if target_storage.list_tables().iter().any(|t| t == &table) {
+                conflicts.push(SqlCellConflict {
+                    table: table.clone(),
+                    row_key: "__ddl__".to_string(),
+                    column: "__create_table__".to_string(),
+                    base_value: serde_json::Value::Null,
+                    source_value: serde_json::json!(b_rows.len()),
+                    target_value: serde_json::json!("already_exists"),
+                });
+            } else {
+                planned.push(PlannedTableOps {
+                    table,
+                    is_new_table: true,
+                    columns: cols,
+                    col_defs,
+                    pk_col: None,
+                    deletes: Vec::new(),
+                    updates: Vec::new(),
+                    inserts: b_rows,
+                });
+            }
+        }
+    }
+
+    if !conflicts.is_empty() && !allow_conflicts {
+        let summary: Vec<String> = conflicts
+            .iter()
+            .take(8)
+            .map(|c| format!("{}.{}.{}", c.table, c.row_key, c.column))
+            .collect();
+        return Err(sqlstate_err(
+            "40001",
+            format!(
+                "WorldCommit 3-way SQL cell conflict between '{}' and '{}' on {} cell(s): {}",
+                entry.name,
+                target_name,
+                conflicts.len(),
+                summary.join(", ")
+            ),
+        ));
+    }
+
+    // Phase 2: Apply validated plan atomically onto `target_exec`
+    let mut rows_inserted = 0usize;
+    let mut rows_updated = 0usize;
+    let mut rows_deleted = 0usize;
+    let tables_merged = planned.len();
+
+    for op in planned {
+        if op.is_new_table {
+            let ddl = if !op.col_defs.is_empty() {
+                render_create_table_sql(&op.table, &op.col_defs)
+            } else {
+                let c: Vec<String> = op.columns.iter().map(|n| format!("\"{n}\" TEXT")).collect();
+                format!("CREATE TABLE \"{}\" ({})", op.table, c.join(", "))
+            };
+            let _ = target_exec.execute(&QueryRequest {
+                sql: ddl,
+                ..Default::default()
+            })?;
+            seed_rows_into_executor(target_exec, &op.table, &op.columns, &op.inserts)?;
+            rows_inserted += op.inserts.len();
+            continue;
+        }
+        for del_row in &op.deletes {
+            delete_row_in_executor(
+                target_exec,
+                &op.table,
+                &op.columns,
+                op.pk_col.as_deref(),
+                del_row,
+            )?;
+            rows_deleted += 1;
+        }
+        for (old_tgt_row, merged_row) in &op.updates {
+            delete_row_in_executor(
+                target_exec,
+                &op.table,
+                &op.columns,
+                op.pk_col.as_deref(),
+                old_tgt_row,
+            )?;
+            seed_rows_into_executor(
+                target_exec,
+                &op.table,
+                &op.columns,
+                std::slice::from_ref(merged_row),
+            )?;
+            rows_updated += 1;
+        }
+        if !op.inserts.is_empty() {
+            seed_rows_into_executor(target_exec, &op.table, &op.columns, &op.inserts)?;
+            rows_inserted += op.inserts.len();
+        }
+    }
+
+    Ok(SqlCellMergeReport {
+        branch: entry.name.clone(),
+        target: target_name.to_string(),
+        tables_merged,
+        rows_inserted,
+        rows_updated,
+        rows_deleted,
+        cells_auto_merged,
+        conflicts,
         branch_deleted: delete_after,
     })
 }

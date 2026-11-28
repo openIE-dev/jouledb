@@ -102,7 +102,7 @@ async fn test_wave31_subsystem_smoke_http_mcp_migration_pitr_and_aqe_e2e() {
         serde_json::from_slice(&mcp_resp.into_body().collect().await.expect("b").to_bytes())
             .expect("json");
     let tools = mcp_json["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 59);
+    assert_eq!(tools.len(), 72);
 
     for tool_name in [
         "migrate.shadow_cutover",

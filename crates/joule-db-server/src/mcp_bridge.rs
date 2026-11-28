@@ -787,6 +787,11 @@ impl DatabaseToolHandler {
             "router.rtk_compress" => self.handle_router_rtk_compress(&request),
             "router.rerank" => self.handle_router_rerank(&request),
             "synapse.compose_super_adapter" => self.handle_compose_super_adapter_mcp(&request),
+            "world.fork" => self.handle_world_fork(&request),
+            "world.vfs_write" => self.handle_world_vfs_write(&request),
+            "world.diff" => self.handle_world_diff(&request),
+            "world.merge" => self.handle_world_merge(&request),
+            "world.undo" => self.handle_world_undo(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -1771,6 +1776,108 @@ impl DatabaseToolHandler {
                 cols.join(", "),
                 vals.join(", ")
             ),
+        )
+    }
+
+    fn handle_world_fork(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: name");
+        };
+        let parent = request
+            .arguments
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let mut sql = format!(
+            "FORK WORLD '{}' FROM '{}'",
+            name.replace('\'', "''"),
+            parent.replace('\'', "''")
+        );
+        if let Some(uj) = request
+            .arguments
+            .get("energy_budget_uj")
+            .and_then(|v| v.as_u64())
+        {
+            sql.push_str(&format!(" ENERGY BUDGET {uj}"));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_vfs_write(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: path");
+        };
+        let content = request
+            .arguments
+            .get("content")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        self.query_sql(
+            &request.id,
+            format!(
+                "WORLD WRITE FILE '{}' CONTENT '{}' ON '{}'",
+                path.replace('\'', "''"),
+                content.replace('\'', "''"),
+                world.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_diff(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(world) = request
+            .arguments
+            .get("world")
+            .or_else(|| request.arguments.get("name"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: world");
+        };
+        self.query_sql(
+            &request.id,
+            format!("DIFF WORLD '{}'", world.replace('\'', "''")),
+        )
+    }
+
+    fn handle_world_merge(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(world) = request
+            .arguments
+            .get("world")
+            .or_else(|| request.arguments.get("name"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: world");
+        };
+        let allow_conflicts = request
+            .arguments
+            .get("allow_conflicts")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mode = if allow_conflicts {
+            "ALLOW CONFLICTS"
+        } else {
+            "STRICT"
+        };
+        self.query_sql(
+            &request.id,
+            format!("MERGE WORLD '{}' {mode}", world.replace('\'', "''")),
+        )
+    }
+
+    fn handle_world_undo(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .or_else(|| request.arguments.get("name"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        self.query_sql(
+            &request.id,
+            format!("UNDO WORLD '{}'", world.replace('\'', "''")),
         )
     }
 

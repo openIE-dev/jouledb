@@ -601,6 +601,8 @@ impl AmorphicTableStorage {
         }
         if let Ok(mut dc) = self.disk_cols.write() {
             dc.remove(name);
+            self.disk_col_count
+                .store(dc.len(), std::sync::atomic::Ordering::Relaxed);
         }
         let _ = crate::disk_col_segments::DiskColumnTable::remove_table_files(&self.db_path, name);
         if std::env::var_os("JOULEDB_LAT_TRACE").is_some() {
