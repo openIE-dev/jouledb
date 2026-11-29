@@ -405,7 +405,7 @@ pub fn write_parquet_multi(
     };
     let props = WriterProperties::builder()
         .set_compression(codec)
-        .set_max_row_group_size(options.row_group_size.max(1))
+        .set_max_row_group_row_count(Some(options.row_group_size.max(1)))
         .set_key_value_metadata(Some(vec![
             KeyValue::new("sample_rate".into(), sample_rate.to_string()),
             KeyValue::new("start_ns".into(), start_ns.to_string()),

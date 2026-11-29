@@ -45,7 +45,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.24.0"
+version      = "0.25.0"
 edition      = "2024"
 rust-version = "1.94.1"
 authors      = ["David Charlot <david@joulesperbit.com>"]
@@ -220,7 +220,6 @@ uuid   = { version = "1", features = ["v4", "v5", "v7", "serde", "js"] }
 libc       = "0.2"
 libloading  = "0.8"
 sysinfo = "0.38"
-battery = "0.7"
 
 # ── Embedded systems (firmware) ────────────────────────────
 

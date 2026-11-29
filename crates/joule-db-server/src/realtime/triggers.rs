@@ -153,7 +153,6 @@ impl WasmExecutor {
     /// Create a new Wasm executor
     pub fn new() -> Result<Self, String> {
         let mut config = Config::new();
-        config.async_support(true);
         config.consume_fuel(true); // Enable fuel for execution limits
 
         let engine =

@@ -797,6 +797,8 @@ impl DatabaseToolHandler {
             "world.webdav_info" => self.handle_world_webdav_info(&request),
             "world.snapshot" => self.handle_world_snapshot(&request),
             "world.resume_snapshot" => self.handle_world_resume_snapshot(&request),
+            "world.diff_snapshots" => self.handle_world_diff_snapshots(&request),
+            "world.verify_snapshot" => self.handle_world_verify_snapshot(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -1969,6 +1971,59 @@ impl DatabaseToolHandler {
         );
         if let Some(world) = request.arguments.get("world").and_then(|v| v.as_str()) {
             sql.push_str(&format!(" IN '{}'", world.replace('\'', "''")));
+        }
+        if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_diff_snapshots(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(snap_a) = request
+            .arguments
+            .get("snapshot_a")
+            .or_else(|| request.arguments.get("a"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_a");
+        };
+        let Some(snap_b) = request
+            .arguments
+            .get("snapshot_b")
+            .or_else(|| request.arguments.get("b"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_b");
+        };
+        self.query_sql(
+            &request.id,
+            format!(
+                "WORLD DIFF SNAPSHOT '{}' '{}'",
+                snap_a.replace('\'', "''"),
+                snap_b.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_verify_snapshot(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(snapshot_id) = request
+            .arguments
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_id");
+        };
+        let replay = request
+            .arguments
+            .get("replay")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut sql = format!(
+            "WORLD VERIFY SNAPSHOT '{}'",
+            snapshot_id.replace('\'', "''")
+        );
+        if replay {
+            sql.push_str(" REPLAY");
         }
         if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
             sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));

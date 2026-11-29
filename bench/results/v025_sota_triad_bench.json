@@ -1,0 +1,75 @@
+{
+  "benchmark": "jouledb_v025_sota_triad",
+  "version": "0.25.0",
+  "timestamp_utc": "2026-11-29T17:05:33Z",
+  "platform": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "wasm_snapshot_diff_and_replay_attestation": {
+    "snapshot_a": "snap-ecd3a7e6ca0da2ac334d8c5e4e6963e7",
+    "snapshot_b": "snap-6a7aff22421eea60df14f246c66df2ac",
+    "linear_memory_bytes": 131072,
+    "added_4k_chunks": [
+      10
+    ],
+    "modified_4k_chunks": [
+      0,
+      2
+    ],
+    "changed_bytes": 63,
+    "globals_changed_count": 1,
+    "replay_attestation_blake3": "65e2216ffa94f4b5744abec8c6071982397f05d7be2738d776b84ab0c676ce28",
+    "snapshot_diff_o_changed_chunks": {
+      "runs": 200,
+      "p50_ms": 0.0422,
+      "p95_ms": 0.0503,
+      "diffs_per_sec": 22770.4,
+      "reported_j": 0.7362,
+      "mj_per_diff": 3.6809
+    },
+    "snapshot_blake3_verify": {
+      "runs": 200,
+      "p50_ms": 0.0587,
+      "p95_ms": 0.0699,
+      "verifies_per_sec": 16396.72,
+      "reported_j": 0.9638,
+      "mj_per_verify": 4.8191
+    },
+    "snapshot_dual_branch_replay_verify": {
+      "runs": 100,
+      "p50_ms": 0.5388,
+      "p95_ms": 0.6669,
+      "dual_replays_per_sec": 1806.83,
+      "reported_j": 3.7964,
+      "mj_per_dual_replay": 37.9642
+    },
+    "posix_zero_ambient_sh": {
+      "runs": 50,
+      "p50_ms": 2.5145,
+      "p95_ms": 3.2128,
+      "reported_j": 9.6584,
+      "mj_per_exec": 193.1672
+    },
+    "dual_replay_speedup_vs_single_posix_x": 4.67
+  },
+  "jcol_view_pushdown_and_packed_u32_joins": {
+    "rows": 1000000,
+    "raw_uncompressed_bytes": 112000000,
+    "jcol_disk_bytes": 17965526,
+    "compression_ratio_x": 6.234,
+    "jfl2_segments_verified": 4,
+    "copy_ingest_rows_per_sec": 536054.1,
+    "copy_ingest_reported_j": 161.3017,
+    "q15_double_view_join_p50_ms": 0.1587,
+    "q15_double_view_join_p95_ms": 0.2411,
+    "q15_30_runs_reported_j": 0.4071,
+    "packed_u32_sparse_join_p50_ms": 60.6223,
+    "packed_u32_sparse_join_p95_ms": 79.644,
+    "packed_u32_million_rows_per_sec": 16.5,
+    "packed_u32_30_runs_reported_j": 195.686
+  }
+}

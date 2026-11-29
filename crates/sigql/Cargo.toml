@@ -59,8 +59,8 @@ bytemuck = { workspace = true }
 # File I/O
 hound = { version = "3.5", optional = true }  # WAV files
 csv = { version = "1.4", optional = true }     # CSV files
-parquet = { version = "58", optional = true, default-features = false, features = ["arrow", "snap", "zstd", "flate2", "flate2-rust_backened"] }
-arrow = { version = "58", optional = true, default-features = false }
+parquet = { version = "60", optional = true, default-features = false, features = ["arrow", "snap", "zstd", "flate2-zlib-rs"] }
+arrow = { version = "60", optional = true, default-features = false }
 
 # WASM support
 wasm-bindgen = { workspace = true, optional = true }

@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.24.0
+ * @openie/jouledb v0.25.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.24.0";
+export const VERSION = "0.25.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -192,6 +192,24 @@ export class JouleDBClient {
         entrypoint: options.entrypoint ?? null,
         args: options.args ?? [],
         timeout_ms: options.timeoutMs ?? 15000,
+      }
+    );
+  }
+
+  /** Compute O(changed_4k_chunks) structural diff across two content-addressed Wasm snapshots. */
+  async diffWorldSnapshots(snapshotA, snapshotB) {
+    const qs = `a=${encodeURIComponent(snapshotA)}&b=${encodeURIComponent(snapshotB)}`;
+    return this._request("GET", `/api/v1/worlds/snapshots/diff?${qs}`);
+  }
+
+  /** Cryptographically verify BLAKE3 chunk integrity and optional deterministic replay equivalence. */
+  async verifyWorldSnapshot(snapshotId, options = {}) {
+    return this._request(
+      "POST",
+      `/api/v1/worlds/snapshots/${encodeURIComponent(snapshotId)}/verify`,
+      {
+        replay: options.replay ?? false,
+        entrypoint: options.entrypoint ?? null,
       }
     );
   }

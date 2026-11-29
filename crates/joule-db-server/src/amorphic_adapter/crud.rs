@@ -54,6 +54,129 @@ impl DeferredBatchSync {
         }
         Ok(())
     }
+
+    /// Leader-Direct / Follower-Async group-commit wait: at most 1 wave leader runs `fdatasync`
+    /// in-place (`0 ns` cross-thread handoff at `c=1..16`), while all concurrent followers yield
+    /// non-blockingly via `Poll::Pending` (`0` `block_in_place` across all `N - 1` followers).
+    pub async fn wait_durable_async(self) -> QueryResult<()> {
+        let (Some(g), Some(lsn)) = (self.sync, self.lsn) else {
+            return Ok(());
+        };
+        let res = std::future::poll_fn(|cx| {
+            if let Some(done) = g.poll_durable_fast(lsn) {
+                return std::task::Poll::Ready(done);
+            }
+            if let Some(permit) = g.try_claim_leader() {
+                return std::task::Poll::Ready(tokio::task::block_in_place(|| permit.run(lsn)));
+            }
+            g.register_async_follower(lsn, cx.waker().clone());
+            if let Some(done) = g.poll_durable_fast(lsn) {
+                return std::task::Poll::Ready(done);
+            }
+            if let Some(permit) = g.try_claim_leader() {
+                return std::task::Poll::Ready(tokio::task::block_in_place(|| permit.run(lsn)));
+            }
+            std::task::Poll::Pending
+        })
+        .await;
+        if let Err(e) = res {
+            tracing::error!("commit durability: {e}");
+            SYNC_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Err(QueryError::ExecutionError(format!(
+                "commit not durable: {e}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum PendingEqRowOp {
+    Push(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
+    UpsertSameKey(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
+    Remove(u32, i64, RecordId),
+}
+
+/// Staged 64-shard `eq_agg_shards` / `eq_row_shards` cache mutations that can be applied
+/// outside `MvccStore::commit_lock` after `store.write_ram_only()` is dropped.
+#[derive(Default)]
+pub struct PendingEqShardBatch {
+    cur_epoch: u64,
+    pending_agg: Vec<(u32, String, i64, i64, Option<AmorphicValue>)>,
+    pending_row: Vec<PendingEqRowOp>,
+    invalidate_row_specs: Vec<(String, u32)>,
+    has_pending_holo: bool,
+}
+
+impl PendingEqShardBatch {
+    pub fn apply(self, storage: &AmorphicTableStorage) {
+        let cur_epoch = self.cur_epoch;
+        for (spec_id, agg_c, eq_k, d_row, val) in self.pending_agg {
+            let mut sh_guard = storage.eq_agg_shards[eq_row_shard_idx(eq_k)]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(b) = sh_guard.get_mut(&(spec_id, eq_k))
+                && b.epoch == cur_epoch
+                && b.exact
+            {
+                b.row_cnt = (b.row_cnt as i64 + d_row) as u64;
+                if agg_c.is_empty() {
+                    b.val_cnt = b.row_cnt;
+                } else {
+                    match val {
+                        None | Some(AmorphicValue::Null) => {}
+                        Some(AmorphicValue::Int(v)) => {
+                            b.val_cnt = (b.val_cnt as i64 + d_row) as u64;
+                            b.isum += (d_row as i128) * (v as i128);
+                        }
+                        _ => {
+                            b.exact = false;
+                        }
+                    }
+                }
+            }
+        }
+        for rop in self.pending_row {
+            match rop {
+                PendingEqRowOp::Push(sid, ek, rid, vals) => {
+                    let mut sh_guard = storage.eq_row_shards[eq_row_shard_idx(ek)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    sh_guard.entry((sid, ek)).or_default().push((rid, vals));
+                }
+                PendingEqRowOp::UpsertSameKey(sid, ok, rid, new_vals) => {
+                    let mut sh_guard = storage.eq_row_shards[eq_row_shard_idx(ok)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entries = sh_guard.entry((sid, ok)).or_default();
+                    if let Some(slot) = entries.iter_mut().find(|(r, _)| *r == rid) {
+                        slot.1 = new_vals;
+                    } else {
+                        entries.push((rid, new_vals));
+                    }
+                }
+                PendingEqRowOp::Remove(sid, ok, rid) => {
+                    let mut sh_guard = storage.eq_row_shards[eq_row_shard_idx(ok)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(entries) = sh_guard.get_mut(&(sid, ok)) {
+                        entries.retain(|(r, _)| *r != rid);
+                    }
+                }
+            }
+        }
+        if !self.invalidate_row_specs.is_empty()
+            && let Ok(mut reg) = storage.eq_row_meta.write()
+        {
+            for (tbl, sid) in self.invalidate_row_specs {
+                if let Some(list) = reg.by_table.get_mut(&tbl) {
+                    list.retain(|s| s.spec_id != sid);
+                }
+            }
+        }
+        if self.has_pending_holo {
+            storage.store.mark_pending();
+        }
+    }
 }
 
 impl AmorphicTableStorage {
@@ -403,11 +526,25 @@ impl AmorphicTableStorage {
         &self,
         prepared: PreparedAtomicBatch,
     ) -> QueryResult<DeferredBatchSync> {
+        let (sync, pending_shards) = self.commit_prepared_batch_split(prepared)?;
+        pending_shards.apply(self);
+        Ok(sync)
+    }
+
+    /// Split variant of [`Self::commit_prepared_batch`] returning [`PendingEqShardBatch`] so
+    /// `MvccTableStorage` can release `MvccStore::commit_lock` BEFORE updating 64-way sharded caches.
+    pub fn commit_prepared_batch_split(
+        &self,
+        prepared: PreparedAtomicBatch,
+    ) -> QueryResult<(DeferredBatchSync, PendingEqShardBatch)> {
         if prepared.wal_pages.is_empty() && prepared.ram_ops.is_empty() {
-            return Ok(DeferredBatchSync {
-                sync: None,
-                lsn: None,
-            });
+            return Ok((
+                DeferredBatchSync {
+                    sync: None,
+                    lsn: None,
+                },
+                PendingEqShardBatch::default(),
+            ));
         }
 
         // Write + flush single-buffer atomic WAL transaction under `wal` mutex ONLY
@@ -443,12 +580,6 @@ impl AmorphicTableStorage {
         } else {
             None
         };
-
-        enum PendingEqRowOp {
-            Push(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
-            UpsertSameKey(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
-            Remove(u32, i64, RecordId),
-        }
 
         let mut pending_agg: Vec<(u32, String, i64, i64, Option<AmorphicValue>)> = Vec::new();
         let mut pending_row: Vec<PendingEqRowOp> = Vec::new();
@@ -679,82 +810,24 @@ impl AmorphicTableStorage {
             }
         }
         let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
-        // Release meta guards and global `AmorphicStore` write lock BEFORE updating 64-way sharded caches!
+        // Release meta guards and global `AmorphicStore` write lock immediately!
         drop(agg_meta_guard);
         drop(row_meta_guard);
         drop(guard);
 
-        for (spec_id, agg_c, eq_k, d_row, val) in pending_agg {
-            let mut sh_guard = self.eq_agg_shards[eq_row_shard_idx(eq_k)]
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(b) = sh_guard.get_mut(&(spec_id, eq_k))
-                && b.epoch == cur_epoch
-                && b.exact
-            {
-                b.row_cnt = (b.row_cnt as i64 + d_row) as u64;
-                if agg_c.is_empty() {
-                    b.val_cnt = b.row_cnt;
-                } else {
-                    match val {
-                        None | Some(AmorphicValue::Null) => {}
-                        Some(AmorphicValue::Int(v)) => {
-                            b.val_cnt = (b.val_cnt as i64 + d_row) as u64;
-                            b.isum += (d_row as i128) * (v as i128);
-                        }
-                        _ => {
-                            b.exact = false;
-                        }
-                    }
-                }
-            }
-        }
-        for rop in pending_row {
-            match rop {
-                PendingEqRowOp::Push(sid, ek, rid, vals) => {
-                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ek)]
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner());
-                    sh_guard.entry((sid, ek)).or_default().push((rid, vals));
-                }
-                PendingEqRowOp::UpsertSameKey(sid, ok, rid, new_vals) => {
-                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ok)]
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner());
-                    let entries = sh_guard.entry((sid, ok)).or_default();
-                    if let Some(slot) = entries.iter_mut().find(|(r, _)| *r == rid) {
-                        slot.1 = new_vals;
-                    } else {
-                        entries.push((rid, new_vals));
-                    }
-                }
-                PendingEqRowOp::Remove(sid, ok, rid) => {
-                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ok)]
-                        .write()
-                        .unwrap_or_else(|p| p.into_inner());
-                    if let Some(entries) = sh_guard.get_mut(&(sid, ok)) {
-                        entries.retain(|(r, _)| *r != rid);
-                    }
-                }
-            }
-        }
-        if !invalidate_row_specs.is_empty()
-            && let Ok(mut reg) = self.eq_row_meta.write()
-        {
-            for (tbl, sid) in invalidate_row_specs {
-                if let Some(list) = reg.by_table.get_mut(&tbl) {
-                    list.retain(|s| s.spec_id != sid);
-                }
-            }
-        }
-
-        if has_pending_holo {
-            self.store.mark_pending();
-        }
-        Ok(DeferredBatchSync {
-            sync: sync_arc,
-            lsn: Some(commit_lsn),
-        })
+        Ok((
+            DeferredBatchSync {
+                sync: sync_arc,
+                lsn: Some(commit_lsn),
+            },
+            PendingEqShardBatch {
+                cur_epoch,
+                pending_agg,
+                pending_row,
+                invalidate_row_specs,
+                has_pending_holo,
+            },
+        ))
     }
 
     /// Execute an entire batch of inserts, updates, and deletes atomically while keeping

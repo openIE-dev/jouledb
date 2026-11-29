@@ -243,18 +243,76 @@ impl EnergyMonitor {
         (handle, join)
     }
 
-    /// Read battery info via the cross-platform battery crate.
+    /// Read battery percentage and charging status directly from Linux sysfs (`/sys/class/power_supply/BAT*`)
+    /// or cached macOS `pmset` telemetry (`0` `unsafe`, zero unmaintained `battery`/`nix@0.19` crates).
     fn read_battery_info(&self) -> (Option<f64>, bool) {
-        if let Ok(manager) = battery::Manager::new() {
-            if let Ok(mut batteries) = manager.batteries() {
-                if let Some(Ok(batt)) = batteries.next() {
-                    let percent = batt.state_of_charge().value as f64 * 100.0;
-                    let charging = matches!(batt.state(), battery::State::Charging);
-                    return (Some(percent), charging);
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    let Some(s) = name.to_str() else {
+                        continue;
+                    };
+                    if !s.starts_with("BAT") && !s.eq_ignore_ascii_case("battery") {
+                        continue;
+                    }
+                    let dir = entry.path();
+                    let cap = std::fs::read_to_string(dir.join("capacity"))
+                        .ok()
+                        .and_then(|v| v.trim().parse::<f64>().ok())
+                        .map(|v| v.clamp(0.0, 100.0));
+                    let charging = std::fs::read_to_string(dir.join("status"))
+                        .ok()
+                        .is_some_and(|st| st.trim().eq_ignore_ascii_case("charging"));
+                    if cap.is_some() {
+                        return (cap, charging);
+                    }
                 }
             }
+            (None, false)
         }
-        (None, false)
+        #[cfg(target_os = "macos")]
+        {
+            use std::sync::{Mutex, OnceLock};
+            use std::time::{Duration, Instant};
+            static CACHE: OnceLock<Mutex<Option<(Instant, (Option<f64>, bool))>>> = OnceLock::new();
+            let lock = CACHE.get_or_init(|| Mutex::new(None));
+            if let Ok(guard) = lock.lock()
+                && let Some((ts, cached)) = *guard
+                && ts.elapsed() < Duration::from_secs(30)
+            {
+                return cached;
+            }
+            let parsed = std::process::Command::new("pmset")
+                .args(["-g", "batt"])
+                .output()
+                .ok()
+                .and_then(|out| String::from_utf8(out.stdout).ok())
+                .map(|txt| {
+                    let mut pct = None;
+                    for tok in txt.split_whitespace() {
+                        if let Some(num_s) = tok.strip_suffix("%;")
+                            && let Ok(v) = num_s.parse::<f64>()
+                        {
+                            pct = Some(v.clamp(0.0, 100.0));
+                            break;
+                        }
+                    }
+                    let lower = txt.to_ascii_lowercase();
+                    let charging = lower.contains("; charging;") || lower.contains("ac attached");
+                    (pct, charging)
+                })
+                .unwrap_or((None, false));
+            if let Ok(mut guard) = lock.lock() {
+                *guard = Some((Instant::now(), parsed));
+            }
+            parsed
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            (None, false)
+        }
     }
 }
 

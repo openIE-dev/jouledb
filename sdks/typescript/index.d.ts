@@ -109,6 +109,14 @@ export declare class JouleDBClient {
     snapshotId: string,
     options?: { entrypoint?: string | null; args?: string[]; timeoutMs?: number }
   ): Promise<Record<string, unknown>>;
+  diffWorldSnapshots(
+    snapshotA: string,
+    snapshotB: string
+  ): Promise<Record<string, unknown>>;
+  verifyWorldSnapshot(
+    snapshotId: string,
+    options?: { replay?: boolean; entrypoint?: string | null }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

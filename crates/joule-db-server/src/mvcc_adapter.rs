@@ -820,6 +820,14 @@ impl MvccTableStorage {
     /// 3. Records newly assigned `amorphic_id`s on inserted MVCC records and in `table_id_map`,
     ///    publishes `commit_ts`, drops `commit_lock`, and waits on shared `GroupSync` `fsync`.
     pub fn commit_transaction(&self, session_id: &str) -> QueryResult<()> {
+        let sync_handle = self.commit_transaction_deferred(session_id)?;
+        sync_handle.wait_durable()
+    }
+
+    /// Pure-RAM SSI validate + WAL buffer append + sharded index apply (`~2 µs`), returning
+    /// [`DeferredBatchSync`] so async `pgwire` callers can `.await` `wait_durable_async()`
+    /// without blocking any Tokio worker thread!
+    pub fn commit_transaction_deferred(&self, session_id: &str) -> QueryResult<DeferredBatchSync> {
         let session_mutex = {
             let shard = &self.session_shards[session_shard_idx(session_id)];
             let mut sessions = crate::lock_util::mutex_lock(shard);
@@ -841,7 +849,10 @@ impl MvccTableStorage {
         if tx.write_set().is_empty() {
             tx.commit()
                 .map_err(|e| QueryError::ExecutionError(format!("MVCC commit failed: {}", e)))?;
-            return Ok(());
+            return Ok(DeferredBatchSync {
+                sync: None,
+                lsn: None,
+            });
         }
 
         // Pre-decode MVCC records and diff changed columns BEFORE acquiring `MvccStore.commit_lock`
@@ -966,13 +977,15 @@ impl MvccTableStorage {
         }
 
         let mut pending_sync: Option<DeferredBatchSync> = None;
+        let mut pending_eq_shards: Option<crate::amorphic_adapter::PendingEqShardBatch> = None;
 
         let commit_res = tx.commit_with_hook(|_write_set| {
-            let sync_handle = self
+            let (sync_handle, eq_shards) = self
                 .amorphic
-                .commit_prepared_batch(prepared)
+                .commit_prepared_batch_split(prepared)
                 .map_err(|e| format!("WAL batch error: {e}"))?;
             pending_sync = Some(sync_handle);
+            pending_eq_shards = Some(eq_shards);
 
             if !deleted_tracking.is_empty() {
                 let mut del = crate::lock_util::write_lock(&self.mvcc_deleted_ids);
@@ -990,28 +1003,6 @@ impl MvccTableStorage {
                 self.has_any_deleted.store(true, Ordering::Release);
             }
 
-            if !updated_col_tracking.is_empty() {
-                let need_new_col = {
-                    let cols = crate::lock_util::read_lock(&self.mvcc_updated_cols);
-                    updated_col_tracking
-                        .iter()
-                        .any(|(tbl, col, _)| !cols.contains(&(tbl.clone(), col.clone())))
-                };
-                if need_new_col {
-                    let mut cols = crate::lock_util::write_lock(&self.mvcc_updated_cols);
-                    for (tbl, col, _) in &updated_col_tracking {
-                        cols.insert((tbl.clone(), col.clone()));
-                    }
-                }
-                for (tbl, col, mid) in updated_col_tracking {
-                    let mut sh = crate::lock_util::mutex_lock(
-                        &self.mvcc_col_updated_shards[record_id_shard_idx(mid)],
-                    );
-                    sh.entry((tbl, col)).or_default().insert(mid);
-                }
-                self.has_any_col_updated.store(true, Ordering::Release);
-            }
-
             Ok(pre_rewritten)
         });
 
@@ -1027,12 +1018,38 @@ impl MvccTableStorage {
             return Err(QueryError::ExecutionError(format!("MVCC commit failed: {}", e)));
         }
 
-        // Wait for GroupSync fsync outside `commit_lock` so concurrent committers coalesce!
-        if let Some(sync_handle) = pending_sync {
-            sync_handle.wait_durable()?;
+        // Apply 64-shard `eq_agg_shards` / `eq_row_shards` and `mvcc_col_updated_shards`
+        // completely OUTSIDE `MvccStore::commit_lock`!
+        if let Some(eq_shards) = pending_eq_shards {
+            eq_shards.apply(&self.amorphic);
         }
 
-        Ok(())
+        if !updated_col_tracking.is_empty() {
+            let need_new_col = {
+                let cols = crate::lock_util::read_lock(&self.mvcc_updated_cols);
+                updated_col_tracking
+                    .iter()
+                    .any(|(tbl, col, _)| !cols.contains(&(tbl.clone(), col.clone())))
+            };
+            if need_new_col {
+                let mut cols = crate::lock_util::write_lock(&self.mvcc_updated_cols);
+                for (tbl, col, _) in &updated_col_tracking {
+                    cols.insert((tbl.clone(), col.clone()));
+                }
+            }
+            for (tbl, col, mid) in updated_col_tracking {
+                let mut sh = crate::lock_util::mutex_lock(
+                    &self.mvcc_col_updated_shards[record_id_shard_idx(mid)],
+                );
+                sh.entry((tbl, col)).or_default().insert(mid);
+            }
+            self.has_any_col_updated.store(true, Ordering::Release);
+        }
+
+        Ok(pending_sync.unwrap_or(DeferredBatchSync {
+            sync: None,
+            lsn: None,
+        }))
     }
 
     /// Rollback a transaction, discarding all buffered writes.

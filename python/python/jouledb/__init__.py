@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.24.0"
+__version__ = "0.25.0"
 
 
 class JouleDBError(RuntimeError):
@@ -884,6 +884,26 @@ class Connection:
                 "args": args or [],
                 "timeout_ms": timeout_ms,
             },
+        )
+
+    def diff_world_snapshots(self, snapshot_a: str, snapshot_b: str) -> Dict[str, Any]:
+        """Compute O(changed_4k_chunks) structural diff across two content-addressed Wasm snapshots."""
+        import urllib.parse
+
+        qs = urllib.parse.urlencode({"a": snapshot_a, "b": snapshot_b})
+        return self._json_request("GET", f"/api/v1/worlds/snapshots/diff?{qs}")
+
+    def verify_world_snapshot(
+        self,
+        snapshot_id: str,
+        replay: bool = False,
+        entrypoint: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Cryptographically verify BLAKE3 chunk integrity and optional deterministic replay equivalence."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/snapshots/{snapshot_id}/verify",
+            {"replay": replay, "entrypoint": entrypoint},
         )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use

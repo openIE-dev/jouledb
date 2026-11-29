@@ -1341,6 +1341,14 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.resume_snapshot",
             "Resume a content-addressed Wasm agent snapshot on its original or forked WorldCommit branch in <0.2ms",
         ),
+        (
+            "world.diff_snapshots",
+            "Compute an O(changed_4k_chunks) structural diff across two Wasm snapshots (linear-memory pages, globals, VFS/commit lineage)",
+        ),
+        (
+            "world.verify_snapshot",
+            "Cryptographically verify BLAKE3 4 KiB chunk integrity and optional dual-branch deterministic replay equivalence of a Wasm snapshot",
+        ),
     ] {
         tools.push(plain_tool(
             name,

@@ -942,7 +942,7 @@ where
                     let res = match cached {
                         Some(r) => r,
                         None if portal_params.is_empty() => {
-                            run_statement(&raw_sql, &executor, &mut conn_state, timeout)
+                            run_statement_async(&raw_sql, &executor, &mut conn_state, timeout).await
                         }
                         None => run_statement_with_args_owned(
                             &raw_sql,
@@ -1872,8 +1872,56 @@ async fn execute_and_write<W: AsyncWriteExt + Unpin>(
     query_timeout_ms: Option<u64>,
 ) -> Result<(), PgWireError> {
     stats.queries_executed.fetch_add(1, Ordering::Relaxed);
-    let res = run_statement(sql, executor, conn_state, query_timeout_ms);
+    let res = run_statement_async(sql, executor, conn_state, query_timeout_ms).await;
     write_statement_result(sql, res, writer, stats, conn_state, true, &[], None).await
+}
+
+async fn run_statement_async(
+    sql: &str,
+    executor: &Arc<dyn QueryExecutor>,
+    conn_state: &mut ConnectionState,
+    query_timeout_ms: Option<u64>,
+) -> Result<QueryResponse, QueryErrorResponse> {
+    let lead = sql.trim_start().as_bytes();
+    let is_commit_lead = lead.len() >= 6 && lead[..6].eq_ignore_ascii_case(b"COMMIT")
+        || (lead.len() >= 3
+            && lead[..3].eq_ignore_ascii_case(b"END")
+            && lead
+                .get(3)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'));
+    if is_commit_lead
+        && conn_state.session_id.is_some()
+        && conn_state.active_branch.is_none()
+        && !conn_state.has_custom_guardrails
+        && !contains_ascii_ci(lead, b"jouledb.")
+    {
+        crate::query::check_write_permission(&conn_state.user_id, &conn_state.roles, sql)?;
+        let request = QueryRequest {
+            sql: sql.to_string(),
+            params: HashMap::new(),
+            args: Vec::new(),
+            explain: false,
+            limit: None,
+            session_id: conn_state.session_id.clone(),
+            query_timeout_ms,
+            branch_id: None,
+            tenant_id: None,
+        };
+        if let Some(prep_res) = executor.try_commit_wire_deferred(&request) {
+            conn_state.session_id = None;
+            return match prep_res {
+                Ok((resp, sync_handle)) => match sync_handle.wait_durable_async().await {
+                    Ok(()) => {
+                        conn_state.update_transaction_status(sql);
+                        Ok(resp)
+                    }
+                    Err(e) => Err(QueryErrorResponse::execution_error(&e.to_string())),
+                },
+                Err(err) => Err(err),
+            };
+        }
+    }
+    run_statement(sql, executor, conn_state, query_timeout_ms)
 }
 
 /// `SHOW <setting>` for the session settings drivers read on connect

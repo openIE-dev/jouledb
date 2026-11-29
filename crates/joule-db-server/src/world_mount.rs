@@ -12,7 +12,7 @@ use crate::world_commit::{WorldHttpState, WorldRuntime};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get, post},
@@ -2198,8 +2198,88 @@ struct ResumeWorldSnapshotHttpReq {
     timeout_ms: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct DiffSnapshotsHttpQuery {
+    a: String,
+    b: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct VerifySnapshotHttpReq {
+    #[serde(default)]
+    replay: bool,
+    #[serde(default)]
+    entrypoint: Option<String>,
+}
+
 pub fn world_mount_router(state: WorldHttpState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/worlds/snapshots/diff",
+            get(
+                |State(st): State<WorldHttpState>,
+                 Query(q): Query<DiffSnapshotsHttpQuery>| async move {
+                    match st.world_rt.diff_wasm_snapshots(&q.a, &q.b) {
+                        Ok(diff) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "diff": diff })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": e.code,
+                                "error": e.message,
+                            })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/snapshots/{snapshot_id}/verify",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(snapshot_id): Path<String>,
+                 body: Option<Json<VerifySnapshotHttpReq>>| async move {
+                    let req = body.map(|Json(r)| r).unwrap_or_default();
+                    let rt = st.world_rt.clone();
+                    let ex = st.executor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        rt.verify_wasm_snapshot(
+                            Some(&*ex),
+                            &snapshot_id,
+                            req.replay,
+                            req.entrypoint,
+                        )
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
+                    match res {
+                        Ok(verification) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "verification": verification,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": e.code,
+                                "error": e.message,
+                            })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
         .route(
             "/api/v1/worlds/{world}/snapshots",
             get(

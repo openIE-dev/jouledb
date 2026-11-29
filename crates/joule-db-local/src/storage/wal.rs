@@ -393,12 +393,29 @@ pub struct GroupSync {
     file: File,
     wal_flusher: Option<std::sync::Arc<std::sync::Mutex<WalManager>>>,
     committed: std::sync::Arc<AtomicU64>,
-    /// highest LSN known durable
+    /// highest LSN known durable (mutex serializes hardware fsyncs)
     synced: std::sync::Mutex<u64>,
+    /// lock-free mirror of `*synced` for 1ns fast-path checks
+    synced_atomic: AtomicU64,
     fsyncs: AtomicU64,
     failed: std::sync::atomic::AtomicBool,
     /// fault injection (tests): the next fsync reports an I/O error
     inject: std::sync::atomic::AtomicBool,
+    /// non-blocking Tokio `Waker` list for followers waiting behind an active leader `fdatasync`
+    async_waiters: std::sync::Mutex<Vec<(u64, std::task::Waker)>>,
+}
+
+/// Exclusive wave-leader permit returned by [`GroupSync::try_claim_leader`].
+pub struct LeaderSyncPermit<'a> {
+    gs: &'a GroupSync,
+    guard: std::sync::MutexGuard<'a, u64>,
+}
+
+impl LeaderSyncPermit<'_> {
+    /// Flush and `fdatasync` `lsn` plus all followers queued during the hardware sync wave.
+    pub fn run(self, lsn: u64) -> Result<(), StorageError> {
+        self.gs.sync_with_leader_guard(self.guard, lsn)
+    }
 }
 
 impl std::fmt::Debug for GroupSync {
@@ -430,6 +447,89 @@ impl GroupSync {
         self.committed.load(Ordering::Acquire)
     }
 
+    fn wake_waiters(&self, done_lsn: u64, is_failed: bool) {
+        let mut to_wake = Vec::new();
+        {
+            let mut ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
+            let mut i = 0;
+            while i < ws.len() {
+                if is_failed || ws[i].0 <= done_lsn {
+                    let (_, w) = ws.swap_remove(i);
+                    to_wake.push(w);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        for w in to_wake {
+            w.wake();
+        }
+    }
+
+    fn sync_with_leader_guard(
+        &self,
+        mut synced: std::sync::MutexGuard<'_, u64>,
+        min_lsn: u64,
+    ) -> Result<(), StorageError> {
+        loop {
+            if self.failed.load(Ordering::Acquire) {
+                self.wake_waiters(0, true);
+                return Err(StorageError::Backend("WAL fsync failed earlier".into()));
+            }
+            let max_waiter = {
+                let ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
+                ws.iter().map(|&(l, _)| l).max().unwrap_or(0)
+            };
+            let needed = min_lsn.max(max_waiter);
+            if *synced >= needed {
+                let all_satisfied = {
+                    let ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
+                    ws.iter().all(|&(l, _)| l <= *synced)
+                };
+                if all_satisfied {
+                    self.wake_waiters(*synced, false);
+                    return Ok(());
+                }
+                continue;
+            }
+            // Flush buffered WAL frames for the entire waiting wave in one `write()` syscall
+            // and drop `WalManager` mutex BEFORE `sync_file` so new txns append concurrently!
+            let target = if let Some(ref wf) = self.wal_flusher {
+                let mut wg = wf.lock().unwrap_or_else(|p| p.into_inner());
+                if let Err(e) = wg.flush_buffer() {
+                    drop(wg);
+                    self.failed.store(true, Ordering::Release);
+                    self.wake_waiters(0, true);
+                    return Err(e);
+                }
+                let t = self.committed.load(Ordering::Acquire).max(needed);
+                drop(wg);
+                t
+            } else {
+                self.committed.load(Ordering::Acquire).max(needed)
+            };
+            let r = sync_file(&self.file);
+            let r = if self.inject.swap(false, Ordering::AcqRel) {
+                Err(std::io::Error::other("injected fsync failure"))
+            } else {
+                r
+            };
+            self.fsyncs.fetch_add(1, Ordering::Relaxed);
+            match r {
+                Ok(()) => {
+                    *synced = target;
+                    self.synced_atomic.store(target, Ordering::Release);
+                    self.wake_waiters(target, false);
+                }
+                Err(e) => {
+                    self.failed.store(true, Ordering::Release);
+                    self.wake_waiters(0, true);
+                    return Err(StorageError::Backend(format!("WAL fsync error: {e}")));
+                }
+            }
+        }
+    }
+
     /// Block until `lsn` is on stable storage. Err if an fsync failed (the
     /// failure is sticky: later commits report it too, like PostgreSQL's
     /// fsync PANIC, so nothing is acknowledged as durable that may not be).
@@ -437,49 +537,47 @@ impl GroupSync {
         if self.failed.load(Ordering::Acquire) {
             return Err(StorageError::Backend("WAL fsync failed earlier".into()));
         }
-        let mut synced = self.synced.lock().unwrap_or_else(|p| p.into_inner());
-        // re-check under the lock: a waiter queued behind a failed fsync must
-        // not be acknowledged by a later "successful" one (dirty pages may
-        // have been dropped by the kernel)
-        if self.failed.load(Ordering::Acquire) {
-            return Err(StorageError::Backend("WAL fsync failed earlier".into()));
-        }
-        if *synced >= lsn {
+        if self.synced_atomic.load(Ordering::Acquire) >= lsn {
             return Ok(());
         }
-        // Flush any buffered WAL frames for the entire waiting group in a single `write()` syscall
-        // and immediately release the `WalManager` mutex BEFORE `sync_file` so new transactions
-        // can continue appending into RAM while `fdatasync` runs on hardware!
-        let target = if let Some(ref wf) = self.wal_flusher {
-            let mut wg = wf.lock().unwrap_or_else(|p| p.into_inner());
-            if let Err(e) = wg.flush_buffer() {
-                drop(wg);
-                self.failed.store(true, Ordering::Release);
-                return Err(e);
-            }
-            let t = self.committed.load(Ordering::Acquire).max(lsn);
-            drop(wg);
-            t
-        } else {
-            self.committed.load(Ordering::Acquire).max(lsn)
-        };
-        let r = sync_file(&self.file);
-        let r = if self.inject.swap(false, Ordering::AcqRel) {
-            Err(std::io::Error::other("injected fsync failure"))
-        } else {
-            r
-        };
-        self.fsyncs.fetch_add(1, Ordering::Relaxed);
-        match r {
-            Ok(()) => {
-                *synced = target;
-                Ok(())
-            }
-            Err(e) => {
-                self.failed.store(true, Ordering::Release);
-                Err(StorageError::Backend(format!("WAL fsync error: {e}")))
+        let synced = self.synced.lock().unwrap_or_else(|p| p.into_inner());
+        self.sync_with_leader_guard(synced, lsn)
+    }
+
+    /// Lock-free check returning `Some(Ok(()))` if `lsn` is already durable or `Some(Err)` if failed.
+    #[inline]
+    pub fn poll_durable_fast(&self, lsn: u64) -> Option<Result<(), StorageError>> {
+        if self.failed.load(Ordering::Acquire) {
+            return Some(Err(StorageError::Backend("WAL fsync failed earlier".into())));
+        }
+        if self.synced_atomic.load(Ordering::Acquire) >= lsn {
+            return Some(Ok(()));
+        }
+        None
+    }
+
+    /// Attempt to claim the exclusive wave-leader lock without blocking (`None` when an `fdatasync` is active).
+    #[inline]
+    pub fn try_claim_leader(&self) -> Option<LeaderSyncPermit<'_>> {
+        match self.synced.try_lock() {
+            Ok(guard) => Some(LeaderSyncPermit { gs: self, guard }),
+            Err(std::sync::TryLockError::Poisoned(p)) => Some(LeaderSyncPermit {
+                gs: self,
+                guard: p.into_inner(),
+            }),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Register a non-blocking Tokio `Waker` for a follower waiting behind the active leader's `fdatasync`.
+    pub fn register_async_follower(&self, lsn: u64, waker: std::task::Waker) {
+        let mut ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
+        for (existing_lsn, existing_w) in ws.iter_mut() {
+            if *existing_lsn == lsn && existing_w.will_wake(&waker) {
+                return;
             }
         }
+        ws.push((lsn, waker));
     }
 
     /// Fault injection for tests: make the next fsync fail.
@@ -580,9 +678,11 @@ impl WalManager {
             wal_flusher: None,
             committed: self.committed_lsn.clone(),
             synced: std::sync::Mutex::new(0),
+            synced_atomic: AtomicU64::new(0),
             fsyncs: AtomicU64::new(0),
             failed: std::sync::atomic::AtomicBool::new(false),
             inject: std::sync::atomic::AtomicBool::new(false),
+            async_waiters: std::sync::Mutex::new(Vec::new()),
         })
     }
 

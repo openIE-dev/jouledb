@@ -284,6 +284,58 @@ impl WorldSnapshotRecord {
     }
 }
 
+/// Per-global delta between two Wasm snapshots (`WORLD DIFF SNAPSHOT`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotGlobalDiff {
+    pub index: usize,
+    pub kind_a: Option<u8>,
+    pub raw_bits_a: Option<u64>,
+    pub kind_b: Option<u8>,
+    pub raw_bits_b: Option<u64>,
+}
+
+/// Structural `O(changed_4k_chunks)` diff report across two content-addressed Wasm snapshots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotDiffReport {
+    pub snapshot_a: String,
+    pub snapshot_b: String,
+    pub world_a: String,
+    pub world_b: String,
+    pub same_module: bool,
+    pub same_vfs_root: bool,
+    pub same_world_commit: bool,
+    pub memory_pages_a: u32,
+    pub memory_pages_b: u32,
+    pub nonzero_chunks_a: usize,
+    pub nonzero_chunks_b: usize,
+    pub identical_nonzero_chunks: usize,
+    pub added_chunks: Vec<u32>,
+    pub removed_chunks: Vec<u32>,
+    pub modified_chunks: Vec<u32>,
+    pub changed_bytes: usize,
+    pub globals_changed: Vec<WorldSnapshotGlobalDiff>,
+    pub resume_code_a: i32,
+    pub resume_code_b: i32,
+    pub fuel_delta: i64,
+}
+
+/// Cryptographic `BLAKE3` chunk/lineage integrity & optional dual-branch deterministic replay receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotVerifyReceipt {
+    pub snapshot_id: String,
+    pub recomputed_snapshot_id: String,
+    pub blake3_valid: bool,
+    pub world_commit_present: bool,
+    pub chunks_verified: usize,
+    pub stored_bytes_verified: usize,
+    pub globals_verified: usize,
+    pub replay_performed: bool,
+    pub replay_deterministic: Option<bool>,
+    pub replay_exit_code: Option<i32>,
+    pub replay_new_vfs_root: Option<String>,
+    pub replay_attestation_blake3: Option<String>,
+}
+
 /// Canonical runtime unifying `JouleAgentFs` + `CapsuleEngine` + `JouleSpaceEngine` +
 /// `SqlBranchSandboxManager` + `FinancialLedger` + `DurableWorkflowCheckpointStore` + `KineticOutbox`.
 pub struct WorldRuntime {
@@ -484,6 +536,266 @@ impl WorldRuntime {
             .filter(|r| world_filter.is_none_or(|w| w.eq_ignore_ascii_case("all") || r.world == w))
             .map(|r| r.summary())
             .collect()
+    }
+
+    /// Compute an `O(nonzero_chunks_a + nonzero_chunks_b)` structural diff across two Wasm snapshots
+    /// without touching or allocating zeroed `4 KiB` linear-memory pages.
+    pub fn diff_wasm_snapshots(
+        &self,
+        snap_a_id: &str,
+        snap_b_id: &str,
+    ) -> Result<WorldSnapshotDiffReport, QueryErrorResponse> {
+        let a = self.get_wasm_snapshot(snap_a_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!("Wasm snapshot '{snap_a_id}' not found"))
+        })?;
+        let b = self.get_wasm_snapshot(snap_b_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!("Wasm snapshot '{snap_b_id}' not found"))
+        })?;
+
+        let mut all_chunk_idxs: BTreeSet<u32> = a.chunks_4k.keys().copied().collect();
+        all_chunk_idxs.extend(b.chunks_4k.keys().copied());
+
+        let mut identical_nonzero_chunks = 0usize;
+        let mut added_chunks = Vec::new();
+        let mut removed_chunks = Vec::new();
+        let mut modified_chunks = Vec::new();
+        let mut changed_bytes = 0usize;
+
+        for ci in all_chunk_idxs {
+            match (a.chunks_4k.get(&ci), b.chunks_4k.get(&ci)) {
+                (None, Some(cb)) => {
+                    added_chunks.push(ci);
+                    changed_bytes += cb.iter().filter(|&&x| x != 0).count();
+                }
+                (Some(ca), None) => {
+                    removed_chunks.push(ci);
+                    changed_bytes += ca.iter().filter(|&&x| x != 0).count();
+                }
+                (Some(ca), Some(cb)) => {
+                    if Arc::ptr_eq(ca, cb) || ca.as_ref() == cb.as_ref() {
+                        identical_nonzero_chunks += 1;
+                    } else {
+                        modified_chunks.push(ci);
+                        let min_len = ca.len().min(cb.len());
+                        changed_bytes += ca[..min_len]
+                            .iter()
+                            .zip(cb[..min_len].iter())
+                            .filter(|(x, y)| x != y)
+                            .count()
+                            + ca.len().abs_diff(cb.len());
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+
+        let max_g = a.globals_encoded.len().max(b.globals_encoded.len());
+        let mut globals_changed = Vec::new();
+        for gi in 0..max_g {
+            let ga = a.globals_encoded.get(gi).copied();
+            let gb = b.globals_encoded.get(gi).copied();
+            if ga != gb {
+                globals_changed.push(WorldSnapshotGlobalDiff {
+                    index: gi,
+                    kind_a: ga.map(|(k, _)| k),
+                    raw_bits_a: ga.map(|(_, v)| v),
+                    kind_b: gb.map(|(k, _)| k),
+                    raw_bits_b: gb.map(|(_, v)| v),
+                });
+            }
+        }
+
+        Ok(WorldSnapshotDiffReport {
+            snapshot_a: a.snapshot_id.clone(),
+            snapshot_b: b.snapshot_id.clone(),
+            world_a: a.world.clone(),
+            world_b: b.world.clone(),
+            same_module: a.module_blake3 == b.module_blake3,
+            same_vfs_root: a.vfs_root == b.vfs_root,
+            same_world_commit: a.world_commit_id == b.world_commit_id,
+            memory_pages_a: a.memory_pages,
+            memory_pages_b: b.memory_pages,
+            nonzero_chunks_a: a.chunks_4k.len(),
+            nonzero_chunks_b: b.chunks_4k.len(),
+            identical_nonzero_chunks,
+            added_chunks,
+            removed_chunks,
+            modified_chunks,
+            changed_bytes,
+            globals_changed,
+            resume_code_a: a.resume_code,
+            resume_code_b: b.resume_code,
+            fuel_delta: (b.fuel_used as i64).saturating_sub(a.fuel_used as i64),
+        })
+    }
+
+    /// Cryptographically verify a content-addressed Wasm snapshot (`BLAKE3` over module + VFS root +
+    /// sparse `4 KiB` pages + globals) and optionally prove deterministic replay equivalence across
+    /// two isolated disposable CoW world forks.
+    pub fn verify_wasm_snapshot(
+        &self,
+        executor: Option<&dyn crate::query::QueryExecutor>,
+        snapshot_id: &str,
+        replay: bool,
+        entrypoint: Option<String>,
+    ) -> Result<WorldSnapshotVerifyReceipt, QueryErrorResponse> {
+        static REPLAY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let snap = self.get_wasm_snapshot(snapshot_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!(
+                "Wasm snapshot '{snapshot_id}' not found"
+            ))
+        })?;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"jdb-wasm-snap-v1:");
+        hasher.update(snap.module_blake3.as_bytes());
+        hasher.update(b":");
+        hasher.update(snap.vfs_root.as_bytes());
+        hasher.update(&snap.memory_pages.to_le_bytes());
+        hasher.update(&snap.resume_code.to_le_bytes());
+        if let Some(ref t) = snap.tag {
+            hasher.update(b":tag:");
+            hasher.update(t.as_bytes());
+        }
+        let mut stored_bytes_verified = 0usize;
+        for (&ci, chunk) in &snap.chunks_4k {
+            hasher.update(&ci.to_le_bytes());
+            hasher.update(blake3::hash(chunk).as_bytes());
+            stored_bytes_verified += chunk.len();
+        }
+        for &(gk, gv) in &snap.globals_encoded {
+            hasher.update(&[gk]);
+            hasher.update(&gv.to_le_bytes());
+        }
+        let recomputed_snapshot_id = format!("snap-{}", &hasher.finalize().to_hex()[..32]);
+        let blake3_valid = recomputed_snapshot_id == snap.snapshot_id;
+        let world_commit_present = self
+            .commits
+            .read()
+            .ok()
+            .is_some_and(|c| c.contains_key(&snap.world_commit_id));
+
+        if !replay {
+            return Ok(WorldSnapshotVerifyReceipt {
+                snapshot_id: snap.snapshot_id.clone(),
+                recomputed_snapshot_id,
+                blake3_valid,
+                world_commit_present,
+                chunks_verified: snap.chunks_4k.len(),
+                stored_bytes_verified,
+                globals_verified: snap.globals_encoded.len(),
+                replay_performed: false,
+                replay_deterministic: None,
+                replay_exit_code: None,
+                replay_new_vfs_root: None,
+                replay_attestation_blake3: None,
+            });
+        }
+
+        let exec = executor.ok_or_else(|| {
+            QueryErrorResponse::execution_error(
+                "WORLD VERIFY SNAPSHOT ... REPLAY requires an active QueryExecutor",
+            )
+        })?;
+        let seq = REPLAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let w_a = format!("__jdb_vrfy_a_{seq}");
+        let w_b = format!("__jdb_vrfy_b_{seq}");
+        let base_world = if self.has_world(&snap.world) {
+            snap.world.clone()
+        } else {
+            "main".to_string()
+        };
+
+        let cleanup = |worlds_to_clean: &[&str]| {
+            for &wn in worlds_to_clean {
+                let _ = exec.execute(&crate::query::QueryRequest {
+                    sql: format!("ABORT WORLD '{}'", wn.replace('\'', "''")),
+                    ..Default::default()
+                });
+                let removed_head = self
+                    .worlds
+                    .write()
+                    .ok()
+                    .and_then(|mut wm| wm.remove(wn).map(|d| d.head_commit_id));
+                if let Some(cid) = removed_head {
+                    if let Ok(mut cm) = self.commits.write() {
+                        cm.remove(&cid);
+                    }
+                    if let Ok(mut co) = self.commit_order.write() {
+                        co.retain(|x| x != &cid);
+                    }
+                }
+            }
+        };
+
+        let run_res = (|| -> Result<(crate::world_mount::WorldExecReceipt, crate::world_mount::WorldExecReceipt), QueryErrorResponse> {
+            exec.execute(&crate::query::QueryRequest {
+                sql: format!(
+                    "FORK WORLD '{}' FROM '{}'",
+                    w_a.replace('\'', "''"),
+                    base_world.replace('\'', "''")
+                ),
+                ..Default::default()
+            })?;
+            exec.execute(&crate::query::QueryRequest {
+                sql: format!(
+                    "FORK WORLD '{}' FROM '{}'",
+                    w_b.replace('\'', "''"),
+                    base_world.replace('\'', "''")
+                ),
+                ..Default::default()
+            })?;
+            let r_a = crate::world_mount::resume_snapshot_in_world(
+                self,
+                Some(exec),
+                &w_a,
+                snapshot_id,
+                entrypoint.clone(),
+                None,
+                Vec::new(),
+                Some(10_000),
+            )?;
+            let r_b = crate::world_mount::resume_snapshot_in_world(
+                self,
+                Some(exec),
+                &w_b,
+                snapshot_id,
+                entrypoint,
+                None,
+                Vec::new(),
+                Some(10_000),
+            )?;
+            Ok((r_a, r_b))
+        })();
+
+        cleanup(&[&w_a, &w_b]);
+        let (rec_a, rec_b) = run_res?;
+        let det = rec_a.exit_code == rec_b.exit_code
+            && rec_a.stdout == rec_b.stdout
+            && rec_a.stderr == rec_b.stderr
+            && rec_a.new_vfs_root == rec_b.new_vfs_root;
+        let attestation = blake3_hex_parts(&[
+            b"jdb-wasm-replay-v1:",
+            snap.snapshot_id.as_bytes(),
+            &rec_a.exit_code.to_le_bytes(),
+            rec_a.new_vfs_root.as_bytes(),
+            rec_a.stdout.as_bytes(),
+        ]);
+
+        Ok(WorldSnapshotVerifyReceipt {
+            snapshot_id: snap.snapshot_id.clone(),
+            recomputed_snapshot_id,
+            blake3_valid,
+            world_commit_present,
+            chunks_verified: snap.chunks_4k.len(),
+            stored_bytes_verified,
+            globals_verified: snap.globals_encoded.len(),
+            replay_performed: true,
+            replay_deterministic: Some(det),
+            replay_exit_code: Some(rec_a.exit_code),
+            replay_new_vfs_root: Some(rec_a.new_vfs_root),
+            replay_attestation_blake3: Some(attestation),
+        })
     }
 
     pub fn virtual_table_snapshots(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
@@ -3212,6 +3524,116 @@ fn execute_world_subcommand(
                 Some(rec.files_created.len() + rec.files_modified.len() + rec.files_deleted.len()),
                 start,
                 "world-wasm-resume",
+            ))
+        }
+        ("DIFF", "SNAPSHOT" | "SNAPSHOTS") => {
+            // WORLD DIFF SNAPSHOT '<snap_a>' [AND|TO|VS] '<snap_b>'
+            let mut ids: Vec<String> = Vec::new();
+            for tok in toks.iter().skip(3) {
+                let u = tok.to_ascii_uppercase();
+                if matches!(u.as_str(), "AND" | "TO" | "VS" | "WITH") {
+                    continue;
+                }
+                ids.push(tok.clone());
+            }
+            if ids.len() < 2 {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD DIFF SNAPSHOT requires two snapshot IDs: WORLD DIFF SNAPSHOT '<snap_a>' '<snap_b>'",
+                    1,
+                    1,
+                ));
+            }
+            let rep = world_rt.diff_wasm_snapshots(&ids[0], &ids[1])?;
+            Ok(world_rows_resp(
+                vec![
+                    "snapshot_a".into(),
+                    "snapshot_b".into(),
+                    "same_module".into(),
+                    "same_vfs_root".into(),
+                    "identical_nonzero_chunks".into(),
+                    "added_chunks".into(),
+                    "removed_chunks".into(),
+                    "modified_chunks".into(),
+                    "changed_bytes".into(),
+                    "globals_changed".into(),
+                    "fuel_delta".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rep.snapshot_a),
+                    serde_json::json!(rep.snapshot_b),
+                    serde_json::json!(rep.same_module),
+                    serde_json::json!(rep.same_vfs_root),
+                    serde_json::json!(rep.identical_nonzero_chunks as i64),
+                    serde_json::json!(rep.added_chunks),
+                    serde_json::json!(rep.removed_chunks),
+                    serde_json::json!(rep.modified_chunks),
+                    serde_json::json!(rep.changed_bytes as i64),
+                    serde_json::json!(rep.globals_changed.len() as i64),
+                    serde_json::json!(rep.fuel_delta),
+                ]],
+                None,
+                start,
+                "world-wasm-snapshot-diff",
+            ))
+        }
+        ("VERIFY", "SNAPSHOT") => {
+            // WORLD VERIFY SNAPSHOT '<snap_id>' [REPLAY] [ENTRYPOINT '<fn>']
+            let snap_id = toks.get(3).cloned().unwrap_or_default();
+            if snap_id.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD VERIFY SNAPSHOT requires '<snapshot_id>'",
+                    1,
+                    1,
+                ));
+            }
+            let mut replay = false;
+            let mut entrypoint: Option<String> = None;
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "REPLAY" => replay = true,
+                    "ENTRYPOINT" | "FUNC" => {
+                        i += 1;
+                        entrypoint = toks.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rec = world_rt.verify_wasm_snapshot(
+                Some(main_executor),
+                &snap_id,
+                replay,
+                entrypoint,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "snapshot_id".into(),
+                    "blake3_valid".into(),
+                    "world_commit_present".into(),
+                    "chunks_verified".into(),
+                    "stored_bytes_verified".into(),
+                    "globals_verified".into(),
+                    "replay_performed".into(),
+                    "replay_deterministic".into(),
+                    "replay_exit_code".into(),
+                    "replay_attestation_blake3".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.snapshot_id),
+                    serde_json::json!(rec.blake3_valid),
+                    serde_json::json!(rec.world_commit_present),
+                    serde_json::json!(rec.chunks_verified as i64),
+                    serde_json::json!(rec.stored_bytes_verified as i64),
+                    serde_json::json!(rec.globals_verified as i64),
+                    serde_json::json!(rec.replay_performed),
+                    serde_json::json!(rec.replay_deterministic),
+                    serde_json::json!(rec.replay_exit_code),
+                    serde_json::json!(rec.replay_attestation_blake3),
+                ]],
+                None,
+                start,
+                "world-wasm-snapshot-verify",
             ))
         }
         _ => Err(QueryErrorResponse::syntax_error(

@@ -23,12 +23,12 @@ wasm-triggers = ["wasmtime"]  # Enable Wasm trigger execution
 viz = ["dep:joule-db-viz"]  # Visualization hint inference
 adaptive-pool = []  # Adaptive connection pool sizing
 [dependencies]
-arrow-flight = { version = "58", features = ["flight-sql"], optional = true }
+arrow-flight = { version = "60", features = ["flight-sql"], optional = true }
 tonic = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 half = { workspace = true }
-arrow = { version = "58", default-features = false, features = ["ipc", "ipc_compression", "chrono-tz"] }
-parquet = { version = "58", default-features = false, features = ["arrow", "snap", "zstd"] }
+arrow = { version = "60", default-features = false, features = ["ipc", "ipc_compression", "chrono-tz"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "snap", "zstd"] }
 rayon = { workspace = true }
 rustc-hash = { workspace = true }
 joule-db-core = { workspace = true, features = ["async-tokio"] }
@@ -108,7 +108,7 @@ chrono = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 
 # Wasm runtime (optional, for trigger execution)
-wasmtime = { version = "43.0.2", optional = true }   # >=43.0.2 patches CVE-2026-44216 (GHSA-p8xm-42r7-89xg)
+wasmtime = { version = "48.0.7", optional = true }   # >=48.0.7 patches GHSA-c87w-332q-5jch & GHSA-x45m-v3v2-2545
 joule-db-hdc = { workspace = true, features = ["hyperdimensional", "manifold"] }
 
 # WebTransport (HTTP/3 + QUIC, optional)

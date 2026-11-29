@@ -80,12 +80,27 @@ def read_rapl_uj(rapl_path: Path | None) -> int | None:
         return None
 
 
-def rapl_delta_j(u0: int | None, u1: int | None) -> float | None:
+def rapl_delta_j(u0: int | None, u1: int | None, rapl_path: Path | None = None) -> float | None:
     if u0 is None or u1 is None:
         return None
     d = u1 - u0
     if d < 0:
-        d += 1 << 32
+        max_uj = 1 << 32
+        if rapl_path is not None:
+            try:
+                max_uj = int((rapl_path.parent / "max_energy_range_uj").read_text().strip())
+            except Exception:
+                pass
+        else:
+            for cand in RAPL_CANDIDATES:
+                mp = cand.parent / "max_energy_range_uj"
+                if mp.exists():
+                    try:
+                        max_uj = int(mp.read_text().strip())
+                        break
+                    except Exception:
+                        pass
+        d += max_uj
     return round(d / 1_000_000.0, 6)
 
 

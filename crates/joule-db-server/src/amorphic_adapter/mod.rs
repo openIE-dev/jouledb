@@ -35,7 +35,7 @@ use joule_db_query::sql::SqlColumnDef;
 // Re-export public items that external code references
 pub(crate) use conversions::extract_conjunct_eq_predicate;
 pub use conversions::{ast_to_amorphic_value, ast_to_json, expression_to_sql};
-pub use crud::{AtomicBatchOp, DeferredBatchSync, PreparedAtomicBatch};
+pub use crud::{AtomicBatchOp, DeferredBatchSync, PendingEqShardBatch, PreparedAtomicBatch};
 pub(crate) use expressions::evaluate_mvcc_predicate;
 
 /// Reserved field name that identifies which SQL table a record belongs to
@@ -917,6 +917,18 @@ pub struct AmorphicTableStorage {
     disk_cols: std::sync::RwLock<
         HashMap<String, std::sync::Arc<crate::disk_col_segments::DiskColumnTable>>,
     >,
+    /// Watermark-keyed columnar cache for SQL `VIEW`s (`(view_watermark, view_sql, Arc<TableColumns>)`),
+    /// enabling zero-JSON columnar execution of queries scanning or joining views (e.g. TPC-H `Q15`).
+    view_col_cache: std::sync::Mutex<
+        HashMap<
+            String,
+            (
+                (u64, usize, u64, usize),
+                String,
+                std::sync::Arc<crate::columnar_exec::TableColumns>,
+            ),
+        >,
+    >,
 }
 
 impl AmorphicTableStorage {
@@ -969,6 +981,7 @@ impl AmorphicTableStorage {
             disk_col_count: std::sync::atomic::AtomicUsize::new(init_disk_cols),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(recovered_disk),
+            view_col_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -995,6 +1008,7 @@ impl AmorphicTableStorage {
             disk_col_count: std::sync::atomic::AtomicUsize::new(0),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(HashMap::new()),
+            view_col_cache: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1317,6 +1331,48 @@ impl AmorphicTableStorage {
                 })
         };
         Some((g, rows, non_ram, disk_sig))
+    }
+
+    /// Return cached `Arc<TableColumns>` for `view_name` when `view_watermark()` and `view_sql` match.
+    pub fn get_cached_view_columns(
+        &self,
+        view_name: &str,
+        view_sql: &str,
+    ) -> Option<std::sync::Arc<crate::columnar_exec::TableColumns>> {
+        let wm = self.view_watermark()?;
+        let key = view_name.to_ascii_lowercase();
+        let guard = self.view_col_cache.lock().ok()?;
+        let (c_wm, c_sql, tc) = guard.get(&key)?;
+        if *c_wm == wm && c_sql == view_sql {
+            Some(tc.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Populate `view_col_cache` for `view_name` under the current `view_watermark()`.
+    pub fn put_cached_view_columns(
+        &self,
+        view_name: &str,
+        view_sql: String,
+        tc: std::sync::Arc<crate::columnar_exec::TableColumns>,
+    ) {
+        let Some(wm) = self.view_watermark() else {
+            return;
+        };
+        if let Ok(mut guard) = self.view_col_cache.lock() {
+            if guard.len() > 128 {
+                guard.clear();
+            }
+            guard.insert(view_name.to_ascii_lowercase(), (wm, view_sql, tc));
+        }
+    }
+
+    /// Invalidate cached `TableColumns` for `view_name` (called on `CREATE/DROP VIEW`).
+    pub(crate) fn invalidate_view_col_cache(&self, view_name: &str) {
+        if let Ok(mut guard) = self.view_col_cache.lock() {
+            guard.remove(&view_name.to_ascii_lowercase());
+        }
     }
 
     /// Return `Some(cols)` ONLY if `col_cache` already holds a snapshot matching

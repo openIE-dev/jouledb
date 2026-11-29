@@ -63,6 +63,8 @@ impl AmorphicTableStorage {
             .len();
         self.view_count
             .store(n_views, std::sync::atomic::Ordering::Relaxed);
+        drop(store);
+        self.invalidate_view_col_cache(name);
         Ok(())
     }
 
@@ -95,6 +97,8 @@ impl AmorphicTableStorage {
             .len();
         self.view_count
             .store(n_views, std::sync::atomic::Ordering::Relaxed);
+        drop(store);
+        self.invalidate_view_col_cache(name);
 
         Ok(())
     }

@@ -5,6 +5,7 @@
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+use pyo3::IntoPyObjectExt;
 use serde_json::Value;
 
 /// Scalar cell, decided off the GIL.
@@ -30,22 +31,28 @@ fn cell(v: &Value) -> Cell {
     }
 }
 
-fn to_py(py: Python<'_>, v: &Value) -> PyObject {
+fn to_py(py: Python<'_>, v: &Value) -> PyResult<Py<PyAny>> {
     match v {
-        Value::Null => py.None(),
-        Value::Bool(b) => b.into_py(py),
+        Value::Null => Ok(py.None()),
+        Value::Bool(b) => (*b).into_py_any(py),
         Value::Number(n) => match n.as_i64() {
-            Some(i) => i.into_py(py),
-            None => n.as_f64().unwrap_or(f64::NAN).into_py(py),
+            Some(i) => i.into_py_any(py),
+            None => n.as_f64().unwrap_or(f64::NAN).into_py_any(py),
         },
-        Value::String(s) => s.into_py(py),
-        Value::Array(a) => PyList::new_bound(py, a.iter().map(|x| to_py(py, x))).into_py(py),
-        Value::Object(m) => {
-            let d = PyDict::new_bound(py);
-            for (k, x) in m {
-                let _ = d.set_item(k, to_py(py, x));
+        Value::String(s) => s.as_str().into_py_any(py),
+        Value::Array(a) => {
+            let mut items = Vec::with_capacity(a.len());
+            for x in a {
+                items.push(to_py(py, x)?);
             }
-            d.into_py(py)
+            Ok(PyList::new(py, items)?.into_any().unbind())
+        }
+        Value::Object(m) => {
+            let d = PyDict::new(py);
+            for (k, x) in m {
+                d.set_item(k, to_py(py, x)?)?;
+            }
+            Ok(d.into_any().unbind())
         }
     }
 }
@@ -54,9 +61,9 @@ fn to_py(py: Python<'_>, v: &Value) -> PyObject {
 ///
 /// Raises RuntimeError with the server's message on an error response.
 #[pyfunction]
-fn decode(py: Python<'_>, body: &[u8]) -> PyResult<(Vec<String>, PyObject, PyObject, Option<u64>)> {
+fn decode(py: Python<'_>, body: &[u8]) -> PyResult<(Vec<String>, Py<PyAny>, Py<PyAny>, Option<u64>)> {
     let owned = body.to_vec();
-    let parsed: Result<(Value, Vec<String>, Vec<Vec<Cell>>), String> = py.allow_threads(move || {
+    let parsed: Result<(Value, Vec<String>, Vec<Vec<Cell>>), String> = py.detach(move || {
         let v: Value = serde_json::from_slice(&owned).map_err(|e| format!("bad response: {e}"))?;
         if let Some(err) = v.get("error").and_then(Value::as_str) {
             return Err(format!("server: {err}"));
@@ -88,18 +95,22 @@ fn decode(py: Python<'_>, body: &[u8]) -> PyResult<(Vec<String>, PyObject, PyObj
             PyValueError::new_err(e)
         }
     })?;
-    let data = PyList::empty_bound(py);
+    let data = PyList::empty(py);
     for col in out {
-        let items = col.into_iter().map(|c| match c {
-            Cell::Null => py.None(),
-            Cell::Bool(b) => b.into_py(py),
-            Cell::Int(i) => i.into_py(py),
-            Cell::Float(f) => f.into_py(py),
-            Cell::Str(s) | Cell::Json(s) => s.into_py(py),
-        });
-        data.append(PyList::new_bound(py, items))?;
+        let mut items = Vec::with_capacity(col.len());
+        for c in col {
+            let obj = match c {
+                Cell::Null => py.None(),
+                Cell::Bool(b) => b.into_py_any(py)?,
+                Cell::Int(i) => i.into_py_any(py)?,
+                Cell::Float(f) => f.into_py_any(py)?,
+                Cell::Str(s) | Cell::Json(s) => s.into_py_any(py)?,
+            };
+            items.push(obj);
+        }
+        data.append(PyList::new(py, items)?)?;
     }
-    let receipt = PyDict::new_bound(py);
+    let receipt = PyDict::new(py);
     for k in [
         "energy_joules",
         "power_watts",
@@ -109,11 +120,11 @@ fn decode(py: Python<'_>, body: &[u8]) -> PyResult<(Vec<String>, PyObject, PyObj
         "energy_receipt",
     ] {
         if let Some(x) = v.get(k) {
-            receipt.set_item(k, to_py(py, x))?;
+            receipt.set_item(k, to_py(py, x)?)?;
         }
     }
     let affected = v.get("affected_rows").and_then(Value::as_u64);
-    Ok((cols, data.into_py(py), receipt.into_py(py), affected))
+    Ok((cols, data.into_any().unbind(), receipt.into_any().unbind(), affected))
 }
 
 #[pymodule]

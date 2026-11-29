@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.24.0 client query, world snapshots & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.24.0");
+test("@openie/jouledb v0.25.0 client query, world snapshots, diff/verify & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.25.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -25,6 +25,10 @@ test("@openie/jouledb v0.24.0 client query, world snapshots & powerhouse roundtr
       res.end(JSON.stringify({ ok: true, snapshot_id: "snap-abc123" }));
     } else if (req.url === "/api/v1/worlds/w1/snapshots/snap-abc123/resume") {
       res.end(JSON.stringify({ ok: true, receipt: { resumed_from_snapshot: true, exit_code: 0 } }));
+    } else if (req.url.startsWith("/api/v1/worlds/snapshots/diff?")) {
+      res.end(JSON.stringify({ ok: true, diff: { changed_bytes: 4, modified_chunks: [2] } }));
+    } else if (req.url === "/api/v1/worlds/snapshots/snap-abc123/verify") {
+      res.end(JSON.stringify({ ok: true, verification: { blake3_valid: true, replay_deterministic: true } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -41,6 +45,11 @@ test("@openie/jouledb v0.24.0 client query, world snapshots & powerhouse roundtr
     assert.equal(sn.snapshot_id, "snap-abc123");
     const rs = await db.resumeWorldSnapshot("w1", "snap-abc123");
     assert.equal(rs.receipt.resumed_from_snapshot, true);
+    const df = await db.diffWorldSnapshots("snap-abc123", "snap-def456");
+    assert.equal(df.diff.changed_bytes, 4);
+    const vf = await db.verifyWorldSnapshot("snap-abc123", { replay: true });
+    assert.equal(vf.verification.blake3_valid, true);
+    assert.equal(vf.verification.replay_deterministic, true);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

@@ -275,6 +275,18 @@ pub trait QueryExecutor: Send + Sync {
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         self.execute(request)
     }
+
+    /// Non-blocking `COMMIT` preparation for async wire protocols (`pgwire`): runs pure-RAM SSI
+    /// validation + WAL buffer append in `~2 µs` and returns [`crate::amorphic_adapter::DeferredBatchSync`]
+    /// so the caller can `.await` `wait_durable_async()` without `tokio::task::block_in_place`.
+    fn try_commit_wire_deferred(
+        &self,
+        _request: &QueryRequest,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        None
+    }
 }
 
 /// Rows per validated insert batch in bulk COPY / file import (one store
@@ -1328,6 +1340,64 @@ impl QueryExecutor for SimpleQueryExecutor {
             }
         }
         result
+    }
+
+    fn try_commit_wire_deferred(
+        &self,
+        request: &QueryRequest,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        if request
+            .query_timeout_ms
+            .is_some_and(|ms| ms > 0 && ms < 5_000)
+        {
+            return None;
+        }
+        let trimmed = request.sql.trim().trim_end_matches(';').trim();
+        let is_commit = trimmed.eq_ignore_ascii_case("COMMIT")
+            || trimmed.eq_ignore_ascii_case("COMMIT TRANSACTION")
+            || trimmed.eq_ignore_ascii_case("COMMIT WORK")
+            || trimmed.eq_ignore_ascii_case("END")
+            || trimmed.eq_ignore_ascii_case("END TRANSACTION");
+        if !is_commit {
+            return None;
+        }
+        let sid = request.session_id.as_deref()?;
+        if self
+            .branch_sandboxes
+            .get_session_branch(sid)
+            .is_some_and(|b| !b.eq_ignore_ascii_case("main") && !b.is_empty())
+        {
+            return None;
+        }
+        let start = Instant::now();
+        let commit_res = self
+            .mvcc
+            .commit_transaction_deferred(sid)
+            .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()));
+        self.row_lock_manager.release_session(sid);
+        match commit_res {
+            Ok(deferred) => Some(Ok((
+                QueryResponse {
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    affected_rows: Some(0),
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    truncated: false,
+                    warnings: Vec::new(),
+                    energy_joules: None,
+                    power_watts: None,
+                    device_target: None,
+                    algorithm_type: None,
+                    session_id: None,
+                    viz_hint: None,
+                    energy_receipt: None,
+                },
+                deferred,
+            ))),
+            Err(err) => Some(Err(err)),
+        }
     }
 }
 

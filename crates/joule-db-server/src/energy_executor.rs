@@ -272,6 +272,18 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.execute_wire(request)
     }
 
+    fn try_commit_wire_deferred(
+        &self,
+        request: &QueryRequest,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        if self.ledger_collector.is_some() {
+            return None;
+        }
+        self.inner.try_commit_wire_deferred(request)
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let t_all = std::time::Instant::now();
         // Classify the SQL statement for energy tracking

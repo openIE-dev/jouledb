@@ -805,9 +805,48 @@ pub fn try_execute_columnar_join(
     })
 }
 
+thread_local! {
+    static COL_VIEW_STACK: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+struct ColViewStackGuard;
+impl Drop for ColViewStackGuard {
+    fn drop(&mut self) {
+        COL_VIEW_STACK.with(|s| {
+            let _ = s.borrow_mut().pop();
+        });
+    }
+}
+
+fn push_col_view_stack(lower_name: String) -> Option<ColViewStackGuard> {
+    let ok = COL_VIEW_STACK.with(|s| {
+        let mut guard = s.borrow_mut();
+        if guard.len() >= 16 || guard.contains(&lower_name) {
+            false
+        } else {
+            guard.push(lower_name);
+            true
+        }
+    });
+    ok.then_some(ColViewStackGuard)
+}
+
 fn table_is_columnar_scale(name: &str, amorphic: &AmorphicTableStorage) -> bool {
     if amorphic.disk_column_table(name).is_some() {
         return true;
+    }
+    if let Some((vsql, _)) = amorphic.get_view(name) {
+        if amorphic.get_cached_view_columns(name, &vsql).is_some() {
+            return true;
+        }
+        let Some(_g) = push_col_view_stack(name.to_ascii_lowercase()) else {
+            return false;
+        };
+        let mut vp = joule_db_query::sql::SqlParser::new();
+        if let Ok(joule_db_query::sql::SqlStatement::Select(vq)) = vp.parse(&vsql) {
+            return query_benefits_from_columnar_join(&vq, amorphic);
+        }
+        return false;
     }
     amorphic.table_columns(name).is_some_and(|tc| tc.len >= 256)
 }
@@ -912,8 +951,37 @@ fn load_rel(
     if let Some(r) = cte_rels.get(&name.to_ascii_lowercase()) {
         return Some(r.clone());
     }
-    if amorphic.get_view(name).is_some() || amorphic.has_computed_columns(name) {
+    if amorphic.has_computed_columns(name) {
         return None;
+    }
+    if let Some((vsql, vcols)) = amorphic.get_view(name) {
+        if let Some(tc) = amorphic.get_cached_view_columns(name, &vsql) {
+            return Some(ColRel::Mem(tc));
+        }
+        let _guard = push_col_view_stack(name.to_ascii_lowercase())?;
+        let mut vp = joule_db_query::sql::SqlParser::new();
+        let Ok(joule_db_query::sql::SqlStatement::Select(mut vq)) = vp.parse(&vsql) else {
+            return None;
+        };
+        if vq.set_op.is_some() || vq.as_of_timestamp.is_some() || vq.distinct {
+            return None;
+        }
+        let mut view_ctes: HashMap<String, ColRel> = HashMap::new();
+        for cte in &vq.ctes {
+            if cte.recursive || cte.query.set_op.is_some() || cte.query.distinct {
+                return None;
+            }
+            let c_tc =
+                exec_query_to_table_columns(&cte.query, Some(&cte.columns), amorphic, &view_ctes)?;
+            view_ctes.insert(cte.name.to_ascii_lowercase(), ColRel::Mem(Arc::new(c_tc)));
+        }
+        vq.ctes.clear();
+        let rename = vcols.as_deref().filter(|c| !c.is_empty());
+        let tc = Arc::new(exec_query_to_table_columns(
+            &vq, rename, amorphic, &view_ctes,
+        )?);
+        amorphic.put_cached_view_columns(name, vsql, tc.clone());
+        return Some(ColRel::Mem(tc));
     }
     if let Ok(defs) = amorphic.get_column_defs(name)
         && defs.iter().any(|d| {
@@ -2618,6 +2686,13 @@ enum BranchLookup {
         max_key: i64,
         slots: Vec<u32>,
     },
+    /// L3-resident single-`u64` flat linear-probing table `(key_u32) | (row_u32 << 32)` (`8 B/slot`, `u64::MAX` empty)
+    /// for sparse non-negative `u32` keys (e.g. filtered `orders.o_orderkey` spanning `1..60M`).
+    PackedU32Unique1 {
+        mask: usize,
+        shift: u32,
+        slots: Vec<u64>,
+    },
     /// Hash map for unique `1:1` integer keys (`row_idx`).
     HashUnique1(FxMap<i64, u32>),
     /// Hash map for `1:N` integer keys (`(start_idx, len)` into `multi_rows`).
@@ -2625,7 +2700,14 @@ enum BranchLookup {
         map: FxMap<i64, (u32, u32)>,
         row_ids: Vec<u32>,
     },
-    /// Composite 2-key unique hash map (`(k1, k2) -> row_idx`, e.g. `partsupp`).
+    /// Compact flat linear-probing composite 2-key `(u32, u32) -> row_idx` (`12 B/slot`, `u64::MAX` empty, e.g. `partsupp`).
+    PackedU32Unique2 {
+        mask: usize,
+        shift: u32,
+        keys: Vec<u64>,
+        rows: Vec<u32>,
+    },
+    /// Composite 2-key unique hash map (`(k1, k2) -> row_idx`, fallback for wide/signed 64-bit keys).
     HashUnique2(FxMap<(i64, i64), u32>),
     /// Composite 2-key `1:N` hash map.
     HashMulti2 {
@@ -2656,6 +2738,7 @@ impl BuiltBranch {
         } else {
             -1
         };
+        let mut proved_duplicate = false;
         if n > 0
             && (0..=128_000_000).contains(&span)
             && (span as usize) <= n.saturating_mul(12).max(4096)
@@ -2666,6 +2749,7 @@ impl BuiltBranch {
                 let slot = &mut slots[(k - lo) as usize];
                 if *slot != u32::MAX {
                     all_unique = false;
+                    proved_duplicate = true;
                     break;
                 }
                 *slot = ri as u32;
@@ -2684,22 +2768,61 @@ impl BuiltBranch {
             }
         }
 
-        let mut umap: FxMap<i64, u32> = FxMap::default();
-        umap.reserve(n);
-        let mut all_unique = true;
-        for (ri, &k) in keys.iter().enumerate() {
-            if umap.insert(k, ri as u32).is_some() {
-                all_unique = false;
-                break;
+        if !proved_duplicate && n > 0 && n <= 16_000_000 && lo >= 0 && hi < (u32::MAX as i64) {
+            let cap = (n.saturating_mul(5) / 3 + 1).max(16).next_power_of_two();
+            let shift = 64 - cap.trailing_zeros();
+            let mask = cap - 1;
+            let mut slots = vec![u64::MAX; cap];
+            let mut all_unique = true;
+            for (ri, &k) in keys.iter().enumerate() {
+                let ku = k as u32;
+                let mut idx =
+                    (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize;
+                loop {
+                    let cur = slots[idx];
+                    if cur == u64::MAX {
+                        slots[idx] = (ku as u64) | ((ri as u64) << 32);
+                        break;
+                    }
+                    if (cur as u32) == ku {
+                        all_unique = false;
+                        proved_duplicate = true;
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                if !all_unique {
+                    break;
+                }
+            }
+            if all_unique {
+                return Self {
+                    probe_key_cols: vec![probe_key_col],
+                    num_rows: n,
+                    cols,
+                    lookup: BranchLookup::PackedU32Unique1 { mask, shift, slots },
+                };
             }
         }
-        if all_unique {
-            return Self {
-                probe_key_cols: vec![probe_key_col],
-                num_rows: n,
-                cols,
-                lookup: BranchLookup::HashUnique1(umap),
-            };
+
+        if !proved_duplicate {
+            let mut umap: FxMap<i64, u32> = FxMap::default();
+            umap.reserve(n);
+            let mut all_unique = true;
+            for (ri, &k) in keys.iter().enumerate() {
+                if umap.insert(k, ri as u32).is_some() {
+                    all_unique = false;
+                    break;
+                }
+            }
+            if all_unique {
+                return Self {
+                    probe_key_cols: vec![probe_key_col],
+                    num_rows: n,
+                    cols,
+                    lookup: BranchLookup::HashUnique1(umap),
+                };
+            }
         }
 
         let mut groups: FxMap<i64, Vec<u32>> = FxMap::default();
@@ -2730,22 +2853,75 @@ impl BuiltBranch {
         cols: Vec<CompactCol>,
     ) -> Self {
         let n = keys.len();
-        let mut umap: FxMap<(i64, i64), u32> = FxMap::default();
-        umap.reserve(n);
-        let mut all_unique = true;
-        for (ri, &k) in keys.iter().enumerate() {
-            if umap.insert(k, ri as u32).is_some() {
-                all_unique = false;
-                break;
+        let mut proved_duplicate = false;
+        let can_pack_u32 = n > 0
+            && n <= 16_000_000
+            && keys.iter().all(|&(k1, k2)| {
+                (0..=(u32::MAX as i64)).contains(&k1) && (0..(u32::MAX as i64)).contains(&k2)
+            });
+        if can_pack_u32 {
+            let cap = (n.saturating_mul(5) / 3 + 1).max(16).next_power_of_two();
+            let shift = 64 - cap.trailing_zeros();
+            let mask = cap - 1;
+            let mut slot_keys = vec![u64::MAX; cap];
+            let mut slot_rows = vec![0u32; cap];
+            let mut all_unique = true;
+            for (ri, &(k1, k2)) in keys.iter().enumerate() {
+                let pk = ((k1 as u64) << 32) | (k2 as u32 as u64);
+                let mut idx =
+                    ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        >> shift) as usize;
+                loop {
+                    let cur = slot_keys[idx];
+                    if cur == u64::MAX {
+                        slot_keys[idx] = pk;
+                        slot_rows[idx] = ri as u32;
+                        break;
+                    }
+                    if cur == pk {
+                        all_unique = false;
+                        proved_duplicate = true;
+                        break;
+                    }
+                    idx = (idx + 1) & mask;
+                }
+                if !all_unique {
+                    break;
+                }
+            }
+            if all_unique {
+                return Self {
+                    probe_key_cols: vec![probe_k1, probe_k2],
+                    num_rows: n,
+                    cols,
+                    lookup: BranchLookup::PackedU32Unique2 {
+                        mask,
+                        shift,
+                        keys: slot_keys,
+                        rows: slot_rows,
+                    },
+                };
             }
         }
-        if all_unique {
-            return Self {
-                probe_key_cols: vec![probe_k1, probe_k2],
-                num_rows: n,
-                cols,
-                lookup: BranchLookup::HashUnique2(umap),
-            };
+
+        if !proved_duplicate {
+            let mut umap: FxMap<(i64, i64), u32> = FxMap::default();
+            umap.reserve(n);
+            let mut all_unique = true;
+            for (ri, &k) in keys.iter().enumerate() {
+                if umap.insert(k, ri as u32).is_some() {
+                    all_unique = false;
+                    break;
+                }
+            }
+            if all_unique {
+                return Self {
+                    probe_key_cols: vec![probe_k1, probe_k2],
+                    num_rows: n,
+                    cols,
+                    lookup: BranchLookup::HashUnique2(umap),
+                };
+            }
         }
         let mut groups: FxMap<(i64, i64), Vec<u32>> = FxMap::default();
         for (ri, &k) in keys.iter().enumerate() {
@@ -2783,7 +2959,57 @@ impl BuiltBranch {
                     (s != u32::MAX).then_some(s)
                 }
             }
+            BranchLookup::PackedU32Unique1 { mask, shift, slots } => {
+                if k < 0 || k >= (u32::MAX as i64) {
+                    return None;
+                }
+                let ku = k as u32;
+                let mut idx =
+                    (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> *shift) as usize;
+                loop {
+                    let cur = slots[idx];
+                    if cur == u64::MAX {
+                        return None;
+                    }
+                    if (cur as u32) == ku {
+                        return Some((cur >> 32) as u32);
+                    }
+                    idx = (idx + 1) & *mask;
+                }
+            }
             BranchLookup::HashUnique1(m) => m.get(&k).copied(),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn probe_single_2(&self, k1: i64, k2: i64) -> Option<u32> {
+        match &self.lookup {
+            BranchLookup::PackedU32Unique2 {
+                mask,
+                shift,
+                keys,
+                rows,
+            } => {
+                if !(0..=(u32::MAX as i64)).contains(&k1) || !(0..(u32::MAX as i64)).contains(&k2) {
+                    return None;
+                }
+                let pk = ((k1 as u64) << 32) | (k2 as u32 as u64);
+                let mut idx =
+                    ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                        >> *shift) as usize;
+                loop {
+                    let cur = keys[idx];
+                    if cur == u64::MAX {
+                        return None;
+                    }
+                    if cur == pk {
+                        return Some(rows[idx]);
+                    }
+                    idx = (idx + 1) & *mask;
+                }
+            }
+            BranchLookup::HashUnique2(m) => m.get(&(k1, k2)).copied(),
             _ => None,
         }
     }
@@ -2808,6 +3034,13 @@ impl BuiltBranch {
                     words,
                 })))
             }
+            BranchLookup::PackedU32Unique1 { slots, .. } => Some(IntKeySet::from_vec(
+                slots
+                    .iter()
+                    .filter(|&&s| s != u64::MAX)
+                    .map(|&s| (s as u32) as i64)
+                    .collect(),
+            )),
             BranchLookup::HashUnique1(m) => Some(IntKeySet::from_vec(m.keys().copied().collect())),
             BranchLookup::HashMulti1 { map, .. } => {
                 Some(IntKeySet::from_vec(map.keys().copied().collect()))
@@ -2818,6 +3051,12 @@ impl BuiltBranch {
 
     fn key_set_first_of_2(&self) -> Option<IntKeySet> {
         match &self.lookup {
+            BranchLookup::PackedU32Unique2 { keys, .. } => Some(IntKeySet::from_vec(
+                keys.iter()
+                    .filter(|&&s| s != u64::MAX)
+                    .map(|&s| (s >> 32) as i64)
+                    .collect(),
+            )),
             BranchLookup::HashUnique2(m) => {
                 Some(IntKeySet::from_vec(m.keys().map(|&(k1, _)| k1).collect()))
             }
@@ -7393,10 +7632,7 @@ fn probe_unique_branches_flat(
             ) else {
                 return false;
             };
-            let BranchLookup::HashUnique2(ref m) = b.lookup else {
-                return false;
-            };
-            let Some(&b_row) = m.get(&(k1, k2)) else {
+            let Some(b_row) = b.probe_single_2(k1, k2) else {
                 return false;
             };
             chosen_b[bi] = b_row as usize;
@@ -9805,7 +10041,9 @@ fn exec_bushy_plan(
                     matches!(
                         b.lookup,
                         BranchLookup::DenseUnique1 { .. }
+                            | BranchLookup::PackedU32Unique1 { .. }
                             | BranchLookup::HashUnique1(_)
+                            | BranchLookup::PackedU32Unique2 { .. }
                             | BranchLookup::HashUnique2(_)
                     )
                 });
@@ -10403,44 +10641,38 @@ fn probe_row_recursive_sparse<'a, F>(
         ) else {
             return;
         };
-        match &b.lookup {
-            BranchLookup::HashUnique2(m) => {
-                if let Some(&b_row) = m.get(&(k1, k2)) {
-                    chosen_b[bi] = b_row as usize;
-                    probe_row_recursive_sparse(
-                        bi + 1,
-                        probe_row,
-                        pcols,
-                        branches,
-                        branch_probe_key_idxs,
-                        slot_srcs,
-                        needed_slots,
-                        chosen_b,
-                        tuple,
-                        emit,
-                    );
-                }
+        if let Some(b_row) = b.probe_single_2(k1, k2) {
+            chosen_b[bi] = b_row as usize;
+            probe_row_recursive_sparse(
+                bi + 1,
+                probe_row,
+                pcols,
+                branches,
+                branch_probe_key_idxs,
+                slot_srcs,
+                needed_slots,
+                chosen_b,
+                tuple,
+                emit,
+            );
+        } else if let BranchLookup::HashMulti2 { map, row_ids } = &b.lookup
+            && let Some(&(st, ln)) = map.get(&(k1, k2))
+        {
+            for &ri_u32 in &row_ids[st as usize..(st + ln) as usize] {
+                chosen_b[bi] = ri_u32 as usize;
+                probe_row_recursive_sparse(
+                    bi + 1,
+                    probe_row,
+                    pcols,
+                    branches,
+                    branch_probe_key_idxs,
+                    slot_srcs,
+                    needed_slots,
+                    chosen_b,
+                    tuple,
+                    emit,
+                );
             }
-            BranchLookup::HashMulti2 { map, row_ids } => {
-                if let Some(&(st, ln)) = map.get(&(k1, k2)) {
-                    for &ri_u32 in &row_ids[st as usize..(st + ln) as usize] {
-                        chosen_b[bi] = ri_u32 as usize;
-                        probe_row_recursive_sparse(
-                            bi + 1,
-                            probe_row,
-                            pcols,
-                            branches,
-                            branch_probe_key_idxs,
-                            slot_srcs,
-                            needed_slots,
-                            chosen_b,
-                            tuple,
-                            emit,
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
@@ -10520,44 +10752,38 @@ fn probe_row_recursive<'a, F>(
         ) else {
             return;
         };
-        match &b.lookup {
-            BranchLookup::HashUnique2(m) => {
-                if let Some(&b_row) = m.get(&(k1, k2)) {
-                    chosen_b[bi] = b_row as usize;
-                    probe_row_recursive(
-                        bi + 1,
-                        probe_row,
-                        pcols,
-                        branches,
-                        branch_probe_key_idxs,
-                        slot_srcs,
-                        residuals,
-                        chosen_b,
-                        tuple,
-                        emit,
-                    );
-                }
+        if let Some(b_row) = b.probe_single_2(k1, k2) {
+            chosen_b[bi] = b_row as usize;
+            probe_row_recursive(
+                bi + 1,
+                probe_row,
+                pcols,
+                branches,
+                branch_probe_key_idxs,
+                slot_srcs,
+                residuals,
+                chosen_b,
+                tuple,
+                emit,
+            );
+        } else if let BranchLookup::HashMulti2 { map, row_ids } = &b.lookup
+            && let Some(&(st, ln)) = map.get(&(k1, k2))
+        {
+            for &ri_u32 in &row_ids[st as usize..(st + ln) as usize] {
+                chosen_b[bi] = ri_u32 as usize;
+                probe_row_recursive(
+                    bi + 1,
+                    probe_row,
+                    pcols,
+                    branches,
+                    branch_probe_key_idxs,
+                    slot_srcs,
+                    residuals,
+                    chosen_b,
+                    tuple,
+                    emit,
+                );
             }
-            BranchLookup::HashMulti2 { map, row_ids } => {
-                if let Some(&(st, ln)) = map.get(&(k1, k2)) {
-                    for &ri_u32 in &row_ids[st as usize..(st + ln) as usize] {
-                        chosen_b[bi] = ri_u32 as usize;
-                        probe_row_recursive(
-                            bi + 1,
-                            probe_row,
-                            pcols,
-                            branches,
-                            branch_probe_key_idxs,
-                            slot_srcs,
-                            residuals,
-                            chosen_b,
-                            tuple,
-                            emit,
-                        );
-                    }
-                }
-            }
-            _ => {}
         }
     }
 }
