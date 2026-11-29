@@ -957,21 +957,22 @@ impl MvccTableStorage {
             }
         }
 
+        // Pre-populate `table_id_shards` for newly allocated unique `real_id`s BEFORE acquiring
+        // `MvccStore::commit_lock` (and roll back if SI/SSI validation aborts).
+        for (tbl, real_id, mvcc_id) in &pre_shard_inserts {
+            let mut map =
+                crate::lock_util::mutex_lock(&self.table_id_shards[record_id_shard_idx(*real_id)]);
+            map.entry(tbl.clone()).or_default().insert(*real_id, *mvcc_id);
+        }
+
         let mut pending_sync: Option<DeferredBatchSync> = None;
 
-        tx.commit_with_hook(|_write_set| {
+        let commit_res = tx.commit_with_hook(|_write_set| {
             let sync_handle = self
                 .amorphic
                 .commit_prepared_batch(prepared)
                 .map_err(|e| format!("WAL batch error: {e}"))?;
             pending_sync = Some(sync_handle);
-
-            for (tbl, real_id, mvcc_id) in pre_shard_inserts {
-                let mut map = crate::lock_util::mutex_lock(
-                    &self.table_id_shards[record_id_shard_idx(real_id)],
-                );
-                map.entry(tbl).or_default().insert(real_id, mvcc_id);
-            }
 
             if !deleted_tracking.is_empty() {
                 let mut del = crate::lock_util::write_lock(&self.mvcc_deleted_ids);
@@ -1012,8 +1013,19 @@ impl MvccTableStorage {
             }
 
             Ok(pre_rewritten)
-        })
-        .map_err(|e| QueryError::ExecutionError(format!("MVCC commit failed: {}", e)))?;
+        });
+
+        if let Err(e) = commit_res {
+            for (tbl, real_id, _) in &pre_shard_inserts {
+                let mut map = crate::lock_util::mutex_lock(
+                    &self.table_id_shards[record_id_shard_idx(*real_id)],
+                );
+                if let Some(tmap) = map.get_mut(tbl) {
+                    tmap.remove(real_id);
+                }
+            }
+            return Err(QueryError::ExecutionError(format!("MVCC commit failed: {}", e)));
+        }
 
         // Wait for GroupSync fsync outside `commit_lock` so concurrent committers coalesce!
         if let Some(sync_handle) = pending_sync {

@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.23.0
+ * @openie/jouledb v0.24.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.23.0";
+export const VERSION = "0.24.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -171,6 +171,29 @@ export class JouleDBClient {
       cwd: options.cwd ?? "/",
       timeout_ms: options.timeoutMs ?? 15000,
     });
+  }
+
+  /** Capture a content-addressed BLAKE3 Wasm linear-memory + globals + WorldCommit snapshot. */
+  async snapshotWorld(world, wasmPath, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/snapshots`, {
+      wasm_path: wasmPath,
+      tag: options.tag ?? null,
+      args: options.args ?? [],
+      timeout_ms: options.timeoutMs ?? 15000,
+    });
+  }
+
+  /** Resume a content-addressed Wasm agent snapshot inside its original or forked WorldCommit branch. */
+  async resumeWorldSnapshot(world, snapshotId, options = {}) {
+    return this._request(
+      "POST",
+      `/api/v1/worlds/${encodeURIComponent(world)}/snapshots/${encodeURIComponent(snapshotId)}/resume`,
+      {
+        entrypoint: options.entrypoint ?? null,
+        args: options.args ?? [],
+        timeout_ms: options.timeoutMs ?? 15000,
+      }
+    );
   }
 }
 

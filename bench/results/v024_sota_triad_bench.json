@@ -1,0 +1,61 @@
+{
+  "benchmark": "jouledb_v024_sota_triad",
+  "version": "0.24.0",
+  "timestamp_utc": "2026-11-29T05:47:08Z",
+  "platform": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "wasm_content_addressed_snapshots_vs_posix": {
+    "world_repo_files": 200,
+    "snapshot_id": "snap-c33e5befd216d7fd7ff481101581d051",
+    "linear_memory_bytes": 131072,
+    "sparse_4k_chunks": 2,
+    "sparse_stored_bytes": 8192,
+    "sparse_memory_compression_x": 16.0,
+    "wasm_snapshot_capture": {
+      "runs": 200,
+      "p50_ms": 0.3442,
+      "p95_ms": 0.3829,
+      "snapshots_per_sec": 2887.89,
+      "reported_j": 7.8504,
+      "mj_per_snapshot": 39.2521
+    },
+    "wasm_snapshot_fork_resume_with_sql": {
+      "runs": 200,
+      "host_sql_ops_verified": 200,
+      "p50_ms": 0.2464,
+      "p95_ms": 0.2962,
+      "resumes_per_sec": 4015.7,
+      "reported_j": 5.7806,
+      "mj_per_resume": 28.9029
+    },
+    "posix_zero_ambient_sh": {
+      "runs": 50,
+      "p50_ms": 4.1226,
+      "p95_ms": 5.7455,
+      "execs_per_sec": 227.87,
+      "reported_j": 24.8445,
+      "mj_per_exec": 496.8896
+    },
+    "snapshot_capture_speedup_vs_posix_x": 11.98,
+    "snapshot_resume_speedup_vs_posix_x": 16.73,
+    "snapshot_resume_energy_saving_vs_posix_x": 17.19
+  },
+  "fastlanes_jfl2_8lane_simd_alp_fsst_jcol": {
+    "rows": 1000000,
+    "raw_uncompressed_bytes": 104000000,
+    "jcol_disk_bytes": 13964824,
+    "compression_ratio_x": 7.447,
+    "space_savings_pct": 86.57,
+    "jfl2_segments_verified": 4,
+    "copy_ingest_rows_per_sec": 578088.3,
+    "copy_ingest_reported_j": 169.0653,
+    "vectorized_scan_p50_ms": 5.3972,
+    "vectorized_scan_million_rows_per_sec": 185.28,
+    "vectorized_scan_30_runs_reported_j": 16.3624
+  }
+}

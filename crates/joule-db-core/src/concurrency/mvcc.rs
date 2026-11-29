@@ -642,6 +642,7 @@ impl Drop for MvccTransaction {
 }
 
 const MVCC_SHARDS: usize = 64;
+const ACTIVE_TXN_SHARDS: usize = 16;
 
 #[inline]
 fn mvcc_shard_idx(key: &[u8]) -> usize {
@@ -653,13 +654,15 @@ fn mvcc_shard_idx(key: &[u8]) -> usize {
     (h as usize) & (MVCC_SHARDS - 1)
 }
 
-/// MVCC version store (64-way sharded version chains for concurrent OLTP scaling)
+/// MVCC version store (64-way sharded version chains + 16-way sharded active txn table)
 #[derive(Debug)]
 pub struct MvccStore {
     /// Sharded version chains keyed by key
     shards: Box<[RwLock<HashMap<Vec<u8>, VersionChain>>; MVCC_SHARDS]>,
-    /// Active transaction IDs
-    active_txns: Mutex<HashSet<TxId>>,
+    /// 16-way sharded active transaction IDs (`0` global mutex contention on `BEGIN`/`COMMIT`)
+    active_txns: Box<[Mutex<HashSet<TxId>>; ACTIVE_TXN_SHARDS]>,
+    /// Fast atomic count of active transactions
+    active_txn_count: std::sync::atomic::AtomicUsize,
     /// Serializes validate + commit publication for SSI serializability
     commit_lock: Mutex<()>,
     /// Oldest active transaction read timestamp (for GC)
@@ -680,9 +683,12 @@ impl MvccStore {
     pub fn with_gc_threshold(gc_threshold: usize) -> Self {
         let shards: Box<[RwLock<HashMap<Vec<u8>, VersionChain>>; MVCC_SHARDS]> =
             Box::new(std::array::from_fn(|_| RwLock::new(HashMap::new())));
+        let active_txns: Box<[Mutex<HashSet<TxId>>; ACTIVE_TXN_SHARDS]> =
+            Box::new(std::array::from_fn(|_| Mutex::new(HashSet::new())));
         Self {
             shards,
-            active_txns: Mutex::new(HashSet::new()),
+            active_txns,
+            active_txn_count: std::sync::atomic::AtomicUsize::new(0),
             commit_lock: Mutex::new(()),
             oldest_active_ts: AtomicU64::new(0),
             gc_threshold,
@@ -692,26 +698,53 @@ impl MvccStore {
 
     /// Register an active transaction
     fn register_active(&self, tx_id: TxId) {
-        let mut active = self.active_txns.lock().unwrap_or_else(|p| p.into_inner());
-        active.insert(tx_id);
+        let sh = (tx_id as usize) & (ACTIVE_TXN_SHARDS - 1);
+        let mut active = self.active_txns[sh].lock().unwrap_or_else(|p| p.into_inner());
+        if active.insert(tx_id) {
+            self.active_txn_count.fetch_add(1, Ordering::Relaxed);
+        }
+        drop(active);
         // Update oldest if needed (tx_id is also read_ts in our impl)
-        let current_oldest = self.oldest_active_ts.load(Ordering::Relaxed);
-        if current_oldest == 0 || tx_id < current_oldest {
-            self.oldest_active_ts.store(tx_id, Ordering::Relaxed);
+        let mut cur = self.oldest_active_ts.load(Ordering::Relaxed);
+        while cur == 0 || tx_id < cur {
+            match self.oldest_active_ts.compare_exchange_weak(
+                cur,
+                tx_id,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
     }
 
     /// Unregister an active transaction
     fn unregister_active(&self, tx_id: TxId) {
-        let mut active = self.active_txns.lock().unwrap_or_else(|p| p.into_inner());
-        active.remove(&tx_id);
-
-        // Only rescan min when the removed tx was the oldest active timestamp
-        if self.oldest_active_ts.load(Ordering::Relaxed) == tx_id {
-            let new_oldest = active.iter().min().copied().unwrap_or(0);
-            self.oldest_active_ts.store(new_oldest, Ordering::Relaxed);
-        } else if active.is_empty() {
+        let sh = (tx_id as usize) & (ACTIVE_TXN_SHARDS - 1);
+        let removed = {
+            let mut active = self.active_txns[sh].lock().unwrap_or_else(|p| p.into_inner());
+            active.remove(&tx_id)
+        };
+        if !removed {
+            return;
+        }
+        let prev = self.active_txn_count.fetch_sub(1, Ordering::AcqRel);
+        if prev <= 1 {
             self.oldest_active_ts.store(0, Ordering::Relaxed);
+            return;
+        }
+        // Only rescan shard mins when the removed tx was the oldest active timestamp
+        if self.oldest_active_ts.load(Ordering::Relaxed) == tx_id {
+            let mut min_ts = u64::MAX;
+            for shard in self.active_txns.iter() {
+                let g = shard.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(&m) = g.iter().min() {
+                    min_ts = min_ts.min(m);
+                }
+            }
+            self.oldest_active_ts
+                .store(if min_ts == u64::MAX { 0 } else { min_ts }, Ordering::Relaxed);
         }
     }
 
@@ -1099,12 +1132,16 @@ impl MvccStore {
             key_count += chains.len();
             version_count += chains.values().map(|c| c.len()).sum::<usize>();
         }
-        let active = self.active_txns.lock().unwrap_or_else(|p| p.into_inner());
+        let active_cnt: usize = self
+            .active_txns
+            .iter()
+            .map(|sh| sh.lock().unwrap_or_else(|p| p.into_inner()).len())
+            .sum();
 
         MvccStats {
             key_count,
             version_count,
-            active_transaction_count: active.len(),
+            active_transaction_count: active_cnt,
             oldest_active_ts: self.oldest_active_ts.load(Ordering::Relaxed),
         }
     }

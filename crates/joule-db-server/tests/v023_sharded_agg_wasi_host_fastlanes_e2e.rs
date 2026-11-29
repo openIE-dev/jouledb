@@ -738,7 +738,7 @@ fn test_fastlanes_jcol_bitpacking_and_q15_view_cache_coherence() {
         if p.extension().and_then(|s| s.to_str()) == Some("jcol") {
             let raw = std::fs::read(&p).expect("read jcol");
             total_jcol_bytes += raw.len();
-            if raw.windows(4).any(|w| w == b"JFL1") {
+            if raw.windows(4).any(|w| w == b"JFL1" || w == b"JFL2") {
                 saw_jfl1 = true;
             }
         }

@@ -941,54 +941,68 @@ impl WalManager {
             total_bytes += WAL_HEADER_SIZE + payload_size;
         }
 
-        let mut buf = Vec::with_capacity(total_bytes);
-        for (i, (page_id, data)) in pages.iter().enumerate() {
-            let entry_start = buf.len();
-            let lsn = first_lsn + i as u64;
-            let payload_size = 16 + data.len();
-            buf.extend_from_slice(&WAL_MAGIC);
-            buf.extend_from_slice(&[0u8; 4]);
-            buf.extend_from_slice(&lsn.to_le_bytes());
-            buf.push(WalEntryType::PageWrite as u8);
-            buf.extend_from_slice(&(payload_size as u32).to_le_bytes());
-            buf.extend_from_slice(&tx_id.to_le_bytes());
-            buf.extend_from_slice(&page_id.to_le_bytes());
-            buf.extend_from_slice(data);
-            let crc = crc32(&buf[entry_start + 8..]);
-            buf[entry_start + 4..entry_start + 8].copy_from_slice(&crc.to_le_bytes());
+        thread_local! {
+            static WAL_ENCODE_BUF: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(Vec::with_capacity(4096));
         }
-
-        // Append Commit frame inline
-        let commit_start = buf.len();
-        buf.extend_from_slice(&WAL_MAGIC);
-        buf.extend_from_slice(&[0u8; 4]);
-        buf.extend_from_slice(&commit_lsn.to_le_bytes());
-        buf.push(WalEntryType::Commit as u8);
-        buf.extend_from_slice(&8u32.to_le_bytes());
-        buf.extend_from_slice(&tx_id.to_le_bytes());
-        let commit_crc = crc32(&buf[commit_start + 8..]);
-        buf[commit_start + 4..commit_start + 8].copy_from_slice(&commit_crc.to_le_bytes());
 
         self.ensure_wal_capacity(total_bytes as u64)?;
-        if let Some(ref mut writer) = self.writer {
-            if defer_flush {
-                writer
-                    .write_all(&buf)
-                    .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
-            } else if writer.buffer().is_empty() {
-                writer
-                    .get_mut()
-                    .write_all(&buf)
-                    .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
-            } else {
-                writer
-                    .write_all(&buf)
-                    .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
-                writer
-                    .flush()
-                    .map_err(|e| StorageError::Backend(format!("WAL flush error: {}", e)))?;
+        let write_res: Result<(), StorageError> = WAL_ENCODE_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(total_bytes);
+            for (i, (page_id, data)) in pages.iter().enumerate() {
+                let entry_start = buf.len();
+                let lsn = first_lsn + i as u64;
+                let payload_size = 16 + data.len();
+                buf.extend_from_slice(&WAL_MAGIC);
+                buf.extend_from_slice(&[0u8; 4]);
+                buf.extend_from_slice(&lsn.to_le_bytes());
+                buf.push(WalEntryType::PageWrite as u8);
+                buf.extend_from_slice(&(payload_size as u32).to_le_bytes());
+                buf.extend_from_slice(&tx_id.to_le_bytes());
+                buf.extend_from_slice(&page_id.to_le_bytes());
+                buf.extend_from_slice(data);
+                let crc = crc32(&buf[entry_start + 8..]);
+                buf[entry_start + 4..entry_start + 8].copy_from_slice(&crc.to_le_bytes());
             }
-        }
+
+            // Append Commit frame inline
+            let commit_start = buf.len();
+            buf.extend_from_slice(&WAL_MAGIC);
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&commit_lsn.to_le_bytes());
+            buf.push(WalEntryType::Commit as u8);
+            buf.extend_from_slice(&8u32.to_le_bytes());
+            buf.extend_from_slice(&tx_id.to_le_bytes());
+            let commit_crc = crc32(&buf[commit_start + 8..]);
+            buf[commit_start + 4..commit_start + 8].copy_from_slice(&commit_crc.to_le_bytes());
+
+            if let Some(ref mut writer) = self.writer {
+                if defer_flush {
+                    writer
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                } else if writer.buffer().is_empty() {
+                    writer
+                        .get_mut()
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                } else {
+                    writer
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                    writer
+                        .flush()
+                        .map_err(|e| StorageError::Backend(format!("WAL flush error: {}", e)))?;
+                }
+            }
+            if buf.capacity() > 262_144 {
+                buf.shrink_to(4096);
+            }
+            Ok(())
+        });
+        write_res?;
         self.file_position
             .fetch_add(total_bytes as u64, Ordering::SeqCst);
         self.committed_lsn.fetch_max(commit_lsn, Ordering::AcqRel);

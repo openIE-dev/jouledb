@@ -91,6 +91,32 @@ impl Val {
             _ => Err("type mismatch: expected f64".into()),
         }
     }
+
+    fn encode_global(self) -> (u8, u64) {
+        match self {
+            Val::I32(v) => (0, (v as u32) as u64),
+            Val::I64(v) => (1, v as u64),
+            Val::F32(v) => (2, v.to_bits() as u64),
+            Val::F64(v) => (3, v.to_bits()),
+        }
+    }
+
+    fn decode_global(kind: u8, bits: u64) -> Self {
+        match kind {
+            0 => Val::I32((bits as u32) as i32),
+            1 => Val::I64(bits as i64),
+            2 => Val::F32(f32::from_bits(bits as u32)),
+            _ => Val::F64(f64::from_bits(bits)),
+        }
+    }
+}
+
+/// Optional snapshot capture / resume controls for [`execute_wasi_module_with_snapshot_opts`].
+#[derive(Debug, Clone, Default)]
+pub struct WasiSnapshotExecOpts {
+    pub resume_snapshot_id: Option<String>,
+    pub capture_snapshot_tag: Option<String>,
+    pub entrypoint: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -125,6 +151,12 @@ enum HostSyscall {
     JdbOutboxStage,
     /// `jouledb_env.jdb_energy_remaining_uj() -> i64`
     JdbEnergyRemainingUj,
+    /// `jouledb_env.jdb_snapshot_yield(tag_ptr, tag_len, resume_code) -> errno`
+    JdbSnapshotYield,
+    /// `jouledb_env.jdb_is_resumed() -> i32` (`1` when restored from a snapshot, `0` on fresh start)
+    JdbIsResumed,
+    /// `jouledb_env.jdb_resume_code() -> i32` (`resume_code` saved in the snapshot, `0` on fresh start)
+    JdbResumeCode,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +205,7 @@ struct OpenVfsFile {
 
 enum VmTrap {
     ProcExit(i32),
+    SnapshotYield { tag: Option<String>, resume_code: i32 },
     FuelExhausted(u64),
     Runtime(String),
 }
@@ -202,6 +235,8 @@ struct WasiVm<'a> {
     host_sql_ops: usize,
     host_ledger_ops: usize,
     host_outbox_ops: usize,
+    resumed_from_snapshot: bool,
+    resume_code_in: i32,
 }
 
 struct ByteCursor<'a> {
@@ -367,6 +402,9 @@ fn resolve_host_import(module: &str, name: &str) -> Result<HostSyscall, String> 
         "jdb_ledger_transfer" => Ok(HostSyscall::JdbLedgerTransfer),
         "jdb_outbox_stage" => Ok(HostSyscall::JdbOutboxStage),
         "jdb_energy_remaining_uj" => Ok(HostSyscall::JdbEnergyRemainingUj),
+        "jdb_snapshot_yield" => Ok(HostSyscall::JdbSnapshotYield),
+        "jdb_is_resumed" => Ok(HostSyscall::JdbIsResumed),
+        "jdb_resume_code" => Ok(HostSyscall::JdbResumeCode),
         _ => Err(format!("unsupported WASI/JouleDB import '{module}.{name}'")),
     }
 }
@@ -1050,6 +1088,28 @@ impl<'a> WasiVm<'a> {
             HostSyscall::JdbEnergyRemainingUj => {
                 let rem_fuel = self.fuel_limit.saturating_sub(self.fuel_used);
                 Ok(Some(Val::I64((rem_fuel / 1_000) as i64)))
+            }
+            HostSyscall::JdbIsResumed => Ok(Some(Val::I32(i32::from(self.resumed_from_snapshot)))),
+            HostSyscall::JdbResumeCode => Ok(Some(Val::I32(self.resume_code_in))),
+            HostSyscall::JdbSnapshotYield => {
+                if args.len() < 3 {
+                    return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                }
+                let tag_ptr = args[0].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let tag_len = args[1].as_i32().map_err(VmTrap::Runtime)? as u32;
+                let resume_code = args[2].as_i32().map_err(VmTrap::Runtime)?;
+                let tag = if tag_len > 0 {
+                    let Ok(s_bytes) = self.mem_slice(tag_ptr, tag_len) else {
+                        return Ok(Some(Val::I32(WASI_ERRNO_FAULT)));
+                    };
+                    let Ok(s) = std::str::from_utf8(s_bytes) else {
+                        return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
+                    };
+                    Some(s.to_string())
+                } else {
+                    None
+                };
+                Err(VmTrap::SnapshotYield { tag, resume_code })
             }
         }
     }
@@ -2042,19 +2102,57 @@ pub fn execute_wasi_module_with_executor(
     req: &WorldExecReq,
     t0: Instant,
 ) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    execute_wasi_module_with_snapshot_opts(
+        world_rt,
+        executor,
+        world,
+        norm_wasm_path,
+        bytes,
+        req,
+        &WasiSnapshotExecOpts::default(),
+        t0,
+    )
+}
+
+/// Execute or resume a `.wasm` binary inside `world` with optional content-addressed snapshot capture/restore!
+#[allow(clippy::too_many_arguments)]
+pub fn execute_wasi_module_with_snapshot_opts(
+    world_rt: &WorldRuntime,
+    executor: Option<&dyn QueryExecutor>,
+    world: &str,
+    norm_wasm_path: &str,
+    bytes: &[u8],
+    req: &WorldExecReq,
+    snap_opts: &WasiSnapshotExecOpts,
+    t0: Instant,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
     let parse_err =
         |msg: String| QueryErrorResponse::execution_error(&format!("Wasm decode error: {msg}"));
+    let module_blake3_hex = blake3::hash(bytes).to_hex().to_string();
     let (module, wasm_cache_hit) = compile_or_get_wasm_module(norm_wasm_path, bytes)?;
     let wasm_ver = module.wasm_ver;
 
-    // Locate entrypoint (`_start`, `main`, or `run`, or Wasm `start` section)
-    let entry_func = module
-        .exports
-        .get("_start")
-        .or_else(|| module.exports.get("main"))
-        .or_else(|| module.exports.get("run"))
-        .and_then(|&(k, idx)| (k == 0x00).then_some(idx))
-        .or(module.start_func);
+    // Locate entrypoint (explicit `snap_opts.entrypoint`, or `_start` / `main` / `run` / `start_func`)
+    let entry_func = if let Some(ref ep) = snap_opts.entrypoint {
+        let idx = module
+            .exports
+            .get(ep.as_str())
+            .and_then(|&(k, idx)| (k == 0x00).then_some(idx))
+            .ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!(
+                    "exported Wasm function '{ep}' not found in '{norm_wasm_path}'"
+                ))
+            })?;
+        Some(idx)
+    } else {
+        module
+            .exports
+            .get("_start")
+            .or_else(|| module.exports.get("main"))
+            .or_else(|| module.exports.get("run"))
+            .and_then(|&(k, idx)| (k == 0x00).then_some(idx))
+            .or(module.start_func)
+    };
 
     let Some(entry_idx) = entry_func else {
         // Valid header-only / library `.wasm` module with no runnable entrypoint
@@ -2064,9 +2162,8 @@ pub fn execute_wasi_module_with_executor(
             runtime_mode: format!("wasi-p2-sandbox(wasm_v{wasm_ver}, zero-ambient-env)"),
             exit_code: 0,
             stdout: format!(
-                "validated WASI module {norm_wasm_path} ({} bytes, blake3={})\n",
+                "validated WASI module {norm_wasm_path} ({} bytes, blake3={module_blake3_hex})\n",
                 bytes.len(),
-                blake3::hash(bytes).to_hex()
             ),
             stderr: String::new(),
             duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
@@ -2079,24 +2176,61 @@ pub fn execute_wasi_module_with_executor(
             host_sql_ops: 0,
             host_ledger_ops: 0,
             host_outbox_ops: 0,
+            snapshot_id: None,
+            resumed_from_snapshot: false,
         });
     };
 
     let max_pages = module.max_pages;
-    let mut memory = vec![0u8; module.init_pages * WASM_PAGE_BYTES];
-    for (off, dbytes) in &module.data_segments {
-        let end = off
-            .checked_add(dbytes.len())
-            .ok_or_else(|| parse_err("data segment overflow".into()))?;
-        if end > memory.len() {
-            let need_pages = end.div_ceil(WASM_PAGE_BYTES);
-            if need_pages > max_pages {
-                return Err(parse_err("data segment exceeds linear memory max".into()));
+    let (memory, globals, resumed_from_snapshot, resume_code_in) =
+        if let Some(ref resume_id) = snap_opts.resume_snapshot_id {
+            let snap = world_rt.get_wasm_snapshot(resume_id).ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!(
+                    "Wasm snapshot '{resume_id}' not found"
+                ))
+            })?;
+            if snap.module_blake3 != module_blake3_hex {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "snapshot '{resume_id}' module BLAKE3 mismatch ({} != {})",
+                    snap.module_blake3, module_blake3_hex
+                )));
             }
-            memory.resize(need_pages * WASM_PAGE_BYTES, 0);
-        }
-        memory[*off..end].copy_from_slice(dbytes);
-    }
+            let pages = (snap.memory_pages as usize)
+                .max(module.init_pages)
+                .min(max_pages);
+            let mut mem = vec![0u8; pages * WASM_PAGE_BYTES];
+            for (&chunk_idx, chunk_bytes) in &snap.chunks_4k {
+                let start_off =
+                    (chunk_idx as usize) * crate::world_commit::WASM_SNAPSHOT_CHUNK_BYTES;
+                let end_off = start_off.saturating_add(chunk_bytes.len());
+                if end_off <= mem.len() {
+                    mem[start_off..end_off].copy_from_slice(chunk_bytes);
+                }
+            }
+            let mut globs = module.init_globals.clone();
+            for (gi, &(gk, gv)) in snap.globals_encoded.iter().enumerate() {
+                if gi < globs.len() {
+                    globs[gi] = Val::decode_global(gk, gv);
+                }
+            }
+            (mem, globs, true, snap.resume_code)
+        } else {
+            let mut mem = vec![0u8; module.init_pages * WASM_PAGE_BYTES];
+            for (off, dbytes) in &module.data_segments {
+                let end = off
+                    .checked_add(dbytes.len())
+                    .ok_or_else(|| parse_err("data segment overflow".into()))?;
+                if end > mem.len() {
+                    let need_pages = end.div_ceil(WASM_PAGE_BYTES);
+                    if need_pages > max_pages {
+                        return Err(parse_err("data segment exceeds linear memory max".into()));
+                    }
+                    mem.resize(need_pages * WASM_PAGE_BYTES, 0);
+                }
+                mem[*off..end].copy_from_slice(dbytes);
+            }
+            (mem, module.init_globals.clone(), false, 0)
+        };
 
     let mut table = vec![None; module.init_table_len];
     for (off, fidxs) in &module.elem_segments {
@@ -2108,7 +2242,6 @@ pub fn execute_wasi_module_with_executor(
             table[*off + i] = Some(fi);
         }
     }
-    let globals = module.init_globals.clone();
 
     // Build zero-ambient-authority guest argv + env
     let mut guest_args = Vec::new();
@@ -2189,14 +2322,21 @@ pub fn execute_wasi_module_with_executor(
         host_sql_ops: 0,
         host_ledger_ops: 0,
         host_outbox_ops: 0,
+        resumed_from_snapshot,
+        resume_code_in,
     };
 
+    let mut yielded_snapshot: Option<(Option<String>, i32)> = None;
     let exit_code = match vm.call_func(entry_idx, entry_params, 0) {
         Ok(vals) => match vals.first() {
             Some(Val::I32(c)) => *c,
             _ => 0,
         },
         Err(VmTrap::ProcExit(code)) => code,
+        Err(VmTrap::SnapshotYield { tag, resume_code }) => {
+            yielded_snapshot = Some((tag, resume_code));
+            resume_code
+        }
         Err(VmTrap::FuelExhausted(lim)) => {
             return Err(QueryErrorResponse {
                 code: "57014".into(),
@@ -2252,6 +2392,32 @@ pub fn execute_wasi_module_with_executor(
         }
     }
 
+    // Record content-addressed Wasm snapshot if yielded via `jdb_snapshot_yield` or requested via `capture_snapshot_tag`!
+    let snapshot_id = if yielded_snapshot.is_some() || snap_opts.capture_snapshot_tag.is_some() {
+        let (eff_tag, eff_code) = match yielded_snapshot {
+            Some((ytag, ycode)) => (
+                ytag.or_else(|| snap_opts.capture_snapshot_tag.clone()),
+                ycode,
+            ),
+            None => (snap_opts.capture_snapshot_tag.clone(), exit_code),
+        };
+        let encoded_globals: Vec<(u8, u64)> =
+            vm.globals.iter().copied().map(Val::encode_global).collect();
+        let sum = world_rt.record_wasm_snapshot(
+            world,
+            norm_wasm_path,
+            &module_blake3_hex,
+            &vm.memory,
+            encoded_globals,
+            eff_code,
+            vm.fuel_used,
+            eff_tag,
+        )?;
+        Some(sum.snapshot_id)
+    } else {
+        None
+    };
+
     let new_vfs_root = world_rt.vfs_root_hex(world)?;
     Ok(WorldExecReceipt {
         world: world.to_string(),
@@ -2269,5 +2435,7 @@ pub fn execute_wasi_module_with_executor(
         host_sql_ops: vm.host_sql_ops,
         host_ledger_ops: vm.host_ledger_ops,
         host_outbox_ops: vm.host_outbox_ops,
+        snapshot_id,
+        resumed_from_snapshot,
     })
 }

@@ -795,6 +795,8 @@ impl DatabaseToolHandler {
             "world.mount_nfs" => self.handle_world_mount_nfs(&request),
             "world.exec" => self.handle_world_exec(&request),
             "world.webdav_info" => self.handle_world_webdav_info(&request),
+            "world.snapshot" => self.handle_world_snapshot(&request),
+            "world.resume_snapshot" => self.handle_world_resume_snapshot(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -1926,6 +1928,52 @@ impl DatabaseToolHandler {
 
     fn handle_world_webdav_info(&self, request: &ToolCallRequest) -> ToolCallResponse {
         self.query_sql(&request.id, "SHOW WORLD MOUNTS".into())
+    }
+
+    fn handle_world_snapshot(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let Some(wasm_path) = request
+            .arguments
+            .get("wasm_path")
+            .or_else(|| request.arguments.get("module"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: wasm_path");
+        };
+        let mut sql = format!(
+            "WORLD SNAPSHOT IN '{}' MODULE '{}'",
+            world.replace('\'', "''"),
+            wasm_path.replace('\'', "''")
+        );
+        if let Some(tag) = request.arguments.get("tag").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" TAG '{}'", tag.replace('\'', "''")));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_resume_snapshot(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(snapshot_id) = request
+            .arguments
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_id");
+        };
+        let mut sql = format!(
+            "WORLD RESUME SNAPSHOT '{}'",
+            snapshot_id.replace('\'', "''")
+        );
+        if let Some(world) = request.arguments.get("world").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" IN '{}'", world.replace('\'', "''")));
+        }
+        if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));
+        }
+        self.query_sql(&request.id, sql)
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

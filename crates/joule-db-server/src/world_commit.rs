@@ -222,6 +222,68 @@ struct RecordedDataConflict {
     pub resolution: Option<String>,
 }
 
+/// 4 KiB Copy-on-Write linear-memory page chunk size for content-addressed Wasm snapshots.
+pub const WASM_SNAPSHOT_CHUNK_BYTES: usize = 4_096;
+
+/// Immutable content-addressed Wasm sandbox snapshot (`snap-<blake3>`) capturing sparse non-zero
+/// `4 KiB` linear-memory chunks + Wasm globals + `WorldCommit` VFS/SQL/Ledger lineage.
+#[derive(Debug, Clone)]
+pub struct WorldSnapshotRecord {
+    pub snapshot_id: String,
+    pub world: String,
+    pub wasm_path: String,
+    pub module_blake3: String,
+    pub world_commit_id: String,
+    pub vfs_root: String,
+    pub memory_pages: u32,
+    pub chunks_4k: BTreeMap<u32, Arc<[u8]>>,
+    pub globals_encoded: Vec<(u8, u64)>,
+    pub resume_code: i32,
+    pub fuel_used: u64,
+    pub tag: Option<String>,
+    pub created_at_ms: u64,
+}
+
+/// Serializable metadata summary of a [`WorldSnapshotRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotSummary {
+    pub snapshot_id: String,
+    pub world: String,
+    pub wasm_path: String,
+    pub module_blake3: String,
+    pub world_commit_id: String,
+    pub vfs_root: String,
+    pub memory_pages: u32,
+    pub nonzero_chunks: usize,
+    pub stored_bytes: usize,
+    pub globals_count: usize,
+    pub resume_code: i32,
+    pub fuel_used: u64,
+    pub tag: Option<String>,
+    pub created_at_ms: u64,
+}
+
+impl WorldSnapshotRecord {
+    pub fn summary(&self) -> WorldSnapshotSummary {
+        WorldSnapshotSummary {
+            snapshot_id: self.snapshot_id.clone(),
+            world: self.world.clone(),
+            wasm_path: self.wasm_path.clone(),
+            module_blake3: self.module_blake3.clone(),
+            world_commit_id: self.world_commit_id.clone(),
+            vfs_root: self.vfs_root.clone(),
+            memory_pages: self.memory_pages,
+            nonzero_chunks: self.chunks_4k.len(),
+            stored_bytes: self.chunks_4k.values().map(|c| c.len()).sum(),
+            globals_count: self.globals_encoded.len(),
+            resume_code: self.resume_code,
+            fuel_used: self.fuel_used,
+            tag: self.tag.clone(),
+            created_at_ms: self.created_at_ms,
+        }
+    }
+}
+
 /// Canonical runtime unifying `JouleAgentFs` + `CapsuleEngine` + `JouleSpaceEngine` +
 /// `SqlBranchSandboxManager` + `FinancialLedger` + `DurableWorkflowCheckpointStore` + `KineticOutbox`.
 pub struct WorldRuntime {
@@ -236,6 +298,8 @@ pub struct WorldRuntime {
     outbox: RwLock<Vec<KineticOutboxEntry>>,
     data_conflicts: RwLock<BTreeMap<String, RecordedDataConflict>>,
     cached_vfs_snapshots: RwLock<HashMap<(String, String), Arc<BTreeMap<String, Vec<u8>>>>>,
+    wasm_snapshots: RwLock<BTreeMap<String, Arc<WorldSnapshotRecord>>>,
+    wasm_snapshot_order: RwLock<Vec<String>>,
     mount_registry: Arc<crate::world_mount::WorldMountRegistry>,
 }
 
@@ -322,8 +386,146 @@ impl WorldRuntime {
             outbox: RwLock::new(Vec::new()),
             data_conflicts: RwLock::new(BTreeMap::new()),
             cached_vfs_snapshots: RwLock::new(HashMap::new()),
+            wasm_snapshots: RwLock::new(BTreeMap::new()),
+            wasm_snapshot_order: RwLock::new(Vec::new()),
             mount_registry: Arc::new(crate::world_mount::WorldMountRegistry::new()),
         }
+    }
+
+    /// Capture a content-addressed `BLAKE3` snapshot (`snap-<hex>`) of a Wasm sandbox's sparse
+    /// non-zero `4 KiB` linear-memory chunks + globals + `WorldCommit` VFS/branch lineage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_wasm_snapshot(
+        &self,
+        world: &str,
+        wasm_path: &str,
+        module_blake3: &str,
+        memory: &[u8],
+        globals_encoded: Vec<(u8, u64)>,
+        resume_code: i32,
+        fuel_used: u64,
+        tag: Option<String>,
+    ) -> Result<WorldSnapshotSummary, QueryErrorResponse> {
+        let vfs_root = self.vfs_root_hex(world)?;
+        let world_commit_id = self
+            .worlds
+            .read()
+            .ok()
+            .and_then(|m| m.get(world).map(|d| d.head_commit_id.clone()))
+            .ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!("world '{world}' not found"))
+            })?;
+        let memory_pages = (memory.len() / 65_536) as u32;
+        let mut chunks_4k: BTreeMap<u32, Arc<[u8]>> = BTreeMap::new();
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"jdb-wasm-snap-v1:");
+        hasher.update(module_blake3.as_bytes());
+        hasher.update(b":");
+        hasher.update(vfs_root.as_bytes());
+        hasher.update(&memory_pages.to_le_bytes());
+        hasher.update(&resume_code.to_le_bytes());
+        if let Some(ref t) = tag {
+            hasher.update(b":tag:");
+            hasher.update(t.as_bytes());
+        }
+        for (cidx, chunk) in memory.chunks(WASM_SNAPSHOT_CHUNK_BYTES).enumerate() {
+            if chunk.iter().any(|&b| b != 0) {
+                let ci = cidx as u32;
+                hasher.update(&ci.to_le_bytes());
+                hasher.update(blake3::hash(chunk).as_bytes());
+                chunks_4k.insert(ci, Arc::<[u8]>::from(chunk));
+            }
+        }
+        for &(gk, gv) in &globals_encoded {
+            hasher.update(&[gk]);
+            hasher.update(&gv.to_le_bytes());
+        }
+        let snapshot_id = format!("snap-{}", &hasher.finalize().to_hex()[..32]);
+        let rec = Arc::new(WorldSnapshotRecord {
+            snapshot_id: snapshot_id.clone(),
+            world: world.to_string(),
+            wasm_path: wasm_path.to_string(),
+            module_blake3: module_blake3.to_string(),
+            world_commit_id,
+            vfs_root,
+            memory_pages,
+            chunks_4k,
+            globals_encoded,
+            resume_code,
+            fuel_used,
+            tag,
+            created_at_ms: now_ms(),
+        });
+        let summary = rec.summary();
+        if let Ok(mut map) = self.wasm_snapshots.write() {
+            let is_new = !map.contains_key(&snapshot_id);
+            map.insert(snapshot_id.clone(), rec);
+            if is_new && let Ok(mut ord) = self.wasm_snapshot_order.write() {
+                ord.push(snapshot_id);
+            }
+        }
+        Ok(summary)
+    }
+
+    pub fn get_wasm_snapshot(&self, snapshot_id: &str) -> Option<Arc<WorldSnapshotRecord>> {
+        self.wasm_snapshots
+            .read()
+            .ok()
+            .and_then(|m| m.get(snapshot_id).cloned())
+    }
+
+    pub fn list_wasm_snapshots(&self, world_filter: Option<&str>) -> Vec<WorldSnapshotSummary> {
+        let (Ok(ord), Ok(map)) = (self.wasm_snapshot_order.read(), self.wasm_snapshots.read())
+        else {
+            return Vec::new();
+        };
+        ord.iter()
+            .filter_map(|id| map.get(id))
+            .filter(|r| world_filter.is_none_or(|w| w.eq_ignore_ascii_case("all") || r.world == w))
+            .map(|r| r.summary())
+            .collect()
+    }
+
+    pub fn virtual_table_snapshots(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "snapshot_id".into(),
+            "world".into(),
+            "wasm_path".into(),
+            "module_blake3".into(),
+            "world_commit_id".into(),
+            "vfs_root".into(),
+            "memory_pages".into(),
+            "nonzero_chunks".into(),
+            "stored_bytes".into(),
+            "globals_count".into(),
+            "resume_code".into(),
+            "fuel_used".into(),
+            "tag".into(),
+            "created_at_ms".into(),
+        ];
+        let rows = self
+            .list_wasm_snapshots(None)
+            .into_iter()
+            .map(|s| {
+                vec![
+                    serde_json::json!(s.snapshot_id),
+                    serde_json::json!(s.world),
+                    serde_json::json!(s.wasm_path),
+                    serde_json::json!(s.module_blake3),
+                    serde_json::json!(s.world_commit_id),
+                    serde_json::json!(s.vfs_root),
+                    serde_json::json!(s.memory_pages as i64),
+                    serde_json::json!(s.nonzero_chunks as i64),
+                    serde_json::json!(s.stored_bytes as i64),
+                    serde_json::json!(s.globals_count as i64),
+                    serde_json::json!(s.resume_code),
+                    serde_json::json!(s.fuel_used as i64),
+                    serde_json::json!(s.tag),
+                    serde_json::json!(s.created_at_ms as i64),
+                ]
+            })
+            .collect();
+        (cols, rows)
     }
 
     pub fn mount_registry(&self) -> &Arc<crate::world_mount::WorldMountRegistry> {
@@ -1398,6 +1600,7 @@ impl WorldRuntime {
                 let worlds = self.list_active_worlds();
                 Some(self.mount_registry.virtual_table_mounts(&worlds))
             }
+            "sys_world_snapshots" => Some(self.virtual_table_snapshots()),
             _ => None,
         }
     }
@@ -2004,6 +2207,7 @@ pub fn is_world_sql(sql: &str) -> bool {
         || up == "SHOW WORLDS"
         || up.starts_with("SHOW WORLDS;")
         || up.starts_with("SHOW WORLD MOUNTS")
+        || up.starts_with("SHOW WORLD SNAPSHOTS")
         || up.starts_with("COMMIT WORLD")
         || up.starts_with("DIFF WORLD ")
         || up.starts_with("MERGE WORLD ")
@@ -2042,6 +2246,14 @@ pub fn execute_world_sql(
             let worlds = world_rt.list_active_worlds();
             let (cols, rows) = world_rt.mount_registry().virtual_table_mounts(&worlds);
             Ok(world_rows_resp(cols, rows, None, start, "world-mount-list"))
+        }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("SNAPSHOTS")) =>
+        {
+            let (cols, rows) = world_rt.virtual_table_snapshots();
+            Ok(world_rows_resp(cols, rows, None, start, "world-snapshot-list"))
         }
         ("FORK" | "CREATE", "WORLD") => {
             let name = toks.get(2).cloned().ok_or_else(|| {
@@ -2791,6 +3003,7 @@ fn execute_world_subcommand(
                     "files_modified".into(),
                     "files_deleted".into(),
                     "new_vfs_root".into(),
+                    "snapshot_id".into(),
                 ],
                 vec![vec![
                     serde_json::json!(rec.world),
@@ -2802,10 +3015,203 @@ fn execute_world_subcommand(
                     serde_json::json!(rec.files_modified.len() as i64),
                     serde_json::json!(rec.files_deleted.len() as i64),
                     serde_json::json!(rec.new_vfs_root),
+                    serde_json::json!(rec.snapshot_id),
                 ]],
                 Some(rec.files_created.len() + rec.files_modified.len() + rec.files_deleted.len()),
                 start,
                 "world-exec-cow-overlay",
+            ))
+        }
+        ("SNAPSHOT", _) => {
+            // WORLD SNAPSHOT [IN <world>] MODULE '<wasm_path>' [TAG '<tag>'] [ARGS '...'] [TIMEOUT_MS <u64>]
+            let mut world = default_world.to_string();
+            let mut wasm_path = String::new();
+            let mut tag: Option<String> = None;
+            let mut args: Vec<String> = Vec::new();
+            let mut timeout_ms = None;
+            let mut i = 2usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "MODULE" | "CMD" | "PROGRAM" => {
+                        i += 1;
+                        wasm_path = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "TAG" => {
+                        i += 1;
+                        tag = toks.get(i).cloned();
+                    }
+                    "ARGS" => {
+                        i += 1;
+                        if let Some(raw_args) = toks.get(i) {
+                            if let Ok(parsed_json) = serde_json::from_str::<Vec<String>>(raw_args) {
+                                args.extend(parsed_json);
+                            } else {
+                                args.extend(tokenize_world_sql(raw_args));
+                            }
+                        }
+                    }
+                    "TIMEOUT_MS" => {
+                        i += 1;
+                        timeout_ms = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    other if wasm_path.is_empty() && other.ends_with(".WASM") => {
+                        wasm_path = toks[i].clone();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if wasm_path.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD SNAPSHOT requires MODULE '<wasm_path>'",
+                    1,
+                    1,
+                ));
+            }
+            let rec = crate::world_mount::snapshot_in_world(
+                world_rt,
+                Some(main_executor),
+                &world,
+                &wasm_path,
+                tag.unwrap_or_else(|| "manual-snapshot".into()),
+                args,
+                timeout_ms,
+            )?;
+            let snap_id = rec.snapshot_id.clone().unwrap_or_default();
+            let snap_meta = world_rt.get_wasm_snapshot(&snap_id);
+            let (pages, chunks, stored_b) = snap_meta
+                .as_ref()
+                .map(|s| {
+                    let sum = s.summary();
+                    (sum.memory_pages, sum.nonzero_chunks, sum.stored_bytes)
+                })
+                .unwrap_or((0, 0, 0));
+            Ok(world_rows_resp(
+                vec![
+                    "snapshot_id".into(),
+                    "world".into(),
+                    "exit_code".into(),
+                    "memory_pages".into(),
+                    "nonzero_chunks".into(),
+                    "stored_bytes".into(),
+                    "new_vfs_root".into(),
+                    "stdout".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(snap_id),
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.exit_code),
+                    serde_json::json!(pages as i64),
+                    serde_json::json!(chunks as i64),
+                    serde_json::json!(stored_b as i64),
+                    serde_json::json!(rec.new_vfs_root),
+                    serde_json::json!(rec.stdout),
+                ]],
+                Some(1),
+                start,
+                "world-wasm-snapshot",
+            ))
+        }
+        ("RESUME", _) => {
+            // WORLD RESUME [SNAPSHOT] '<snapshot_id>' [IN <world>] [ENTRYPOINT '<fn>'] [TAG '<tag>'] [ARGS '...'] [TIMEOUT_MS <u64>]
+            let mut snap_id = String::new();
+            let mut world_override: Option<String> = None;
+            let mut entrypoint: Option<String> = None;
+            let mut capture_tag: Option<String> = None;
+            let mut args: Vec<String> = Vec::new();
+            let mut timeout_ms = None;
+            let mut i = 2usize;
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("SNAPSHOT"))
+            {
+                snap_id = toks.get(3).cloned().unwrap_or_default();
+                i = 4;
+            } else if let Some(t2) = toks.get(2) {
+                snap_id = t2.clone();
+                i = 3;
+            }
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world_override = toks.get(i).cloned();
+                    }
+                    "ENTRYPOINT" | "FUNC" => {
+                        i += 1;
+                        entrypoint = toks.get(i).cloned();
+                    }
+                    "TAG" => {
+                        i += 1;
+                        capture_tag = toks.get(i).cloned();
+                    }
+                    "ARGS" => {
+                        i += 1;
+                        if let Some(raw_args) = toks.get(i) {
+                            if let Ok(parsed_json) = serde_json::from_str::<Vec<String>>(raw_args) {
+                                args.extend(parsed_json);
+                            } else {
+                                args.extend(tokenize_world_sql(raw_args));
+                            }
+                        }
+                    }
+                    "TIMEOUT_MS" => {
+                        i += 1;
+                        timeout_ms = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if snap_id.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD RESUME requires SNAPSHOT '<snapshot_id>'",
+                    1,
+                    1,
+                ));
+            }
+            let snap_rec = world_rt.get_wasm_snapshot(&snap_id).ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!(
+                    "Wasm snapshot '{snap_id}' not found"
+                ))
+            })?;
+            let target_world = world_override.unwrap_or_else(|| snap_rec.world.clone());
+            let rec = crate::world_mount::resume_snapshot_in_world(
+                world_rt,
+                Some(main_executor),
+                &target_world,
+                &snap_id,
+                entrypoint,
+                capture_tag,
+                args,
+                timeout_ms,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "resumed_from_snapshot".into(),
+                    "exit_code".into(),
+                    "stdout".into(),
+                    "stderr".into(),
+                    "new_vfs_root".into(),
+                    "next_snapshot_id".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.resumed_from_snapshot),
+                    serde_json::json!(rec.exit_code),
+                    serde_json::json!(rec.stdout),
+                    serde_json::json!(rec.stderr),
+                    serde_json::json!(rec.new_vfs_root),
+                    serde_json::json!(rec.snapshot_id),
+                ]],
+                Some(rec.files_created.len() + rec.files_modified.len() + rec.files_deleted.len()),
+                start,
+                "world-wasm-resume",
             ))
         }
         _ => Err(QueryErrorResponse::syntax_error(

@@ -386,8 +386,13 @@ where
     // during an Extended Query Protocol message (`P`/`B`/`D`/`E`), discard
     // subsequent pipelined extended messages until the next `Sync` (`S`).
     let mut discard_until_sync = false;
+    // Reusable per-connection frame buffer (`0` heap allocs across `Q`/`P`/`B`/`D`/`E`/`S`/`C`/`H`!)
+    let mut frame_buf: Vec<u8> = Vec::with_capacity(512);
 
     loop {
+        if frame_buf.capacity() > 65_536 {
+            frame_buf.shrink_to(1024);
+        }
         // Read message type byte (with idle timeout to prevent connection hoarding)
         let msg_type =
             match tokio::time::timeout(IDLE_TIMEOUT, AsyncReadExt::read_u8(&mut reader)).await {
@@ -426,9 +431,9 @@ where
 
         if discard_until_sync && matches!(msg_type, b'P' | b'B' | b'D' | b'E' | b'C' | b'H') {
             if body_len > 0 {
-                let mut skipped = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut skipped)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
             }
@@ -442,19 +447,23 @@ where
             b'Q' => {
                 discard_until_sync = false;
                 // Simple Query
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                // Strip null terminator
-                let sql =
-                    String::from_utf8_lossy(&body[..body.len().saturating_sub(1)]).to_string();
-                let sql = sql.trim().to_string();
+                // Strip null terminator & trim without intermediate String allocs when UTF-8
+                let raw_slice = &frame_buf[..frame_buf.len().saturating_sub(1)];
+                let sql: std::borrow::Cow<'_, str> = match std::str::from_utf8(raw_slice) {
+                    Ok(s) => std::borrow::Cow::Borrowed(s.trim()),
+                    Err(_) => std::borrow::Cow::Owned(
+                        String::from_utf8_lossy(raw_slice).trim().to_string(),
+                    ),
+                };
 
                 if sql.is_empty() {
                     write_empty_query_response(&mut writer).await?;
@@ -506,11 +515,12 @@ where
 
             b'P' => {
                 // Parse (Extended Query) — extract statement name and SQL
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
+                let body = &frame_buf[..];
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
@@ -584,17 +594,18 @@ where
 
             b'B' => {
                 // Bind — extract portal name, statement name, and parameters
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
+                let body = &frame_buf[..];
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                let (portal_name, offset) = extract_cstring(&body, 0);
-                let (stmt_name, mut offset) = extract_cstring(&body, offset);
+                let (portal_name, offset) = extract_cstring(body, 0);
+                let (stmt_name, mut offset) = extract_cstring(body, offset);
 
                 // Parameter format codes (0 text, 1 binary; one code applies to all)
                 let mut param_formats: Vec<i16> = Vec::new();
@@ -612,22 +623,24 @@ where
                         .await?;
                         continue;
                     }
-                    for k in 0..n {
-                        param_formats.push(i16::from_be_bytes([
-                            body[offset + 2 * k],
-                            body[offset + 2 * k + 1],
-                        ]));
+                    if n > 0 {
+                        param_formats.reserve(n);
+                        for k in 0..n {
+                            param_formats.push(i16::from_be_bytes([
+                                body[offset + 2 * k],
+                                body[offset + 2 * k + 1],
+                            ]));
+                        }
                     }
                     offset += skip;
                 }
-                let stmt_oids = conn_state
+                let stmt_oids_ref = conn_state
                     .param_oids
                     .get(&stmt_name)
-                    .cloned()
-                    .unwrap_or_default();
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
 
                 // Parse parameter values
-                let mut params = Vec::new();
                 let num_params = if offset + 2 <= body.len() {
                     let n = i16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
                     offset += 2;
@@ -635,6 +648,7 @@ where
                 } else {
                     0
                 };
+                let mut params = Vec::with_capacity(num_params);
 
                 for _ in 0..num_params {
                     if offset + 4 > body.len() {
@@ -661,7 +675,7 @@ where
                                 1 => param_formats[0],
                                 _ => param_formats.get(k).copied().unwrap_or(0),
                             };
-                            let oid = stmt_oids.get(k).copied().unwrap_or(0);
+                            let oid = stmt_oids_ref.get(k).copied().unwrap_or(0);
                             params.push(decode_param(&body[offset..offset + param_len], fmt, oid));
                             offset += param_len;
                         }
@@ -673,33 +687,31 @@ where
                 if offset + 2 <= body.len() {
                     let n = i16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
                     offset += 2;
-                    for k in 0..n {
-                        if offset + 2 * k + 2 > body.len() {
-                            break;
+                    if n > 0 {
+                        result_formats.reserve(n);
+                        for k in 0..n {
+                            if offset + 2 * k + 2 > body.len() {
+                                break;
+                            }
+                            result_formats.push(i16::from_be_bytes([
+                                body[offset + 2 * k],
+                                body[offset + 2 * k + 1],
+                            ]));
                         }
-                        result_formats.push(i16::from_be_bytes([
-                            body[offset + 2 * k],
-                            body[offset + 2 * k + 1],
-                        ]));
                     }
                 }
 
                 // Look up the prepared statement and create a portal
-                let lookup_name = if stmt_name.is_empty() {
-                    "".to_string()
-                } else {
-                    stmt_name.clone()
-                };
-                if let Some(stmt) = conn_state.prepared_statements.get(&lookup_name) {
+                if let Some(stmt) = conn_state.prepared_statements.get(&stmt_name) {
                     let sql = stmt.sql.clone();
                     let stmt_oids = conn_state
                         .select_cols
-                        .get(&lookup_name)
+                        .get(&stmt_name)
                         .and_then(|opt| opt.as_ref().map(|v| v.iter().map(|(_, o)| *o).collect()));
                     conn_state.portals.insert(
                         portal_name,
                         Portal {
-                            statement_name: lookup_name,
+                            statement_name: stmt_name,
                             sql,
                             params,
                             result_formats,
@@ -721,18 +733,19 @@ where
 
             b'D' => {
                 // Describe
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
+                let body = &frame_buf[..];
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
                 if !body.is_empty() {
                     let describe_type = body[0]; // 'S' = statement, 'P' = portal
-                    let (name, _) = extract_cstring(&body, 1);
+                    let (name, _) = extract_cstring(body, 1);
 
                     if describe_type == b'S' {
                         // Describe Statement — send ParameterDescription + RowDescription
@@ -854,23 +867,53 @@ where
 
             b'E' => {
                 // Execute — look up portal and execute query
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                let (portal_name, _offset) = extract_cstring(&body, 0);
+                let (portal_name, max_rows_off) = extract_cstring(&frame_buf, 0);
+                let max_rows = if max_rows_off + 4 <= frame_buf.len() {
+                    i32::from_be_bytes([
+                        frame_buf[max_rows_off],
+                        frame_buf[max_rows_off + 1],
+                        frame_buf[max_rows_off + 2],
+                        frame_buf[max_rows_off + 3],
+                    ])
+                } else {
+                    0
+                };
 
-                if let Some(portal) = conn_state.portals.get_mut(&portal_name) {
-                    let raw_sql = portal.sql.clone();
-                    let portal_params = portal.params.clone();
-                    let formats = portal.result_formats.clone();
-                    let cached = portal.described.take();
-                    let portal_oids = portal.described_oids.clone();
+                // Zero-clone fast path for the unnamed portal `""` run to completion (`max_rows == 0`)
+                let taken_or_cloned = if portal_name.is_empty() && max_rows == 0 {
+                    conn_state.portals.remove("").map(|p| {
+                        (
+                            p.sql,
+                            p.params,
+                            p.result_formats,
+                            p.described,
+                            p.described_oids,
+                        )
+                    })
+                } else {
+                    conn_state.portals.get_mut(&portal_name).map(|p| {
+                        (
+                            p.sql.clone(),
+                            p.params.clone(),
+                            p.result_formats.clone(),
+                            p.described.take(),
+                            p.described_oids.clone(),
+                        )
+                    })
+                };
+
+                if let Some((raw_sql, portal_params, formats, cached, portal_oids)) =
+                    taken_or_cloned
+                {
                     let timeout = if config.query_timeout_ms > 0 {
                         Some(config.query_timeout_ms)
                     } else {
@@ -901,9 +944,9 @@ where
                         None if portal_params.is_empty() => {
                             run_statement(&raw_sql, &executor, &mut conn_state, timeout)
                         }
-                        None => run_statement_with_args(
+                        None => run_statement_with_args_owned(
                             &raw_sql,
-                            &portal_params,
+                            portal_params,
                             &executor,
                             &mut conn_state,
                             timeout,
@@ -938,9 +981,9 @@ where
                 // Sync — marks end of extended query protocol message group
                 discard_until_sync = false;
                 if body_len > 0 {
-                    let mut body = vec![0u8; body_len];
+                    frame_buf.resize(body_len, 0);
                     reader
-                        .read_exact(&mut body)
+                        .read_exact(&mut frame_buf)
                         .await
                         .map_err(|e| PgWireError::Io(e.to_string()))?;
                 }
@@ -973,9 +1016,9 @@ where
 
             b'C' => {
                 // Close — destroy a prepared statement or portal
-                let mut body = vec![0u8; body_len];
+                frame_buf.resize(body_len, 0);
                 reader
-                    .read_exact(&mut body)
+                    .read_exact(&mut frame_buf)
                     .await
                     .map_err(|e| PgWireError::Io(e.to_string()))?;
                 stats
@@ -993,9 +1036,9 @@ where
                 // client bytes are buffered; inside `[B][D][E][H]`xN pipelines, coalesce
                 // buffered frames into a single TCP send on drain or `Sync` ('S').
                 if body_len > 0 {
-                    let mut body = vec![0u8; body_len];
+                    frame_buf.resize(body_len, 0);
                     reader
-                        .read_exact(&mut body)
+                        .read_exact(&mut frame_buf)
                         .await
                         .map_err(|e| PgWireError::Io(e.to_string()))?;
                 }
@@ -1018,9 +1061,9 @@ where
             other => {
                 // Skip unknown messages
                 if body_len > 0 {
-                    let mut body = vec![0u8; body_len];
+                    frame_buf.resize(body_len, 0);
                     reader
-                        .read_exact(&mut body)
+                        .read_exact(&mut frame_buf)
                         .await
                         .map_err(|e| PgWireError::Io(e.to_string()))?;
                 }
@@ -1484,16 +1527,104 @@ where
 }
 
 fn is_tx_begin(sql: &str) -> bool {
-    let u = sql.trim_start().to_ascii_uppercase();
-    u.starts_with("BEGIN") || u.starts_with("START TRANSACTION")
+    let t = sql.trim_start().as_bytes();
+    (t.len() >= 5 && t[..5].eq_ignore_ascii_case(b"BEGIN"))
+        || (t.len() >= 17 && t[..17].eq_ignore_ascii_case(b"START TRANSACTION"))
 }
 
 fn is_tx_end(sql: &str) -> bool {
-    let u = sql.trim_start().to_ascii_uppercase();
-    u.starts_with("COMMIT")
-        || u.starts_with("ROLLBACK")
-        || u.starts_with("END")
-        || u.starts_with("ABORT")
+    let t = sql.trim_start().as_bytes();
+    (t.len() >= 6 && t[..6].eq_ignore_ascii_case(b"COMMIT"))
+        || (t.len() >= 8 && t[..8].eq_ignore_ascii_case(b"ROLLBACK"))
+        || (t.len() >= 3 && t[..3].eq_ignore_ascii_case(b"END") && t.get(3).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
+        || (t.len() >= 5 && t[..5].eq_ignore_ascii_case(b"ABORT") && t.get(5).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
+}
+
+/// Returns `true` for sub-`5 µs` pure-RAM OLTP statements that never block on `fdatasync`
+/// or multi-table analytical scans, avoiding `tokio::task::block_in_place` scheduler thrashing
+/// across 16+ concurrent TCP connections (`COMMIT` and analytical scans still use `block_in_place`).
+#[inline]
+fn is_sub10us_oltp_ram_stmt(sql: &str, in_explicit_tx: bool) -> bool {
+    let b = sql.trim_start().as_bytes();
+    if is_tx_begin(sql)
+        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"ROLLBACK"))
+    {
+        return true;
+    }
+    if in_explicit_tx {
+        // In-transaction `INSERT INTO <table> ... VALUES (...)` stages solely in `tx.write_set` (~1 µs)
+        if b.len() >= 12
+            && b[..12].eq_ignore_ascii_case(b"INSERT INTO ")
+            && contains_ascii_ci(b, b" values")
+            && !contains_ascii_ci(b, b" select ")
+        {
+            return true;
+        }
+        // In-transaction point `UPDATE <table> SET ... WHERE <col> = ...` (~2 µs)
+        if b.len() >= 7
+            && b[..7].eq_ignore_ascii_case(b"UPDATE ")
+            && contains_ascii_ci(b, b" where ")
+            && b.contains(&b'=')
+            && !contains_ascii_ci(b, b" select ")
+        {
+            return true;
+        }
+    }
+    // Single-table equality `SELECT ... FROM <table> WHERE <col> = ...` (`eq_row_shards` / `eq_agg_shards` ~1 µs)
+    if b.len() >= 7
+        && b[..7].eq_ignore_ascii_case(b"SELECT ")
+        && contains_ascii_ci(b, b" where ")
+        && b.contains(&b'=')
+        && !contains_ascii_ci(b, b" join ")
+        && !contains_ascii_ci(b, b" group ")
+        && !contains_ascii_ci(b, b" order ")
+        && !contains_ascii_ci(b, b" union ")
+        && !contains_ascii_ci(b, b" having ")
+        && !contains_ascii_ci(b, b"(select")
+        && !contains_ascii_ci(b, b" over")
+        && !b.contains(&b',') // conservative: wait, `SELECT balance, branch_id` has `,`! Check `FROM` tail instead!
+    {
+        return true;
+    }
+    if b.len() >= 7
+        && b[..7].eq_ignore_ascii_case(b"SELECT ")
+        && contains_ascii_ci(b, b" where ")
+        && b.contains(&b'=')
+        && !contains_ascii_ci(b, b" join ")
+        && !contains_ascii_ci(b, b" group ")
+        && !contains_ascii_ci(b, b" order ")
+        && !contains_ascii_ci(b, b" union ")
+        && !contains_ascii_ci(b, b" having ")
+        && !contains_ascii_ci(b, b"(select")
+        && !contains_ascii_ci(b, b" over")
+    {
+        // Ensure no comma-join in `FROM a, b WHERE ...`
+        if let Some(from_pos) = find_ascii_ci(b, b" from ") {
+            let after_from = &b[from_pos + 6..];
+            if let Some(where_rel) = find_ascii_ci(after_from, b" where ") {
+                if !after_from[..where_rel].contains(&b',') {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let end = haystack.len() - needle_lower.len();
+    let mut i = 0;
+    while i <= end {
+        if haystack[i..i + needle_lower.len()].eq_ignore_ascii_case(needle_lower) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 /// Infer PostgreSQL type OIDs from the first row of data
@@ -1512,9 +1643,10 @@ fn run_statement(
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
 ) -> Result<QueryResponse, QueryErrorResponse> {
-    run_statement_with_args(sql, &[], executor, conn_state, query_timeout_ms)
+    run_statement_with_args_owned(sql, Vec::new(), executor, conn_state, query_timeout_ms)
 }
 
+#[allow(dead_code)]
 fn run_statement_with_args(
     sql: &str,
     args: &[serde_json::Value],
@@ -1522,9 +1654,19 @@ fn run_statement_with_args(
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
 ) -> Result<QueryResponse, QueryErrorResponse> {
+    run_statement_with_args_owned(sql, args.to_vec(), executor, conn_state, query_timeout_ms)
+}
+
+fn run_statement_with_args_owned(
+    sql: &str,
+    args: Vec<serde_json::Value>,
+    executor: &Arc<dyn QueryExecutor>,
+    conn_state: &mut ConnectionState,
+    query_timeout_ms: Option<u64>,
+) -> Result<QueryResponse, QueryErrorResponse> {
     let t = std::time::Instant::now();
-    // Skip `tokio::task::block_in_place` scheduler migration on pure-RAM ~500ns `BEGIN`!
-    let r = if !is_tx_begin(sql)
+    // Skip `tokio::task::block_in_place` scheduler migration on sub-5µs pure-RAM OLTP statements!
+    let r = if !is_sub10us_oltp_ram_stmt(sql, conn_state.in_explicit_transaction)
         && tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
@@ -1542,7 +1684,7 @@ fn run_statement_with_args(
 
 fn run_statement_inner(
     sql: &str,
-    args: &[serde_json::Value],
+    args: Vec<serde_json::Value>,
     executor: &Arc<dyn QueryExecutor>,
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
@@ -1556,59 +1698,69 @@ fn run_statement_inner(
         return Ok(r);
     }
     {
-        // Session commands drivers issue or JouleDB session branch/guardrail GUCs.
-        let t = sql.trim().trim_end_matches(';').trim();
-        let u = t.to_ascii_uppercase();
-        let mut w = u.split_whitespace();
-        let first = w.next().unwrap_or("");
-        if matches!(first, "CREATE" | "DROP" | "ALTER" | "TRUNCATE") {
-            conn_state.describe_cache.clear();
-            conn_state.select_cols.clear();
-        }
-        if first == "DEALLOCATE" || u == "DISCARD ALL" {
-            let name = t
-                .split_whitespace()
-                .last()
-                .unwrap_or("")
-                .trim_matches('"')
-                .to_string();
-            if u == "DISCARD ALL" || name.eq_ignore_ascii_case("ALL") {
-                conn_state.prepared_statements = PreparedStatementCache::new(256);
-                conn_state.param_oids.clear();
-                conn_state.select_cols.clear();
+        // Fast lead-byte check so 99.9% of `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`BEGIN`/`COMMIT`
+        // skip allocating `t.to_ascii_uppercase()` on every statement!
+        let lead = sql.trim_start().as_bytes();
+        let may_be_session_or_ddl = lead.first().is_some_and(|b| {
+            matches!(
+                b.to_ascii_uppercase(),
+                b'C' | b'D' | b'A' | b'T' | b'S' | b'R'
+            ) && !(lead.len() >= 7 && lead[..7].eq_ignore_ascii_case(b"SELECT "))
+                && !(lead.len() >= 6 && lead[..6].eq_ignore_ascii_case(b"COMMIT"))
+                && !(lead.len() >= 8 && lead[..8].eq_ignore_ascii_case(b"ROLLBACK"))
+                && !(lead.len() >= 7 && lead[..7].eq_ignore_ascii_case(b"DELETE "))
+        });
+        if may_be_session_or_ddl {
+            let t = sql.trim().trim_end_matches(';').trim();
+            let u = t.to_ascii_uppercase();
+            let mut w = u.split_whitespace();
+            let first = w.next().unwrap_or("");
+            if matches!(first, "CREATE" | "DROP" | "ALTER" | "TRUNCATE") {
                 conn_state.describe_cache.clear();
-                conn_state.active_branch = None;
-            } else {
-                conn_state.prepared_statements.remove(&name);
-                conn_state.param_oids.remove(&name);
-                conn_state.select_cols.remove(&name);
+                conn_state.select_cols.clear();
             }
-            return Ok(empty_response());
-        }
-        if first == "SET" || first == "RESET" {
-            if u.contains("JOULEDB.") {
-                // Forward `SET jouledb.*` / `RESET jouledb.*` to the executor for branch & guardrail enforcement
-                if first == "RESET" && u.contains("JOULEDB.BRANCH") {
+            if first == "DEALLOCATE" || u == "DISCARD ALL" {
+                let name = t
+                    .split_whitespace()
+                    .last()
+                    .unwrap_or("")
+                    .trim_matches('"')
+                    .to_string();
+                if u == "DISCARD ALL" || name.eq_ignore_ascii_case("ALL") {
+                    conn_state.prepared_statements = PreparedStatementCache::new(256);
+                    conn_state.param_oids.clear();
+                    conn_state.select_cols.clear();
+                    conn_state.describe_cache.clear();
                     conn_state.active_branch = None;
-                    return Ok(empty_response());
+                } else {
+                    conn_state.prepared_statements.remove(&name);
+                    conn_state.param_oids.remove(&name);
+                    conn_state.select_cols.remove(&name);
                 }
-                if first == "SET"
-                    && u.contains("JOULEDB.BRANCH")
-                    && let Some((_, rhs)) = t.split_once('=')
-                {
-                    let bname = rhs.trim().trim_matches('\'').trim_matches('"').to_string();
-                    conn_state.active_branch =
-                        if bname.eq_ignore_ascii_case("main") || bname.is_empty() {
-                            None
-                        } else {
-                            Some(bname)
-                        };
-                    return Ok(empty_response());
-                }
-            } else {
-                // Standard PostgreSQL session GUCs (extra_float_digits, application_name, DateStyle,
-                // TimeZone, ...) are accepted and have no effect on results.
                 return Ok(empty_response());
+            }
+            if first == "SET" || first == "RESET" {
+                if u.contains("JOULEDB.") {
+                    if first == "RESET" && u.contains("JOULEDB.BRANCH") {
+                        conn_state.active_branch = None;
+                        return Ok(empty_response());
+                    }
+                    if first == "SET"
+                        && u.contains("JOULEDB.BRANCH")
+                        && let Some((_, rhs)) = t.split_once('=')
+                    {
+                        let bname = rhs.trim().trim_matches('\'').trim_matches('"').to_string();
+                        conn_state.active_branch =
+                            if bname.eq_ignore_ascii_case("main") || bname.is_empty() {
+                                None
+                            } else {
+                                Some(bname)
+                            };
+                        return Ok(empty_response());
+                    }
+                } else {
+                    return Ok(empty_response());
+                }
             }
         }
     }
@@ -1622,10 +1774,10 @@ fn run_statement_inner(
     let request = QueryRequest {
         sql: strip_pg_catalog(sql),
         params: HashMap::new(),
-        args: args.to_vec(),
+        args,
         explain: false,
         limit: None,
-        session_id: conn_state.session_id.clone().or(effective_session),
+        session_id: effective_session,
         query_timeout_ms,
         branch_id: conn_state.active_branch.clone(),
         tenant_id: None,
@@ -3366,9 +3518,14 @@ impl PreparedStatementCache {
 
     pub fn get(&mut self, name: &str) -> Option<&CachedStatement> {
         if self.statements.contains_key(name) {
-            // Move to back of access_order (most recently used)
-            self.access_order.retain(|k| k != name);
-            self.access_order.push_back(name.to_string());
+            // Skip `VecDeque::retain` + `String` allocation unless LRU pressure exists (`len >= max_size / 2`)
+            // and `name` is not already at the back of `access_order`.
+            if self.statements.len().saturating_mul(2) >= self.max_size
+                && self.access_order.back().map(String::as_str) != Some(name)
+            {
+                self.access_order.retain(|k| k != name);
+                self.access_order.push_back(name.to_string());
+            }
             self.statements.get(name)
         } else {
             None

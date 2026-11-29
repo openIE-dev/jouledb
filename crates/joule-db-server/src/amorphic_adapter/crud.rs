@@ -417,7 +417,10 @@ impl AmorphicTableStorage {
             .log_wal_tx_unlocked(prepared.tx_id, &prepared.wal_pages)
             .map_err(QueryError::ExecutionError)?;
 
-        // Acquire `AmorphicStore` write lock ONLY for ~1µs pure in-memory index mutation!
+        // Strict lock hierarchy (`store` -> `eq_*_meta` -> `eq_*_shards`):
+        // Acquire `store.write_ram_only()` FIRST so we never invert lock order against readers
+        // seeding `eq_*_meta.write()` under `store.read()`, then drop `guard` BEFORE touching
+        // the 64-way `eq_agg_shards` / `eq_row_shards`!
         let mut guard = self.store.write_ram_only().map_err(lock_error)?;
         let maintain_eq_agg = self
             .has_eq_agg_cache
@@ -435,45 +438,27 @@ impl AmorphicTableStorage {
         } else {
             None
         };
-        let mut invalidate_row_specs: Vec<(String, u32)> = Vec::new();
         let row_meta_guard = if maintain_eq_row {
             self.eq_row_meta.read().ok()
         } else {
             None
         };
-        let apply_eq_delta = |spec_id: u32,
-                              agg_c: &str,
-                              eq_k: i64,
-                              d_row: i64,
-                              val: Option<&AmorphicValue>| {
-            let mut sh_guard = self.eq_agg_shards[eq_row_shard_idx(eq_k)]
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            if let Some(b) = sh_guard.get_mut(&(spec_id, eq_k))
-                && b.epoch == cur_epoch
-                && b.exact
-            {
-                b.row_cnt = (b.row_cnt as i64 + d_row) as u64;
-                if agg_c.is_empty() {
-                    b.val_cnt = b.row_cnt;
-                } else {
-                    match val {
-                        None | Some(AmorphicValue::Null) => {}
-                        Some(AmorphicValue::Int(v)) => {
-                            b.val_cnt = (b.val_cnt as i64 + d_row) as u64;
-                            b.isum += (d_row as i128) * (*v as i128);
-                        }
-                        _ => {
-                            b.exact = false;
-                        }
-                    }
-                }
-            }
-        };
+
+        enum PendingEqRowOp {
+            Push(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
+            UpsertSameKey(u32, i64, RecordId, std::sync::Arc<Vec<AmorphicValue>>),
+            Remove(u32, i64, RecordId),
+        }
+
+        let mut pending_agg: Vec<(u32, String, i64, i64, Option<AmorphicValue>)> = Vec::new();
+        let mut pending_row: Vec<PendingEqRowOp> = Vec::new();
+        let mut invalidate_row_specs: Vec<(String, u32)> = Vec::new();
         for rop in prepared.ram_ops {
             match rop {
                 PreparedRamOp::Insert(id, fields) => {
-                    if let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD) {
+                    if (agg_meta_guard.is_some() || row_meta_guard.is_some())
+                        && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
+                    {
                         if let Some(ref areg) = agg_meta_guard
                             && let Some(specs) = areg.by_table.get(tbl)
                         {
@@ -482,9 +467,15 @@ impl AmorphicTableStorage {
                                     let av = if spec.agg_col.is_empty() {
                                         None
                                     } else {
-                                        fields.get(&spec.agg_col)
+                                        fields.get(&spec.agg_col).cloned()
                                     };
-                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek, 1, av);
+                                    pending_agg.push((
+                                        spec.spec_id,
+                                        spec.agg_col.clone(),
+                                        *ek,
+                                        1,
+                                        av,
+                                    ));
                                 }
                             }
                         }
@@ -513,14 +504,12 @@ impl AmorphicTableStorage {
                                                 std::sync::Arc::new(v)
                                             })
                                             .clone();
-                                        let mut sh_guard = self.eq_row_shards
-                                            [eq_row_shard_idx(*ek)]
-                                            .write()
-                                            .unwrap_or_else(|p| p.into_inner());
-                                        sh_guard
-                                            .entry((rspec.spec_id, *ek))
-                                            .or_default()
-                                            .push((id, vals));
+                                        pending_row.push(PendingEqRowOp::Push(
+                                            rspec.spec_id,
+                                            *ek,
+                                            id,
+                                            vals,
+                                        ));
                                     }
                                     Some(_) => {
                                         invalidate_row_specs.push((tbl.clone(), rspec.spec_id));
@@ -553,13 +542,13 @@ impl AmorphicTableStorage {
                                     old_rec.get(&spec.agg_col)
                                 };
                                 if let Some(AmorphicValue::Int(ek_old)) = old_eq {
-                                    apply_eq_delta(
+                                    pending_agg.push((
                                         spec.spec_id,
-                                        &spec.agg_col,
+                                        spec.agg_col.clone(),
                                         *ek_old,
                                         -1,
-                                        old_av,
-                                    );
+                                        old_av.cloned(),
+                                    ));
                                 }
                                 let new_eq = updates.get(&spec.eq_col).or(old_eq);
                                 let new_av = if spec.agg_col.is_empty() {
@@ -568,7 +557,13 @@ impl AmorphicTableStorage {
                                     updates.get(&spec.agg_col).or(old_av)
                                 };
                                 if let Some(AmorphicValue::Int(ek_new)) = new_eq {
-                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek_new, 1, new_av);
+                                    pending_agg.push((
+                                        spec.spec_id,
+                                        spec.agg_col.clone(),
+                                        *ek_new,
+                                        1,
+                                        new_av.cloned(),
+                                    ));
                                 }
                             }
                         }
@@ -601,43 +596,30 @@ impl AmorphicTableStorage {
                                     (Some(AmorphicValue::Int(ok)), Some(AmorphicValue::Int(nk)))
                                         if ok == nk =>
                                     {
-                                        let mut sh_guard = self.eq_row_shards
-                                            [eq_row_shard_idx(*ok)]
-                                            .write()
-                                            .unwrap_or_else(|p| p.into_inner());
-                                        let entries =
-                                            sh_guard.entry((rspec.spec_id, *ok)).or_default();
-                                        if let Some(slot) =
-                                            entries.iter_mut().find(|(rid, _)| *rid == id)
-                                        {
-                                            slot.1 = new_vals;
-                                        } else {
-                                            entries.push((id, new_vals));
-                                        }
+                                        pending_row.push(PendingEqRowOp::UpsertSameKey(
+                                            rspec.spec_id,
+                                            *ok,
+                                            id,
+                                            new_vals,
+                                        ));
                                     }
                                     _ => {
                                         if let Some(AmorphicValue::Int(ok)) = old_eq {
-                                            let mut sh_guard = self.eq_row_shards
-                                                [eq_row_shard_idx(*ok)]
-                                                .write()
-                                                .unwrap_or_else(|p| p.into_inner());
-                                            if let Some(entries) =
-                                                sh_guard.get_mut(&(rspec.spec_id, *ok))
-                                            {
-                                                entries.retain(|(rid, _)| *rid != id);
-                                            }
+                                            pending_row.push(PendingEqRowOp::Remove(
+                                                rspec.spec_id,
+                                                *ok,
+                                                id,
+                                            ));
                                         }
                                         match new_eq {
                                             None | Some(AmorphicValue::Null) => {}
                                             Some(AmorphicValue::Int(nk)) => {
-                                                let mut sh_guard = self.eq_row_shards
-                                                    [eq_row_shard_idx(*nk)]
-                                                    .write()
-                                                    .unwrap_or_else(|p| p.into_inner());
-                                                sh_guard
-                                                    .entry((rspec.spec_id, *nk))
-                                                    .or_default()
-                                                    .push((id, new_vals));
+                                                pending_row.push(PendingEqRowOp::Push(
+                                                    rspec.spec_id,
+                                                    *nk,
+                                                    id,
+                                                    new_vals,
+                                                ));
                                             }
                                             Some(_) => {
                                                 invalidate_row_specs
@@ -664,9 +646,15 @@ impl AmorphicTableStorage {
                                     let av = if spec.agg_col.is_empty() {
                                         None
                                     } else {
-                                        old_rec.get(&spec.agg_col)
+                                        old_rec.get(&spec.agg_col).cloned()
                                     };
-                                    apply_eq_delta(spec.spec_id, &spec.agg_col, *ek, -1, av);
+                                    pending_agg.push((
+                                        spec.spec_id,
+                                        spec.agg_col.clone(),
+                                        *ek,
+                                        -1,
+                                        av,
+                                    ));
                                 }
                             }
                         }
@@ -677,12 +665,11 @@ impl AmorphicTableStorage {
                                 if rspec.epoch == cur_epoch
                                     && let Some(AmorphicValue::Int(ok)) = old_rec.get(&rspec.eq_col)
                                 {
-                                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(*ok)]
-                                        .write()
-                                        .unwrap_or_else(|p| p.into_inner());
-                                    if let Some(entries) = sh_guard.get_mut(&(rspec.spec_id, *ok)) {
-                                        entries.retain(|(rid, _)| *rid != id);
-                                    }
+                                    pending_row.push(PendingEqRowOp::Remove(
+                                        rspec.spec_id,
+                                        *ok,
+                                        id,
+                                    ));
                                 }
                             }
                         }
@@ -691,8 +678,66 @@ impl AmorphicTableStorage {
                 }
             }
         }
+        let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
+        // Release meta guards and global `AmorphicStore` write lock BEFORE updating 64-way sharded caches!
         drop(agg_meta_guard);
         drop(row_meta_guard);
+        drop(guard);
+
+        for (spec_id, agg_c, eq_k, d_row, val) in pending_agg {
+            let mut sh_guard = self.eq_agg_shards[eq_row_shard_idx(eq_k)]
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(b) = sh_guard.get_mut(&(spec_id, eq_k))
+                && b.epoch == cur_epoch
+                && b.exact
+            {
+                b.row_cnt = (b.row_cnt as i64 + d_row) as u64;
+                if agg_c.is_empty() {
+                    b.val_cnt = b.row_cnt;
+                } else {
+                    match val {
+                        None | Some(AmorphicValue::Null) => {}
+                        Some(AmorphicValue::Int(v)) => {
+                            b.val_cnt = (b.val_cnt as i64 + d_row) as u64;
+                            b.isum += (d_row as i128) * (v as i128);
+                        }
+                        _ => {
+                            b.exact = false;
+                        }
+                    }
+                }
+            }
+        }
+        for rop in pending_row {
+            match rop {
+                PendingEqRowOp::Push(sid, ek, rid, vals) => {
+                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ek)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    sh_guard.entry((sid, ek)).or_default().push((rid, vals));
+                }
+                PendingEqRowOp::UpsertSameKey(sid, ok, rid, new_vals) => {
+                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ok)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let entries = sh_guard.entry((sid, ok)).or_default();
+                    if let Some(slot) = entries.iter_mut().find(|(r, _)| *r == rid) {
+                        slot.1 = new_vals;
+                    } else {
+                        entries.push((rid, new_vals));
+                    }
+                }
+                PendingEqRowOp::Remove(sid, ok, rid) => {
+                    let mut sh_guard = self.eq_row_shards[eq_row_shard_idx(ok)]
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if let Some(entries) = sh_guard.get_mut(&(sid, ok)) {
+                        entries.retain(|(r, _)| *r != rid);
+                    }
+                }
+            }
+        }
         if !invalidate_row_specs.is_empty()
             && let Ok(mut reg) = self.eq_row_meta.write()
         {
@@ -702,8 +747,6 @@ impl AmorphicTableStorage {
                 }
             }
         }
-        let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
-        drop(guard);
 
         if has_pending_holo {
             self.store.mark_pending();

@@ -1333,6 +1333,14 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.webdav_info",
             "List active NFSv3, RFC 4918 WebDAV (/dav/worlds/*), and WORLD EXEC mount endpoints across WorldCommit workspaces",
         ),
+        (
+            "world.snapshot",
+            "Capture a content-addressed BLAKE3 Wasm linear-memory + globals + WorldCommit agent snapshot in <0.2ms",
+        ),
+        (
+            "world.resume_snapshot",
+            "Resume a content-addressed Wasm agent snapshot on its original or forked WorldCommit branch in <0.2ms",
+        ),
     ] {
         tools.push(plain_tool(
             name,

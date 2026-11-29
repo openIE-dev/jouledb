@@ -99,6 +99,16 @@ export declare class JouleDBClient {
     args?: string[],
     options?: { cwd?: string; timeoutMs?: number }
   ): Promise<Record<string, unknown>>;
+  snapshotWorld(
+    world: string,
+    wasmPath: string,
+    options?: { tag?: string | null; args?: string[]; timeoutMs?: number }
+  ): Promise<Record<string, unknown>>;
+  resumeWorldSnapshot(
+    world: string,
+    snapshotId: string,
+    options?: { entrypoint?: string | null; args?: string[]; timeoutMs?: number }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

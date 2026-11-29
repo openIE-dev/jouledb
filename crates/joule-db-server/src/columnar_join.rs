@@ -5629,69 +5629,154 @@ fn propagate_initial_key_sets(
     equi_edges: &[((usize, String), (usize, String))],
     local_filters: &mut [Vec<LocalFilter>],
 ) -> Option<()> {
-    // Multi-hop transitive semi-join pushdown (`Q21`: `nation ('SAUDI ARABIA') -> supplier (4,000) -> l1`!)
-    let mut scanned_cols: HashSet<(usize, String)> = HashSet::new();
+    // Multi-hop transitive semi-join pushdown across full equi-join equivalence classes!
+    // Handles 3..5-hop cyclic/snowflake chains such as `TPC-H Q05` (`region ('ASIA') -> nation (5)
+    // -> {supplier (20K), customer (300K)} -> orders (456K) -> lineitem (365K / 60M = 0.61%)`!)
+    // and `Q21` (`nation ('SAUDI ARABIA') -> supplier (4K) -> l1`).
+    let mut equiv_peers: HashMap<(usize, String), Vec<(usize, String)>> = HashMap::new();
+    {
+        let mut adj: HashMap<(usize, String), Vec<(usize, String)>> = HashMap::new();
+        let mut all_nodes: Vec<(usize, String)> = Vec::new();
+        for ((ra, ca), (rb, cb)) in equi_edges {
+            let ka = (*ra, ca.to_ascii_lowercase());
+            let kb = (*rb, cb.to_ascii_lowercase());
+            adj.entry(ka.clone()).or_default().push((*rb, cb.clone()));
+            adj.entry(kb.clone()).or_default().push((*ra, ca.clone()));
+            all_nodes.push(ka);
+            all_nodes.push(kb);
+        }
+        all_nodes.sort();
+        all_nodes.dedup();
+        for start_k in &all_nodes {
+            let mut visited: HashSet<(usize, String)> = HashSet::new();
+            let mut q = std::collections::VecDeque::new();
+            visited.insert(start_k.clone());
+            q.push_back(start_k.clone());
+            let mut peers: Vec<(usize, String)> = Vec::new();
+            while let Some(cur) = q.pop_front() {
+                if let Some(nbrs) = adj.get(&cur) {
+                    for (n_ri, n_orig_col) in nbrs {
+                        let nk = (*n_ri, n_orig_col.to_ascii_lowercase());
+                        if visited.insert(nk.clone()) {
+                            peers.push((*n_ri, n_orig_col.clone()));
+                            q.push_back(nk);
+                        }
+                    }
+                }
+            }
+            if !peers.is_empty() {
+                equiv_peers.insert(start_k.clone(), peers);
+            }
+        }
+    }
+
+    // Track scanned `(ri, key_col)` pairs so no relation (`orders` 15M / `lineitem` 60M) is ever
+    // scanned twice, and propagate bottom-up by table cardinality (`<= 5M` small dimensions first ->
+    // `<= 20M` medium tables like `orders` with upstream `customer` `KeyIn`s already attached ->
+    // `> 20M` fact tables only when root-filtered in Round 0 or ultra-selective `<= 10%` like `Q21`)!
+    let mut rel_key_cols: Vec<Vec<String>> = vec![Vec::new(); rels.len()];
+    for (ri, slot) in rel_key_cols.iter_mut().enumerate() {
+        let mut kc_set = HashSet::new();
+        for ((ra, ca), (rb, cb)) in equi_edges {
+            if *ra == ri {
+                kc_set.insert(ca.clone());
+            } else if *rb == ri {
+                kc_set.insert(cb.clone());
+            }
+        }
+        let mut kcs: Vec<String> = kc_set.into_iter().collect();
+        kcs.sort();
+        *slot = kcs;
+    }
+    let mut scanned: HashSet<(usize, String)> = HashSet::new();
     let mut pushed_edges: HashSet<(usize, String, usize, String)> = HashSet::new();
 
-    for round in 0..3 {
+    for round in 0..6 {
         let mut seeds: Vec<(usize, String, IntKeySet)> = Vec::new();
-        if round == 0 {
-            for (ri, flist) in local_filters.iter().enumerate() {
-                for f in flist {
-                    if let LocalFilter::KeyIn {
-                        col,
-                        set,
-                        negated: false,
-                    } = f
-                    {
-                        seeds.push((ri, col.clone(), set.clone()));
-                    }
+        // Forward any existing positive `KeyIn` across equivalence-class peers in `O(1)` (`0` I/O)!
+        for (ri, flist) in local_filters.iter().enumerate() {
+            for f in flist {
+                if let LocalFilter::KeyIn {
+                    col,
+                    set,
+                    negated: false,
+                } = f
+                {
+                    seeds.push((ri, col.clone(), set.clone()));
                 }
             }
         }
 
+        let has_unscanned_tier = |limit_rows: usize| -> bool {
+            rels.iter().enumerate().any(|(oi, or_rel)| {
+                !local_filters[oi].is_empty()
+                    && or_rel.rel.total_rows() <= limit_rows
+                    && rel_key_cols[oi]
+                        .iter()
+                        .any(|kc| !scanned.contains(&(oi, kc.to_ascii_lowercase())))
+            })
+        };
+        let tier_max_rows = if has_unscanned_tier(5_000_000) {
+            5_000_000
+        } else if has_unscanned_tier(20_000_000) {
+            20_000_000
+        } else {
+            80_000_000
+        };
+
         for (ri, r) in rels.iter().enumerate() {
-            let has_selective_key_in = local_filters[ri].iter().any(|f| {
-                matches!(
-                    f,
-                    LocalFilter::KeyIn {
-                        set,
-                        negated: false,
-                        ..
-                    } if set.estimated_len().saturating_mul(4) <= r.rel.total_rows().max(1)
-                )
-            });
-            let max_rows = if round == 0 {
-                if local_filters[ri].len() >= 2 || has_selective_key_in {
-                    80_000_000
-                } else {
-                    20_000_000
+            if local_filters[ri].is_empty() || r.rel.total_rows() > tier_max_rows {
+                continue;
+            }
+            if r.rel.total_rows() > 20_000_000 {
+                // Only scan `> 20M`-row fact tables (`lineitem`) when either:
+                // (a) Round 0 root-filtered query (`Q12` / `Q14`: no `<= 20M` table had filters and `>= 2` local filters), or
+                // (b) Ultra-selective `KeyIn` (`<= 10%` cardinality, e.g. `Q21` Saudi suppliers `4K / 100K = 4%`)
+                //     when at least one join peer does not already have a selective `KeyIn`!
+                let has_ultra_selective_key_in = local_filters[ri].iter().any(|f| {
+                    matches!(
+                        f,
+                        LocalFilter::KeyIn {
+                            set,
+                            negated: false,
+                            ..
+                        } if set.estimated_len().saturating_mul(10) <= r.rel.total_rows().max(1)
+                    )
+                });
+                let root_fact_only = round == 0 && local_filters[ri].len() >= 2;
+                if !root_fact_only && !has_ultra_selective_key_in {
+                    continue;
                 }
-            } else if has_selective_key_in {
-                80_000_000
-            } else {
-                2_000_000
-            };
-            if !local_filters[ri].is_empty() && r.rel.total_rows() <= max_rows {
-                let mut key_cols = HashSet::new();
-                for ((ra, ca), (rb, cb)) in equi_edges {
-                    if *ra == ri {
-                        key_cols.insert(ca.clone());
-                    } else if *rb == ri {
-                        key_cols.insert(cb.clone());
-                    }
+            }
+            for kc in &rel_key_cols[ri] {
+                let key_id = (ri, kc.to_ascii_lowercase());
+                if !scanned.insert(key_id.clone()) {
+                    continue;
                 }
-                for kc in key_cols {
-                    let key_id = (ri, kc.to_ascii_lowercase());
-                    if scanned_cols.contains(&key_id) {
+                if r.rel.total_rows() > 20_000_000 && round > 0 {
+                    // Skip scanning `60M`-row fact column if every peer on `kc` already has a `KeyIn`!
+                    let needs_push = equiv_peers.get(&key_id).is_some_and(|peers| {
+                        peers.iter().any(|(dst_ri, dst_col)| {
+                            !local_filters[*dst_ri].iter().any(|f| {
+                                matches!(
+                                    f,
+                                    LocalFilter::KeyIn {
+                                        col,
+                                        negated: false,
+                                        ..
+                                    } if col.eq_ignore_ascii_case(dst_col)
+                                )
+                            })
+                        })
+                    });
+                    if !needs_push {
                         continue;
                     }
-                    scanned_cols.insert(key_id);
-                    if let Some(ks) = scan_distinct_int_keys(&r.rel, &kc, &local_filters[ri])
-                        && ks.estimated_len().saturating_mul(2) <= r.rel.total_rows().max(1)
-                    {
-                        seeds.push((ri, kc, ks));
-                    }
+                }
+                if let Some(ks) = scan_distinct_int_keys(&r.rel, kc, &local_filters[ri])
+                    && ks.estimated_len().saturating_mul(2) <= r.rel.total_rows().max(1)
+                {
+                    seeds.push((ri, kc.clone(), ks));
                 }
             }
         }
@@ -5701,43 +5786,45 @@ fn propagate_initial_key_sets(
         }
         let mut any_new = false;
         for (src_ri, src_col, set) in seeds {
-            for ((ra, ca), (rb, cb)) in equi_edges {
-                if *ra == src_ri && ca.eq_ignore_ascii_case(&src_col) {
-                    if set.estimated_len().saturating_mul(2) > rels[*rb].rel.total_rows().max(1) {
-                        continue;
-                    }
-                    let eid = (
-                        src_ri,
-                        ca.to_ascii_lowercase(),
-                        *rb,
-                        cb.to_ascii_lowercase(),
-                    );
-                    if pushed_edges.insert(eid) {
-                        local_filters[*rb].push(LocalFilter::KeyIn {
-                            col: cb.clone(),
-                            set: set.clone(),
+            let src_key = (src_ri, src_col.to_ascii_lowercase());
+            let Some(peers) = equiv_peers.get(&src_key) else {
+                continue;
+            };
+            for (dst_ri, dst_col) in peers {
+                if set.estimated_len().saturating_mul(2) > rels[*dst_ri].rel.total_rows().max(1) {
+                    continue;
+                }
+                // Allow a second tighter `KeyIn` on the same `(dst_ri, dst_col)` if `set` is `>= 2x` smaller!
+                let dst_col_low = dst_col.to_ascii_lowercase();
+                let existing_min = local_filters[*dst_ri]
+                    .iter()
+                    .filter_map(|f| match f {
+                        LocalFilter::KeyIn {
+                            col,
+                            set: ex_set,
                             negated: false,
-                        });
-                        any_new = true;
-                    }
-                } else if *rb == src_ri && cb.eq_ignore_ascii_case(&src_col) {
-                    if set.estimated_len().saturating_mul(2) > rels[*ra].rel.total_rows().max(1) {
-                        continue;
-                    }
-                    let eid = (
-                        src_ri,
-                        cb.to_ascii_lowercase(),
-                        *ra,
-                        ca.to_ascii_lowercase(),
-                    );
-                    if pushed_edges.insert(eid) {
-                        local_filters[*ra].push(LocalFilter::KeyIn {
-                            col: ca.clone(),
-                            set: set.clone(),
-                            negated: false,
-                        });
-                        any_new = true;
-                    }
+                        } if col.eq_ignore_ascii_case(dst_col) => Some(ex_set.estimated_len()),
+                        _ => None,
+                    })
+                    .min();
+                if let Some(ex_len) = existing_min
+                    && set.estimated_len().saturating_mul(2) > ex_len
+                {
+                    continue;
+                }
+                let eid = (
+                    src_ri,
+                    src_key.1.clone(),
+                    *dst_ri,
+                    format!("{dst_col_low}:{}", set.estimated_len()),
+                );
+                if pushed_edges.insert(eid) {
+                    local_filters[*dst_ri].push(LocalFilter::KeyIn {
+                        col: dst_col.clone(),
+                        set: set.clone(),
+                        negated: false,
+                    });
+                    any_new = true;
                 }
             }
         }

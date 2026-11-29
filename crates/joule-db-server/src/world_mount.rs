@@ -1775,6 +1775,10 @@ pub struct WorldExecReceipt {
     pub host_ledger_ops: usize,
     #[serde(default)]
     pub host_outbox_ops: usize,
+    #[serde(default)]
+    pub snapshot_id: Option<String>,
+    #[serde(default)]
+    pub resumed_from_snapshot: bool,
 }
 
 struct EphemeralSandboxDir(std::path::PathBuf);
@@ -2028,7 +2032,109 @@ pub fn exec_in_world_with_executor(
         host_sql_ops: 0,
         host_ledger_ops: 0,
         host_outbox_ops: 0,
+        snapshot_id: None,
+        resumed_from_snapshot: false,
     })
+}
+
+/// Execute `wasm_path` inside `world` and capture a content-addressed `BLAKE3` Wasm snapshot
+/// (`snap-<hex>`) either at an in-guest `jdb_snapshot_yield` point or upon clean completion.
+pub fn snapshot_in_world(
+    world_rt: &WorldRuntime,
+    executor: Option<&dyn crate::query::QueryExecutor>,
+    world: &str,
+    wasm_path: &str,
+    tag: String,
+    args: Vec<String>,
+    timeout_ms: Option<u64>,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    if !world_rt.has_world(world) {
+        return Err(QueryErrorResponse::execution_error(&format!(
+            "world '{world}' not found"
+        )));
+    }
+    let t0 = Instant::now();
+    world_rt
+        .mount_registry()
+        .exec_runs
+        .fetch_add(1, Ordering::Relaxed);
+    let norm_wasm = world_rt.check_vfs_capability(world, wasm_path)?;
+    let bytes = world_rt.read_vfs_bytes(world, &norm_wasm)?.ok_or_else(|| {
+        QueryErrorResponse::execution_error(&format!(
+            "WASI module '{norm_wasm}' not found in world '{world}'"
+        ))
+    })?;
+    let req = WorldExecReq {
+        program: norm_wasm.clone(),
+        args,
+        cwd: Some("/".into()),
+        actor: Some("wasm-snapshot".into()),
+        timeout_ms,
+    };
+    let opts = crate::wasi_vm::WasiSnapshotExecOpts {
+        resume_snapshot_id: None,
+        capture_snapshot_tag: Some(tag),
+        entrypoint: None,
+    };
+    crate::wasi_vm::execute_wasi_module_with_snapshot_opts(
+        world_rt, executor, world, &norm_wasm, &bytes, &req, &opts, t0,
+    )
+}
+
+/// Resume a previously captured content-addressed Wasm snapshot (`snapshot_id`) inside `world`
+/// (which may be the original world or any child `FORK WORLD` CoW branch!).
+#[allow(clippy::too_many_arguments)]
+pub fn resume_snapshot_in_world(
+    world_rt: &WorldRuntime,
+    executor: Option<&dyn crate::query::QueryExecutor>,
+    world: &str,
+    snapshot_id: &str,
+    entrypoint: Option<String>,
+    capture_snapshot_tag: Option<String>,
+    args: Vec<String>,
+    timeout_ms: Option<u64>,
+) -> Result<WorldExecReceipt, QueryErrorResponse> {
+    if !world_rt.has_world(world) {
+        return Err(QueryErrorResponse::execution_error(&format!(
+            "world '{world}' not found"
+        )));
+    }
+    let snap = world_rt.get_wasm_snapshot(snapshot_id).ok_or_else(|| {
+        QueryErrorResponse::execution_error(&format!(
+            "Wasm snapshot '{snapshot_id}' not found"
+        ))
+    })?;
+    let t0 = Instant::now();
+    world_rt
+        .mount_registry()
+        .exec_runs
+        .fetch_add(1, Ordering::Relaxed);
+    let norm_wasm = world_rt.check_vfs_capability(world, &snap.wasm_path)?;
+    let bytes = match world_rt.read_vfs_bytes(world, &norm_wasm)? {
+        Some(b) => b,
+        None => world_rt
+            .read_vfs_bytes(&snap.world, &norm_wasm)?
+            .ok_or_else(|| {
+                QueryErrorResponse::execution_error(&format!(
+                    "WASI module '{norm_wasm}' not found in world '{world}'"
+                ))
+            })?,
+    };
+    let req = WorldExecReq {
+        program: norm_wasm.clone(),
+        args,
+        cwd: Some("/".into()),
+        actor: Some("wasm-resume".into()),
+        timeout_ms,
+    };
+    let opts = crate::wasi_vm::WasiSnapshotExecOpts {
+        resume_snapshot_id: Some(snapshot_id.to_string()),
+        capture_snapshot_tag,
+        entrypoint,
+    };
+    crate::wasi_vm::execute_wasi_module_with_snapshot_opts(
+        world_rt, executor, world, &norm_wasm, &bytes, &req, &opts, t0,
+    )
 }
 
 fn collect_sandbox_files(root: &FsPath, cur: &FsPath, out: &mut BTreeMap<String, Vec<u8>>) {
@@ -2069,8 +2175,155 @@ struct StartNfsHttpReq {
     port: u16,
 }
 
+#[derive(Debug, Deserialize)]
+struct SnapshotWorldHttpReq {
+    wasm_path: String,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResumeWorldSnapshotHttpReq {
+    #[serde(default)]
+    entrypoint: Option<String>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
 pub fn world_mount_router(state: WorldHttpState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/worlds/{world}/snapshots",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    let snaps = st.world_rt.list_wasm_snapshots(Some(&world));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "world": world,
+                            "snapshots": snaps,
+                        })),
+                    )
+                        .into_response()
+                },
+            )
+            .post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<SnapshotWorldHttpReq>| async move {
+                    let rt = st.world_rt.clone();
+                    let ex = st.executor.clone();
+                    let w_cl = world.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        snapshot_in_world(
+                            &rt,
+                            Some(&*ex),
+                            &w_cl,
+                            &req.wasm_path,
+                            req.tag.unwrap_or_else(|| "http-snapshot".into()),
+                            req.args,
+                            req.timeout_ms,
+                        )
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
+                    match res {
+                        Ok(receipt) => {
+                            let snap_meta = receipt
+                                .snapshot_id
+                                .as_deref()
+                                .and_then(|sid| st.world_rt.get_wasm_snapshot(sid))
+                                .map(|r| r.summary());
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "snapshot_id": receipt.snapshot_id,
+                                    "snapshot": snap_meta,
+                                    "receipt": receipt,
+                                })),
+                            )
+                                .into_response()
+                        }
+                        Err(e) => {
+                            let sc = if e.code == "42501" {
+                                StatusCode::FORBIDDEN
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            (
+                                sc,
+                                Json(serde_json::json!({
+                                    "ok": false,
+                                    "code": e.code,
+                                    "error": e.message,
+                                })),
+                            )
+                                .into_response()
+                        }
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/snapshots/{snapshot_id}/resume",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path((world, snapshot_id)): Path<(String, String)>,
+                 Json(req): Json<ResumeWorldSnapshotHttpReq>| async move {
+                    let rt = st.world_rt.clone();
+                    let ex = st.executor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        resume_snapshot_in_world(
+                            &rt,
+                            Some(&*ex),
+                            &world,
+                            &snapshot_id,
+                            req.entrypoint,
+                            req.tag,
+                            req.args,
+                            req.timeout_ms,
+                        )
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
+                    match res {
+                        Ok(receipt) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "receipt": receipt })),
+                        )
+                            .into_response(),
+                        Err(e) => {
+                            let sc = if e.code == "42501" {
+                                StatusCode::FORBIDDEN
+                            } else {
+                                StatusCode::BAD_REQUEST
+                            };
+                            (
+                                sc,
+                                Json(serde_json::json!({
+                                    "ok": false,
+                                    "code": e.code,
+                                    "error": e.message,
+                                })),
+                            )
+                                .into_response()
+                        }
+                    }
+                },
+            ),
+        )
         .route(
             "/api/v1/worlds/nfs/start",
             post(

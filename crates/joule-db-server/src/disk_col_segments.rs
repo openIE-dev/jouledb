@@ -496,6 +496,27 @@ struct EncodedCol {
     payload: Vec<u8>,
 }
 
+#[inline]
+fn read_u64_le_at(bs: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bs[off],
+        bs[off + 1],
+        bs[off + 2],
+        bs[off + 3],
+        bs[off + 4],
+        bs[off + 5],
+        bs[off + 6],
+        bs[off + 7],
+    ])
+}
+
+#[inline]
+fn write_or_u64_le_at(bs: &mut [u8], off: usize, val: u64) {
+    let cur = read_u64_le_at(bs, off);
+    let next = cur | val;
+    bs[off..off + 8].copy_from_slice(&next.to_le_bytes());
+}
+
 fn encode_int_values(vals: &[i64], nulls: &[bool]) -> EncodedCol {
     let len = vals.len();
     let has_nulls = !nulls.is_empty();
@@ -555,54 +576,69 @@ fn encode_int_values(vals: &[i64], nulls: &[bool]) -> EncodedCol {
     let actual_has_nulls = !null_bytes.is_empty();
     let raw_int_bytes = len * width;
 
-    // `FastLanes`-inspired Frame-of-Reference (`JFL1`) arbitrary `0..=56`-bit integer packing:
-    // Every `delta = (val - lo) as u64` fits inside a single branchless little-endian `u64`
-    // read/write (`shift 0..=7` + `bit_width 0..=56` <= 63 bits!).
+    // `FastLanes` (`JFL2`) 8-Lane SIMD-Interleaved `1,024`-Value Frame-of-Reference (`0..=56`-bit) Packing:
+    // Each `1,024`-value block (`128` steps x `8` lanes) stores 8 lane streams of `16 * bw` exact bytes
+    // (`0` padding bits!), so all 8 lanes share identical bit-offset `b = (s * bw) >> 3` and shift
+    // `sh = (s * bw) & 7` at step `s`, eliminating cross-lane shift data dependencies for LLVM SIMD!
     let span_u128 = (hi as i128 - lo as i128) as u128;
     let jfl_payload = if len >= 32 && span_u128 <= ((1u128 << 56) - 1) {
         let span = span_u128 as u64;
         let bit_width = (64 - span.leading_zeros()) as u8;
-        let jfl_body_bytes = if bit_width == 0 {
+        let bw = bit_width as usize;
+        let n_blocks = len >> 10; // len / 1024
+        let tail_len = len & 1023;
+        let blocks_bytes = n_blocks * 128 * bw; // 8 lanes * 16 * bw bytes
+        let tail_bytes = (tail_len * bw).div_ceil(8);
+        let jfl_body_bytes = if bw == 0 {
             13usize
         } else {
-            13 + (len * (bit_width as usize)).div_ceil(8) + 8
+            13 + blocks_bytes + tail_bytes + 8
         };
-        // Engage `JFL1` bitpacking only when it yields `>= 2.0x` (`>= 50%`) byte savings
-        // (e.g. `64 -> 24`-bit `BIGINT` timestamps, constant `0`-bit columns, `3`-bit flags,
-        // or clustered `<= 15`-bit `INT` keys) so wide `17..26`-bit foreign keys stay zero-copy `I32`!
+        // Engage `JFL2` bitpacking when it yields `>= 2.0x` (`>= 50%`) byte savings
+        // so wide `17..26`-bit foreign keys stay zero-copy `I32`!
         if jfl_body_bytes.saturating_add(64).saturating_mul(2) <= raw_int_bytes {
             let mut p = Vec::with_capacity(null_bytes.len() + jfl_body_bytes);
             p.extend_from_slice(&null_bytes);
-            p.extend_from_slice(b"JFL1");
+            p.extend_from_slice(b"JFL2");
             p.push(bit_width);
             p.extend_from_slice(&lo.to_le_bytes());
-            if bit_width > 0 {
+            if bw > 0 {
                 let start_bs = p.len();
-                let bs_len = (len * (bit_width as usize)).div_ceil(8) + 8;
+                let bs_len = blocks_bytes + tail_bytes + 8;
                 p.resize(start_bs + bs_len, 0u8);
                 let bs = &mut p[start_bs..];
-                let bw = bit_width as usize;
+                let lane_stride = 16 * bw;
+                for blk in 0..n_blocks {
+                    let v_base = blk << 10;
+                    let b_base = blk * (128 * bw);
+                    for s in 0..128 {
+                        let bit_pos = s * bw;
+                        let byte_off = bit_pos >> 3;
+                        let sh = (bit_pos & 7) as u32;
+                        let row_off = v_base + (s << 3);
+                        for lane in 0..8 {
+                            let idx = row_off + lane;
+                            let delta = if actual_has_nulls && nulls[idx] {
+                                0u64
+                            } else {
+                                (vals[idx] as i128 - lo as i128) as u64
+                            };
+                            write_or_u64_le_at(bs, b_base + lane * lane_stride + byte_off, delta << sh);
+                        }
+                    }
+                }
                 let mut bit_pos = 0usize;
-                for (i, &x) in vals.iter().enumerate() {
-                    let delta = if actual_has_nulls && nulls[i] {
+                let tail_v_base = n_blocks << 10;
+                for t in 0..tail_len {
+                    let idx = tail_v_base + t;
+                    let delta = if actual_has_nulls && nulls[idx] {
                         0u64
                     } else {
-                        (x as i128 - lo as i128) as u64
+                        (vals[idx] as i128 - lo as i128) as u64
                     };
-                    let b = bit_pos >> 3;
-                    let s = (bit_pos & 7) as u32;
-                    let cur = u64::from_le_bytes([
-                        bs[b],
-                        bs[b + 1],
-                        bs[b + 2],
-                        bs[b + 3],
-                        bs[b + 4],
-                        bs[b + 5],
-                        bs[b + 6],
-                        bs[b + 7],
-                    ]);
-                    let next = cur | (delta << s);
-                    bs[b..b + 8].copy_from_slice(&next.to_le_bytes());
+                    let b = blocks_bytes + (bit_pos >> 3);
+                    let sh = (bit_pos & 7) as u32;
+                    write_or_u64_le_at(bs, b, delta << sh);
                     bit_pos += bw;
                 }
             }
@@ -1066,7 +1102,151 @@ fn decode_col_payload(
                 DiskColKind::I32 => 4usize,
                 _ => 8usize,
             };
-            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+                if body.len() < 13 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated JFL2 integer header",
+                    ));
+                }
+                let bw = body[4] as usize;
+                if bw > 56 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid JFL2 bit_width (>56)",
+                    ));
+                }
+                let lo = i64::from_le_bytes([
+                    body[5], body[6], body[7], body[8], body[9], body[10], body[11], body[12],
+                ]);
+                if bw == 0 {
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(vec![lo as i8; seg_len]),
+                        DiskColKind::I16 => Ints::I16(vec![lo as i16; seg_len]),
+                        DiskColKind::I32 => Ints::I32(vec![lo as i32; seg_len]),
+                        _ => Ints::I64(vec![lo; seg_len]),
+                    }
+                } else {
+                    let bs = &body[13..];
+                    let n_blocks = seg_len >> 10;
+                    let tail_len = seg_len & 1023;
+                    let blocks_bytes = n_blocks * 128 * bw;
+                    let need = blocks_bytes + (tail_len * bw).div_ceil(8) + 8;
+                    if bs.len() < need {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short JFL2 bitstream",
+                        ));
+                    }
+                    let mask: u64 = (1u64 << bw) - 1;
+                    let lane_stride = 16 * bw;
+                    macro_rules! unpack_jfl2 {
+                        ($ty:ty) => {{
+                            let mut v = vec![0 as $ty; seg_len];
+                            for blk in 0..n_blocks {
+                                let b_base = blk * (128 * bw);
+                                let l0 = b_base;
+                                let l1 = l0 + lane_stride;
+                                let l2 = l1 + lane_stride;
+                                let l3 = l2 + lane_stride;
+                                let l4 = l3 + lane_stride;
+                                let l5 = l4 + lane_stride;
+                                let l6 = l5 + lane_stride;
+                                let l7 = l6 + lane_stride;
+                                let out_blk = &mut v[(blk << 10)..((blk + 1) << 10)];
+                                if bw == 8 {
+                                    let s0 = &bs[l0..l0 + 128];
+                                    let s1 = &bs[l1..l1 + 128];
+                                    let s2 = &bs[l2..l2 + 128];
+                                    let s3 = &bs[l3..l3 + 128];
+                                    let s4 = &bs[l4..l4 + 128];
+                                    let s5 = &bs[l5..l5 + 128];
+                                    let s6 = &bs[l6..l6 + 128];
+                                    let s7 = &bs[l7..l7 + 128];
+                                    for (s, dst8) in out_blk.chunks_exact_mut(8).enumerate() {
+                                        dst8[0] = lo.wrapping_add(s0[s] as i64) as $ty;
+                                        dst8[1] = lo.wrapping_add(s1[s] as i64) as $ty;
+                                        dst8[2] = lo.wrapping_add(s2[s] as i64) as $ty;
+                                        dst8[3] = lo.wrapping_add(s3[s] as i64) as $ty;
+                                        dst8[4] = lo.wrapping_add(s4[s] as i64) as $ty;
+                                        dst8[5] = lo.wrapping_add(s5[s] as i64) as $ty;
+                                        dst8[6] = lo.wrapping_add(s6[s] as i64) as $ty;
+                                        dst8[7] = lo.wrapping_add(s7[s] as i64) as $ty;
+                                    }
+                                } else if bw == 16 {
+                                    let s0 = &bs[l0..l0 + 256];
+                                    let s1 = &bs[l1..l1 + 256];
+                                    let s2 = &bs[l2..l2 + 256];
+                                    let s3 = &bs[l3..l3 + 256];
+                                    let s4 = &bs[l4..l4 + 256];
+                                    let s5 = &bs[l5..l5 + 256];
+                                    let s6 = &bs[l6..l6 + 256];
+                                    let s7 = &bs[l7..l7 + 256];
+                                    for (s, dst8) in out_blk.chunks_exact_mut(8).enumerate() {
+                                        let bo = s << 1;
+                                        dst8[0] = lo.wrapping_add(u16::from_le_bytes([s0[bo], s0[bo + 1]]) as i64) as $ty;
+                                        dst8[1] = lo.wrapping_add(u16::from_le_bytes([s1[bo], s1[bo + 1]]) as i64) as $ty;
+                                        dst8[2] = lo.wrapping_add(u16::from_le_bytes([s2[bo], s2[bo + 1]]) as i64) as $ty;
+                                        dst8[3] = lo.wrapping_add(u16::from_le_bytes([s3[bo], s3[bo + 1]]) as i64) as $ty;
+                                        dst8[4] = lo.wrapping_add(u16::from_le_bytes([s4[bo], s4[bo + 1]]) as i64) as $ty;
+                                        dst8[5] = lo.wrapping_add(u16::from_le_bytes([s5[bo], s5[bo + 1]]) as i64) as $ty;
+                                        dst8[6] = lo.wrapping_add(u16::from_le_bytes([s6[bo], s6[bo + 1]]) as i64) as $ty;
+                                        dst8[7] = lo.wrapping_add(u16::from_le_bytes([s7[bo], s7[bo + 1]]) as i64) as $ty;
+                                    }
+                                } else {
+                                    let win = lane_stride + 8;
+                                    let s0 = &bs[l0..l0 + win];
+                                    let s1 = &bs[l1..l1 + win];
+                                    let s2 = &bs[l2..l2 + win];
+                                    let s3 = &bs[l3..l3 + win];
+                                    let s4 = &bs[l4..l4 + win];
+                                    let s5 = &bs[l5..l5 + win];
+                                    let s6 = &bs[l6..l6 + win];
+                                    let s7 = &bs[l7..l7 + win];
+                                    let mut bit_pos = 0usize;
+                                    for dst8 in out_blk.chunks_exact_mut(8) {
+                                        let bo = (bit_pos >> 3).min(lane_stride);
+                                        let sh = (bit_pos & 7) as u32;
+                                        let w0 = (read_u64_le_at(s0, bo) >> sh) & mask;
+                                        let w1 = (read_u64_le_at(s1, bo) >> sh) & mask;
+                                        let w2 = (read_u64_le_at(s2, bo) >> sh) & mask;
+                                        let w3 = (read_u64_le_at(s3, bo) >> sh) & mask;
+                                        let w4 = (read_u64_le_at(s4, bo) >> sh) & mask;
+                                        let w5 = (read_u64_le_at(s5, bo) >> sh) & mask;
+                                        let w6 = (read_u64_le_at(s6, bo) >> sh) & mask;
+                                        let w7 = (read_u64_le_at(s7, bo) >> sh) & mask;
+                                        dst8[0] = lo.wrapping_add(w0 as i64) as $ty;
+                                        dst8[1] = lo.wrapping_add(w1 as i64) as $ty;
+                                        dst8[2] = lo.wrapping_add(w2 as i64) as $ty;
+                                        dst8[3] = lo.wrapping_add(w3 as i64) as $ty;
+                                        dst8[4] = lo.wrapping_add(w4 as i64) as $ty;
+                                        dst8[5] = lo.wrapping_add(w5 as i64) as $ty;
+                                        dst8[6] = lo.wrapping_add(w6 as i64) as $ty;
+                                        dst8[7] = lo.wrapping_add(w7 as i64) as $ty;
+                                        bit_pos += bw;
+                                    }
+                                }
+                            }
+                            let mut bit_pos = 0usize;
+                            let tail_v_base = n_blocks << 10;
+                            for t in 0..tail_len {
+                                let b = blocks_bytes + (bit_pos >> 3);
+                                let sh = (bit_pos & 7) as u32;
+                                let w = (read_u64_le_at(bs, b) >> sh) & mask;
+                                v[tail_v_base + t] = lo.wrapping_add(w as i64) as $ty;
+                                bit_pos += bw;
+                            }
+                            v
+                        }};
+                    }
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(unpack_jfl2!(i8)),
+                        DiskColKind::I16 => Ints::I16(unpack_jfl2!(i16)),
+                        DiskColKind::I32 => Ints::I32(unpack_jfl2!(i32)),
+                        _ => Ints::I64(unpack_jfl2!(i64)),
+                    }
+                }
+            } else if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
                 if body.len() < 13 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,

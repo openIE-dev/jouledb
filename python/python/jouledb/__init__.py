@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.23.0"
+__version__ = "0.24.0"
 
 
 class JouleDBError(RuntimeError):
@@ -843,6 +843,45 @@ class Connection:
                 "program": program,
                 "args": args or [],
                 "cwd": cwd,
+                "timeout_ms": timeout_ms,
+            },
+        )
+
+    def snapshot_world(
+        self,
+        world: str,
+        wasm_path: str,
+        tag: Optional[str] = None,
+        args: Optional[List[str]] = None,
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        """Capture a content-addressed BLAKE3 Wasm linear-memory + globals + WorldCommit snapshot."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/snapshots",
+            {
+                "wasm_path": wasm_path,
+                "tag": tag,
+                "args": args or [],
+                "timeout_ms": timeout_ms,
+            },
+        )
+
+    def resume_world_snapshot(
+        self,
+        world: str,
+        snapshot_id: str,
+        entrypoint: Optional[str] = None,
+        args: Optional[List[str]] = None,
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        """Resume a content-addressed Wasm agent snapshot inside its original or forked WorldCommit branch."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/snapshots/{snapshot_id}/resume",
+            {
+                "entrypoint": entrypoint,
+                "args": args or [],
                 "timeout_ms": timeout_ms,
             },
         )
