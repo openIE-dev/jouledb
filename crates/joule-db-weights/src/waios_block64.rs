@@ -2327,4 +2327,120 @@ mod tests {
         sec5[48..56].copy_from_slice(&0xfa7d_ec8d_c566_5d89u64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0x0a68_5a12);
     }
+
+    #[test]
+    fn weightdb_ethosu_npu_quadcore_and_ring_reset_match_sel4_h55_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        // 1. NPU-Distilled JOUARENA Slot G Quorum (dist_g = 3828 < 7990 < 16029 < 32080, WAIOSWCN)!
+        let crc_d = 0x6391_7259u32;
+        let dig_d = 0xfef7_8cac_002e_30b3u64;
+        let crc_g = 0x7043_2c56u32;
+        let dig_g = 0xa1b3_f7c3_8e95_a694u64;
+        let mut wcn = [0u8; 48];
+        wcn[0..8].copy_from_slice(b"WAIOSWCN");
+        wcn[8..12].copy_from_slice(&11u32.to_le_bytes());
+        wcn[12..16].copy_from_slice(&12u32.to_le_bytes());
+        wcn[16..20].copy_from_slice(&4u32.to_le_bytes());
+        wcn[20..24].copy_from_slice(&crc_g.to_le_bytes());
+        wcn[24..32].copy_from_slice(&dig_g.to_le_bytes());
+        wcn[32..40].copy_from_slice(&dig_d.to_le_bytes());
+        wcn[40..48].copy_from_slice(&3828u64.to_le_bytes());
+        let wcn_dig = fnv1a(&wcn);
+        assert_eq!(wcn_dig, 0x628c_aef6_8e0c_ea51);
+
+        // 2. Tenth Zero-Write Gate WAIOSNPG (Alif DK-E7 AE722F80F55D5LS Rev B4 4-CPU + 2-Ethos-U55)!
+        let mut npg = [0u8; 56];
+        npg[0..8].copy_from_slice(b"WAIOSNPG");
+        npg[8..12].copy_from_slice(&0x0000_3008u32.to_le_bytes());
+        npg[12..16].copy_from_slice(&0x0000_1807u32.to_le_bytes());
+        npg[16..20].copy_from_slice(&0x001c_c816u32.to_le_bytes());
+        npg[20..24].copy_from_slice(&0x4cd5_8dd5u32.to_le_bytes());
+        npg[24..32].copy_from_slice(&dig_g.to_le_bytes());
+        npg[32..40].copy_from_slice(&0xa0c3_3b73_7d60_efd4u64.to_le_bytes());
+        npg[40..48].copy_from_slice(&0x6cf9_d6cc_d997_0547u64.to_le_bytes());
+        npg[48..56].copy_from_slice(&0xb56f_792d_3071_4253u64.to_le_bytes());
+        assert_eq!(fnv1a(&npg), 0x43a2_bdb1_5e83_324a);
+
+        // 3. OASIS VirtIO 1.2 VIRTIO_F_RING_RESET Queue 2 (SGI=8, hvc #48, WAIOSRST & WAIOSRH5)!
+        let rst_msg = b"VRST:recall.query:42VRST:status.ping:42";
+        let mut vrst = [0u8; 48];
+        vrst[0..8].copy_from_slice(b"WAIOSRST");
+        vrst[8..12].copy_from_slice(&1u32.to_le_bytes());
+        vrst[12..16].copy_from_slice(&2u32.to_le_bytes());
+        vrst[16..20].copy_from_slice(&12u32.to_le_bytes());
+        vrst[20..24].copy_from_slice(&2u32.to_le_bytes());
+        vrst[24..28].copy_from_slice(&42u32.to_le_bytes());
+        vrst[28..32].copy_from_slice(&8u32.to_le_bytes());
+        vrst[32..40].copy_from_slice(&fnv1a(rst_msg).to_le_bytes());
+        vrst[40..48].copy_from_slice(&u64::from(crc32_ieee(rst_msg)).to_le_bytes());
+        let vrst_dig = fnv1a(&vrst);
+        assert_eq!(vrst_dig, 0xeb3a_df89_4b7e_5826);
+
+        let mut ret_head = [0u8; 48];
+        ret_head[0..8].copy_from_slice(b"WAIOSRET");
+        ret_head[8..12].copy_from_slice(&2u32.to_le_bytes());
+        ret_head[12..16].copy_from_slice(&1u32.to_le_bytes());
+        ret_head[16..24].copy_from_slice(&0x4000_02B8u64.to_le_bytes());
+        ret_head[24..32].copy_from_slice(&0x4000_0F00u64.to_le_bytes());
+        ret_head[32..40].copy_from_slice(&0x3C5u64.to_le_bytes());
+        ret_head[40..44].copy_from_slice(&2u32.to_le_bytes());
+        let ret_fnv = fnv1a(&ret_head);
+
+        let vrg2 = 0x520e_854d_4b5e_5f30u64;
+        let vpck_dig = 0xa472_3d81_86db_4ac4u64;
+        let vind_dig = 0x6fdc_b0d5_a09a_c68cu64;
+        let vino_dig = 0x975f_2124_4aec_284au64;
+        let sgi_quad = 12u32 | (11u32 << 8) | (10u32 << 16) | (9u32 << 24);
+        let mut rh5 = [0u8; 56];
+        rh5[0..8].copy_from_slice(b"WAIOSRH5");
+        rh5[8..12].copy_from_slice(&2u32.to_le_bytes());
+        rh5[12..16].copy_from_slice(&1u32.to_le_bytes());
+        rh5[16..20].copy_from_slice(&2u32.to_le_bytes());
+        rh5[20..24].copy_from_slice(&sgi_quad.to_le_bytes());
+        rh5[24..28].copy_from_slice(&0x2154_5352u32.to_le_bytes());
+        rh5[28..32].copy_from_slice(&((8u32 << 16) | 3u32).to_le_bytes());
+        rh5[32..36].copy_from_slice(&((1u32 << 24) | (2u32 << 16) | (3u32 << 8) | 2u32).to_le_bytes());
+        rh5[36..40].copy_from_slice(&48u32.to_le_bytes());
+        rh5[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
+        rh5[48..56].copy_from_slice(&ret_fnv.to_le_bytes());
+        let rhm5_dig = fnv1a(&rh5) ^ vrg2 ^ vpck_dig ^ vind_dig ^ vino_dig ^ vrst_dig;
+        assert_eq!(rhm5_dig, 0x5a66_da37_ca42_e32f);
+
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let mig_dig = 0x0a72_8baa_fa23_27c2u64;
+        let rvm1_dig = 0x764f_d96c_5ce9_ea6cu64;
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm5_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0x3b91_5413_d214_2145);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&dig_d.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&crc_d.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0x9890_5f99_c424_c135u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0xc591_7f1c);
+    }
 }
