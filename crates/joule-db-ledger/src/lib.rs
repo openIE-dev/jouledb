@@ -44,6 +44,7 @@ pub mod batch;
 pub mod carbon;
 pub mod collector;
 pub mod committer;
+pub mod distinction_receipt;
 pub mod error;
 #[cfg(feature = "http")]
 pub mod http;
@@ -65,6 +66,11 @@ pub use carbon::{
 };
 pub use collector::{CollectorMetrics, LedgerConfig, ReceiptCollector};
 pub use committer::{BatchCommitter, CommitterMetrics, ReceiptStore};
+pub use distinction_receipt::{
+    PPD_RECEIPT_TAG, PpdReceiptError, PricePerDistinctionReceipt, SELF_CHECKED_PROVENANCE_LABEL,
+    blake3_merkle_root, golden_conformance_receipt_v1, verify_ppd_cose_sign1,
+    verify_ppd_cose_sign1_with_kid,
+};
 pub use error::LedgerError;
 pub use kulisch::{
     BatchThermodynamicSummary, ExactF64Superaccumulator, KULISCH_F64_WORDS,

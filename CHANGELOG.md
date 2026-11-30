@@ -9,6 +9,14 @@ All notable changes to this release surface are documented here. Format follows 
 
 ## [Unreleased]
 
+## [0.28.0] - 2026-11-30
+
+### Added
+- **Scholar × JouleDB Morphic Claim Basin (`crates/joule-db-amorphic/src/scholar_morphic.rs`)**:
+  - 5-axis role-orthogonal Kanerva VSA claim encoding (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance` inside `1,280`-byte `SemanticHologram10K` via deterministic role hypervectors + circular bit permutations `Π_k`), locally deformable 37-attractor sub-basins (`DeformableAttractorBasin`, `O(1)` local splits without global index rebuilds), honest three-tier storage accounting (`MorphicFootprint`: `hologram_bytes`, `codebook_bytes`, `materialized_leaf_bytes`), non-arbiter `distinguish()` surfacing opposing stances (`contradictions_surfaced`) and `truth.lock` retractions (`retracted_count`) without suppression, and zero-DDL Bilibili PBP + XML Danmaku (`ingest_bilibili_seam`) & Podcasting 2.0 / WAI-1 (`ingest_podcast_wai_seam`) seam adapters.
+- **Cross-Repo `JCR-1` `COSE_Sign1` Price-Per-Distinction Receipt (`crates/joule-db-ledger/src/distinction_receipt.rs`)**:
+  - Byte-for-byte RFC 9052 `COSE_Sign1` (Tag `18`, Ed25519 `alg = -8`) + RFC 8949 §4.2.1 canonical deterministic CBOR `PricePerDistinctionReceipt` (`PPD_RECEIPT_TAG = "scholar-jouledb-ppd/1"`), deterministic `blake3_merkle_root`, strict orthogonal energy channels (`measured_pj ⊥ reported_pj ⊥ est_pj ⊥ unmetered`, `"Signed Provenance · Self-Checked"`), mandatory `non_arbiter = true` enforcement in `verify_ppd_cose_sign1`, and cross-repo golden conformance vector (`golden_conformance_vector_scholar_jouledb_ppd_v1`).
+
 ## [0.27.0] - 2026-11-30
 
 ### Added

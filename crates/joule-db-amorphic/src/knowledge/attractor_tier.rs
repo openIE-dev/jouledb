@@ -51,7 +51,7 @@ use super::materializer::{EntropyLevel, MaterializeResult, Materializer, Source}
 ///
 /// Name-for-name this matches `inv_ai_codegraph::flowg::enums::AttractorOp`.
 /// The application layer bridges the two with a trivial from/into mapping.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum AttractorKind {
     // Tier 0 — Raw (4)
     ThresholdCrossing,

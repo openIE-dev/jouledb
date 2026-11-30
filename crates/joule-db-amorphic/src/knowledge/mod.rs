@@ -62,6 +62,7 @@ pub mod ucg_backend;
 pub mod ucg_live;
 
 pub use ask::{Answer, Ask};
+pub use attractor_tier::AttractorKind;
 pub use awareness::{
     Action, ActionTrigger, Awareness, Reflection as AwarenessReflection, SensorChannel, SensorState,
 };

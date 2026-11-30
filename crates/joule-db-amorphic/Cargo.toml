@@ -12,6 +12,7 @@ durable = ["dep:joule-db-local", "dep:crc32fast"]
 flowr = []  # Marker feature; real executor injected at app layer
 
 [dependencies]
+blake3 = { workspace = true }
 smallvec = { workspace = true }
 rustc-hash = { workspace = true }
 rayon = { workspace = true }

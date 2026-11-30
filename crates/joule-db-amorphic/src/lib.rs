@@ -70,6 +70,15 @@ pub mod morph_rules;
 pub mod streaming_continuum;
 /// Un-Siloed Amorphous Semantic Continuum (`AmorphicSemanticContinuum`, `SemanticHologram10K`).
 pub mod unsilo;
+/// Scholar × JouleDB Morphic Claim & Seam Persistence Layer (`MorphicClaimStore`, `FiveAxisHologram`).
+pub mod scholar_morphic;
+pub use scholar_morphic::{
+    AttractorSubBasin, AxisRole, BilibiliSeamPacket, DEFAULT_MAX_ATOMS_PER_SUBBASIN,
+    DanmakuXmlEvent, DeformableAttractorBasin, DistinctionOutcome, DistinguishedClaim,
+    FiveAxisHologram, HOLOGRAM_BITS, HOLOGRAM_BYTES, HOLOGRAM_WORDS, ModalityTag, MorphicAddress,
+    MorphicClaimAtom, MorphicClaimLeaf, MorphicClaimStore, MorphicFootprint, MorphicQuery,
+    PodcastTranscriptSegment, PodcastWaiSeamPacket, SpatialLocator, StancePolarity,
+};
 
 // Batch feature serving for content recommendation
 pub mod batch;

@@ -10,6 +10,7 @@ description = "Blockchain-anchored energy receipt layer for JouleDB"
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }
+ciborium = { workspace = true }
 
 # Error handling
 thiserror = { workspace = true }
@@ -20,6 +21,8 @@ tokio = { workspace = true, features = ["rt", "time", "sync"] }
 # Crypto
 sha2 = { workspace = true }
 hex = { workspace = true }
+blake3 = { workspace = true }
+ed25519-dalek = { workspace = true }
 
 # Time
 chrono = { workspace = true }
