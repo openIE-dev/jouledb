@@ -7063,31 +7063,51 @@ pub fn execute_segmented(
                                 }
                             });
                         }
-                        (
-                            AggKind::Sum | AggKind::Avg,
-                            Some(vc),
-                        ) if !vc.is_int_like()
-                            && let Some(prog) = FlatVColF64Prog::compile(vc) =>
-                        {
-                            let mut fsum = 0.0f64;
-                            let mut fcomp = 0.0f64;
-                            let cnt = match &sel {
-                                None => {
-                                    for ri in 0..seg_tc.len {
-                                        neumaier(&mut fsum, &mut fcomp, prog.eval(ri));
+                        (AggKind::Sum | AggKind::Avg, Some(vc)) if !vc.is_int_like() => {
+                            if let Some(prog) = FlatVColF64Prog::compile(vc) {
+                                let mut fsum = 0.0f64;
+                                let mut fcomp = 0.0f64;
+                                let cnt = match &sel {
+                                    None => {
+                                        for ri in 0..seg_tc.len {
+                                            neumaier(&mut fsum, &mut fcomp, prog.eval(ri));
+                                        }
+                                        seg_tc.len as u64
                                     }
-                                    seg_tc.len as u64
-                                }
-                                Some(rows) => {
-                                    for &r in rows {
-                                        neumaier(&mut fsum, &mut fcomp, prog.eval(r as usize));
+                                    Some(rows) => {
+                                        for &r in rows {
+                                            neumaier(&mut fsum, &mut fcomp, prog.eval(r as usize));
+                                        }
+                                        rows.len() as u64
                                     }
-                                    rows.len() as u64
+                                };
+                                accs[oi].count = cnt;
+                                accs[oi].fsum = fsum;
+                                accs[oi].fcomp = fcomp;
+                            } else {
+                                match &sel {
+                                    None => {
+                                        for ri in 0..seg_tc.len {
+                                            update_acc_row(
+                                                &mut accs[oi],
+                                                *kind,
+                                                vc_opt.as_ref(),
+                                                ri,
+                                            );
+                                        }
+                                    }
+                                    Some(rows) => {
+                                        for &r in rows {
+                                            update_acc_row(
+                                                &mut accs[oi],
+                                                *kind,
+                                                vc_opt.as_ref(),
+                                                r as usize,
+                                            );
+                                        }
+                                    }
                                 }
-                            };
-                            accs[oi].count = cnt;
-                            accs[oi].fsum = fsum;
-                            accs[oi].fcomp = fcomp;
+                            }
                         }
                         _ => match &sel {
                             None => {
