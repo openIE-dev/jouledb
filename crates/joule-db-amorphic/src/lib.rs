@@ -935,6 +935,23 @@ impl ShardedValueIndex {
     }
 }
 
+/// Deferred secondary/columnar index mutation queued by PostgreSQL `HOT`-style OLTP RAM commits
+/// (`apply_oltp_hot_insert` / `apply_oltp_hot_update`) so `COMMIT` mutates only primary `records`
+/// and `deferred` under the write lock while secondary `field_index`, `value_index`,
+/// `numeric_index`, `name_to_id`, and `columnar` indexes coalesce hot-row updates and flush
+/// lazily on secondary reads or write-idle catch-up.
+#[derive(Debug, Clone)]
+enum DeferredSecOp {
+    Insert(RecordId),
+    Update {
+        id: RecordId,
+        /// Original value prior to the first un-flushed update (`None` if the field did not exist).
+        old_values: HashMap<String, Option<Value>>,
+        /// Latest net value for each modified field.
+        changed_updates: HashMap<String, Value>,
+    },
+}
+
 /// The Amorphic Store - a database without fixed structure
 pub struct AmorphicStore {
     /// The holographic superposition of all records, in segments that each
@@ -949,6 +966,12 @@ pub struct AmorphicStore {
     /// O(1) membership companion to `deferred` so OLTP `update_fields` / `delete`
     /// never scan `deferred` linearly.
     deferred_set: rustc_hash::FxHashSet<RecordId>,
+    /// Queued `HOT`-style secondary/columnar index operations.
+    deferred_sec_ops: Vec<DeferredSecOp>,
+    /// Records with an un-flushed `DeferredSecOp::Insert` (subsequent `HOT` updates coalesce into it).
+    deferred_sec_inserted: rustc_hash::FxHashSet<RecordId>,
+    /// Slot index inside `deferred_sec_ops` for records with an un-flushed `DeferredSecOp::Update`.
+    deferred_sec_updated: rustc_hash::FxHashMap<RecordId, usize>,
 
     /// Bumped whenever primary data changes without touching the hologram
     /// (deferred bulk ingest), so `generation()` still moves.
@@ -1100,6 +1123,9 @@ impl AmorphicStore {
             hologram: SegmentedHologram::new(),
             deferred: std::collections::VecDeque::new(),
             deferred_set: Default::default(),
+            deferred_sec_ops: Vec::new(),
+            deferred_sec_inserted: Default::default(),
+            deferred_sec_updated: Default::default(),
             data_generation: 0,
             catchup_generation: 0,
             records: Default::default(),
@@ -1328,6 +1354,7 @@ impl AmorphicStore {
         side: impl FnOnce(&[(RecordId, HashMap<String, Value>)]) -> R + Send,
     ) -> AmorphicResult<R> {
         use rayon::prelude::*;
+        self.catch_up_secondary_indexes();
         let t_start = std::time::Instant::now();
         self.records.reserve(rows.len());
         self.value_index
@@ -1617,6 +1644,133 @@ impl AmorphicStore {
         Ok(side_result.expect("side ran"))
     }
 
+    /// Number of `HOT`-style secondary/columnar index operations awaiting lazy catch-up.
+    #[inline]
+    pub fn pending_secondary_indexes(&self) -> usize {
+        self.deferred_sec_ops.len()
+    }
+
+    /// Flush all queued `HOT`-style secondary/columnar index mutations (`field_index`,
+    /// `value_index`, `numeric_index`, `name_to_id`, and `columnar`). Returns ops applied.
+    pub fn catch_up_secondary_indexes(&mut self) -> usize {
+        if self.deferred_sec_ops.is_empty() {
+            return 0;
+        }
+        let ops = std::mem::take(&mut self.deferred_sec_ops);
+        self.deferred_sec_inserted.clear();
+        self.deferred_sec_updated.clear();
+        let count = ops.len();
+
+        for op in ops {
+            match op {
+                DeferredSecOp::Insert(id) => {
+                    let Some(record) = self.records.get(&id) else {
+                        continue;
+                    };
+                    for (field, value) in &record.fields {
+                        if let Some(ids) = self.field_index.get_mut(field) {
+                            ids.push(id);
+                        } else {
+                            self.field_index.insert(field.clone(), vec![id]);
+                        }
+
+                        let value_hash = Self::hash_value(field, value);
+                        self.value_index.entry(value_hash).or_default().push(id);
+
+                        if (field == "name" || field == "_name")
+                            && let Value::String(name) = value
+                        {
+                            self.name_to_id.insert(name.clone(), id);
+                        }
+
+                        if let Some(num) = value.as_f64() {
+                            if let Some(bt) = self.numeric_index.get_mut(field) {
+                                bt.entry(OrderedFloat(num)).or_default().push(id);
+                            } else {
+                                let mut bt = BTreeMap::new();
+                                let mut vids = ValueIds::default();
+                                vids.push(id);
+                                bt.insert(OrderedFloat(num), vids);
+                                self.numeric_index.insert(field.clone(), bt);
+                            }
+                        }
+
+                        self.columnar.record_value(field, id, value);
+                    }
+                }
+                DeferredSecOp::Update {
+                    id,
+                    old_values,
+                    changed_updates,
+                } => {
+                    if !self.records.contains_key(&id) {
+                        continue;
+                    }
+                    let mut effective_col_updates: HashMap<String, Value> =
+                        HashMap::with_capacity(changed_updates.len());
+                    for (field, new_value) in changed_updates {
+                        match old_values.get(&field) {
+                            Some(Some(old_value)) => {
+                                if old_value == &new_value {
+                                    continue;
+                                }
+                                let old_hash = Self::hash_value(&field, old_value);
+                                if let Some(ids) = self.value_index.get_mut(&old_hash) {
+                                    ids.remove_one(id);
+                                }
+                                if let Some(old_num) = old_value.as_f64()
+                                    && let Some(btree) = self.numeric_index.get_mut(&field)
+                                    && let Some(ids) = btree.get_mut(&OrderedFloat(old_num))
+                                {
+                                    ids.remove_one(id);
+                                }
+                                if (field == "name" || field == "_name")
+                                    && let Value::String(old_name) = old_value
+                                {
+                                    self.name_to_id.remove(old_name);
+                                }
+                            }
+                            Some(None) => {
+                                if let Some(ids) = self.field_index.get_mut(&field) {
+                                    ids.push(id);
+                                } else {
+                                    self.field_index.insert(field.clone(), vec![id]);
+                                }
+                            }
+                            None => {}
+                        }
+
+                        let new_hash = Self::hash_value(&field, &new_value);
+                        self.value_index.entry(new_hash).or_default().push(id);
+
+                        if let Some(new_num) = new_value.as_f64() {
+                            if let Some(bt) = self.numeric_index.get_mut(&field) {
+                                bt.entry(OrderedFloat(new_num)).or_default().push(id);
+                            } else {
+                                let mut bt = BTreeMap::new();
+                                let mut vids = ValueIds::default();
+                                vids.push(id);
+                                bt.insert(OrderedFloat(new_num), vids);
+                                self.numeric_index.insert(field.clone(), bt);
+                            }
+                        }
+
+                        if (field == "name" || field == "_name")
+                            && let Value::String(new_name) = &new_value
+                        {
+                            self.name_to_id.insert(new_name.clone(), id);
+                        }
+                        effective_col_updates.insert(field, new_value);
+                    }
+                    if !effective_col_updates.is_empty() {
+                        self.columnar.update_values(id, &effective_col_updates);
+                    }
+                }
+            }
+        }
+        count
+    }
+
     /// Records whose hypervector work is still queued.
     pub fn pending_holograms(&self) -> usize {
         self.deferred.len()
@@ -1627,6 +1781,7 @@ impl AmorphicStore {
     /// table, HNSW, hologram array). Returns how many were processed.
     pub fn catch_up_holograms(&mut self, max: usize) -> usize {
         use rayon::prelude::*;
+        self.catch_up_secondary_indexes();
         if self.deferred.is_empty() {
             return 0;
         }
@@ -1728,6 +1883,7 @@ impl AmorphicStore {
         ids: Vec<RecordId>,
         holos: Vec<Option<BinaryHV>>,
     ) -> bool {
+        self.catch_up_secondary_indexes();
         if ids.is_empty() || !self.deferred.iter().take(ids.len()).eq(ids.iter()) {
             return false;
         }
@@ -2305,6 +2461,7 @@ impl AmorphicStore {
         id: RecordId,
         fields: HashMap<String, Value>,
     ) -> AmorphicResult<()> {
+        self.catch_up_secondary_indexes();
         for (field, value) in &fields {
             if let Some(ids) = self.field_index.get_mut(field) {
                 ids.push(id);
@@ -2346,6 +2503,30 @@ impl AmorphicStore {
         self.deferred.push_back(id);
         self.deferred_set.insert(id);
         self.records.insert(id, record);
+        self.data_generation = self.data_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    /// PostgreSQL `HOT`-style OLTP `INSERT`: mutates primary `records` + `deferred` in `O(1)`
+    /// while queuing secondary/columnar index insertions onto `deferred_sec_ops`.
+    #[cfg(feature = "durable")]
+    pub fn apply_oltp_hot_insert(
+        &mut self,
+        id: RecordId,
+        fields: HashMap<String, Value>,
+    ) -> AmorphicResult<()> {
+        let record = AmorphicRecord {
+            id,
+            hologram: BinaryHV::zeros(0),
+            fields,
+            edges: vec![],
+            timestamp: None,
+        };
+        self.deferred.push_back(id);
+        self.deferred_set.insert(id);
+        self.records.insert(id, record);
+        self.deferred_sec_inserted.insert(id);
+        self.deferred_sec_ops.push(DeferredSecOp::Insert(id));
         self.data_generation = self.data_generation.wrapping_add(1);
         Ok(())
     }
@@ -3346,6 +3527,7 @@ impl AmorphicStore {
     /// Note: This removes from indices but cannot "subtract" from the global hologram.
     /// The global hologram retains traces of deleted records until rebuild.
     pub fn delete(&mut self, id: RecordId) -> AmorphicResult<()> {
+        self.catch_up_secondary_indexes();
         let is_deferred = self.deferred_set.remove(&id);
         let record = self
             .records
@@ -3429,6 +3611,7 @@ impl AmorphicStore {
     /// Returns how many of `ids` existed.
     pub fn delete_batch(&mut self, ids: &[RecordId]) -> usize {
         use rustc_hash::FxHashSet;
+        self.catch_up_secondary_indexes();
         let gone: FxHashSet<RecordId> = ids
             .iter()
             .copied()
@@ -3598,12 +3781,130 @@ impl AmorphicStore {
         self.update_fields_inner(id, updates, true)
     }
 
+    /// PostgreSQL `HOT`-style OLTP `UPDATE`: updates primary `records` in-place in `O(changed_cols)`
+    /// and coalesces secondary/columnar index mutations per `RecordId` inside `deferred_sec_ops`.
+    #[cfg(feature = "durable")]
+    pub fn apply_oltp_hot_update(
+        &mut self,
+        id: RecordId,
+        updates: HashMap<String, Value>,
+    ) -> AmorphicResult<()> {
+        let is_deferred = self.deferred_set.contains(&id);
+        let coalesce_into_insert = self.deferred_sec_inserted.contains(&id);
+        let existing_update_slot = if coalesce_into_insert {
+            None
+        } else {
+            self.deferred_sec_updated.get(&id).copied()
+        };
+
+        let mut new_old_values: HashMap<String, Option<Value>> =
+            if coalesce_into_insert || existing_update_slot.is_some() {
+                HashMap::new()
+            } else {
+                HashMap::with_capacity(updates.len())
+            };
+        let mut new_changed_updates: HashMap<String, Value> =
+            if coalesce_into_insert || existing_update_slot.is_some() {
+                HashMap::new()
+            } else {
+                HashMap::with_capacity(updates.len())
+            };
+        let mut slot_deltas: Vec<(String, Option<Value>, Value)> = if existing_update_slot.is_some()
+        {
+            Vec::with_capacity(updates.len())
+        } else {
+            Vec::new()
+        };
+
+        let mut any_changed = false;
+        let old_hologram = {
+            let record = self
+                .records
+                .get_mut(&id)
+                .ok_or(AmorphicError::RecordNotFound(id))?;
+
+            for (field, new_value) in updates {
+                let prev_opt = record.fields.get(&field);
+                if prev_opt == Some(&new_value) {
+                    continue;
+                }
+                any_changed = true;
+                if coalesce_into_insert {
+                    record.fields.insert(field, new_value);
+                } else if existing_update_slot.is_some() {
+                    let prev_cloned = prev_opt.cloned();
+                    record.fields.insert(field.clone(), new_value.clone());
+                    slot_deltas.push((field, prev_cloned, new_value));
+                } else {
+                    let prev_cloned = prev_opt.cloned();
+                    record.fields.insert(field.clone(), new_value.clone());
+                    new_old_values.insert(field.clone(), prev_cloned);
+                    new_changed_updates.insert(field, new_value);
+                }
+            }
+
+            if !any_changed {
+                return Ok(());
+            }
+
+            if is_deferred {
+                BinaryHV::zeros(0)
+            } else {
+                std::mem::replace(&mut record.hologram, BinaryHV::zeros(0))
+            }
+        };
+
+        if !is_deferred {
+            if (id as usize) <= self.hologram_array.len() {
+                self.hologram_array[(id - 1) as usize] = BinaryHV::zeros(0);
+            }
+            if !old_hologram.as_words().is_empty() {
+                self.hologram.remove_one(id, &old_hologram);
+                for table_idx in 0..self.lsh_bit_positions.len() {
+                    let h_old = self.lsh_hash_for_table(&old_hologram, table_idx);
+                    if let Some(ids) = self.lsh_tables[table_idx].get_mut(&h_old) {
+                        ids.retain(|&x| x != id);
+                    }
+                }
+            }
+            if self.deferred_set.insert(id) {
+                self.deferred.push_back(id);
+            }
+        }
+
+        if !coalesce_into_insert {
+            if let Some(slot_idx) = existing_update_slot
+                && let Some(DeferredSecOp::Update {
+                    old_values,
+                    changed_updates,
+                    ..
+                }) = self.deferred_sec_ops.get_mut(slot_idx)
+            {
+                for (field, prev_cloned, new_val) in slot_deltas {
+                    old_values.entry(field.clone()).or_insert(prev_cloned);
+                    changed_updates.insert(field, new_val);
+                }
+            } else {
+                let slot_idx = self.deferred_sec_ops.len();
+                self.deferred_sec_ops.push(DeferredSecOp::Update {
+                    id,
+                    old_values: new_old_values,
+                    changed_updates: new_changed_updates,
+                });
+                self.deferred_sec_updated.insert(id, slot_idx);
+            }
+        }
+        self.data_generation = self.data_generation.wrapping_add(1);
+        Ok(())
+    }
+
     fn update_fields_inner(
         &mut self,
         id: RecordId,
         updates: HashMap<String, Value>,
         defer_holo: bool,
     ) -> AmorphicResult<()> {
+        self.catch_up_secondary_indexes();
         let is_deferred = self.deferred_set.contains(&id);
         let mut changed_updates: HashMap<String, Value> = HashMap::with_capacity(updates.len());
         let (old_values, updated_fields, old_hologram) = {

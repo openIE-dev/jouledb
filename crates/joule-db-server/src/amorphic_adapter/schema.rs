@@ -268,6 +268,9 @@ impl AmorphicTableStorage {
             let _ = guard.apply_oltp_ram_insert(rid, f);
         }
         let has_pending = guard.pending_holograms() > 0;
+        if guard.pending_secondary_indexes() > 0 {
+            self.store.mark_sec_pending();
+        }
         drop(guard);
 
         if let Ok(mut sc) = self.schema_cache.write() {

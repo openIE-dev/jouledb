@@ -756,7 +756,7 @@ fn build_fanout_speculative_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 81);
+    assert_eq!(tools.len(), 83);
     assert!(tools.iter().any(|t| t.name == "world.fanout_snapshot"));
     assert!(tools.iter().any(|t| t.name == "world.prune_snapshots"));
 

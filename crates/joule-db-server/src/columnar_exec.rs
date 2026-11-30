@@ -1915,6 +1915,143 @@ impl<'a> VCol<'a> {
             _ => self.int_at(i).map(|x| x as f64),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum FlatVColOp {
+    Nop,
+    F64Col(u8),
+    I64Col(u8),
+    ConstBits(u64),
+    Add,
+    Sub,
+    Mul,
+}
+
+/// Non-recursive stack bytecode for non-null `VCol` float arithmetic (`Q01`, `Q06`, `Q15`),
+/// eliminating recursive `Box<VCol>::float_at` calls and `Option<f64>` branches across 60M+ rows.
+struct FlatVColF64Prog<'a> {
+    fcols: Vec<&'a [f64]>,
+    icols: Vec<&'a Ints>,
+    ops: [FlatVColOp; 16],
+    len: u8,
+}
+
+impl<'a> FlatVColF64Prog<'a> {
+    fn compile(vc: &'a VCol<'a>) -> Option<Self> {
+        let mut prog = Self {
+            fcols: Vec::new(),
+            icols: Vec::new(),
+            ops: [FlatVColOp::Nop; 16],
+            len: 0,
+        };
+        prog.emit(vc)?;
+        Some(prog)
+    }
+
+    fn push(&mut self, op: FlatVColOp) -> Option<()> {
+        let idx = self.len as usize;
+        if idx >= self.ops.len() {
+            return None;
+        }
+        self.ops[idx] = op;
+        self.len += 1;
+        Some(())
+    }
+
+    fn emit(&mut self, vc: &'a VCol<'a>) -> Option<()> {
+        match vc {
+            VCol::Phys(Col::Float(vals, nulls)) if nulls.is_empty() => {
+                let ptr = vals.as_ptr();
+                let pos = self
+                    .fcols
+                    .iter()
+                    .position(|s| s.as_ptr() == ptr)
+                    .unwrap_or_else(|| {
+                        let p = self.fcols.len();
+                        self.fcols.push(vals.as_slice());
+                        p
+                    });
+                if pos > u8::MAX as usize {
+                    return None;
+                }
+                self.push(FlatVColOp::F64Col(pos as u8))
+            }
+            VCol::Phys(Col::Int(ints, nulls)) if nulls.is_empty() => {
+                let ptr = ints as *const Ints;
+                let pos = self
+                    .icols
+                    .iter()
+                    .position(|x| std::ptr::eq(*x, ptr))
+                    .unwrap_or_else(|| {
+                        let p = self.icols.len();
+                        self.icols.push(ints);
+                        p
+                    });
+                if pos > u8::MAX as usize {
+                    return None;
+                }
+                self.push(FlatVColOp::I64Col(pos as u8))
+            }
+            VCol::ConstFloat(f) => self.push(FlatVColOp::ConstBits(f.to_bits())),
+            VCol::ConstInt(i) => self.push(FlatVColOp::ConstBits((*i as f64).to_bits())),
+            VCol::FloatArith {
+                lhs,
+                op: op @ (FloatOp::Add | FloatOp::Sub | FloatOp::Mul),
+                rhs,
+            } => {
+                self.emit(lhs)?;
+                self.emit(rhs)?;
+                self.push(match op {
+                    FloatOp::Add => FlatVColOp::Add,
+                    FloatOp::Sub => FlatVColOp::Sub,
+                    _ => FlatVColOp::Mul,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn eval(&self, ri: usize) -> f64 {
+        let mut stk = [0.0f64; 16];
+        let mut sp = 0usize;
+        let fcols = self.fcols.as_slice();
+        let icols = self.icols.as_slice();
+        for i in 0..(self.len as usize) {
+            match self.ops[i] {
+                FlatVColOp::Nop => {}
+                FlatVColOp::F64Col(c) => {
+                    stk[sp] = fcols[c as usize][ri];
+                    sp += 1;
+                }
+                FlatVColOp::I64Col(c) => {
+                    stk[sp] = icols[c as usize].at(ri) as f64;
+                    sp += 1;
+                }
+                FlatVColOp::ConstBits(b) => {
+                    stk[sp] = f64::from_bits(b);
+                    sp += 1;
+                }
+                FlatVColOp::Add => {
+                    sp -= 1;
+                    stk[sp - 1] += stk[sp];
+                }
+                FlatVColOp::Sub => {
+                    sp -= 1;
+                    stk[sp - 1] -= stk[sp];
+                }
+                FlatVColOp::Mul => {
+                    sp -= 1;
+                    stk[sp - 1] *= stk[sp];
+                }
+            }
+        }
+        stk[0]
+    }
+}
+
+impl<'a> VCol<'a> {
 
     #[inline]
     fn str_ref_at(&'a self, i: usize) -> Option<&'a str> {
@@ -6926,6 +7063,32 @@ pub fn execute_segmented(
                                 }
                             });
                         }
+                        (
+                            AggKind::Sum | AggKind::Avg,
+                            Some(vc),
+                        ) if !vc.is_int_like()
+                            && let Some(prog) = FlatVColF64Prog::compile(vc) =>
+                        {
+                            let mut fsum = 0.0f64;
+                            let mut fcomp = 0.0f64;
+                            let cnt = match &sel {
+                                None => {
+                                    for ri in 0..seg_tc.len {
+                                        neumaier(&mut fsum, &mut fcomp, prog.eval(ri));
+                                    }
+                                    seg_tc.len as u64
+                                }
+                                Some(rows) => {
+                                    for &r in rows {
+                                        neumaier(&mut fsum, &mut fcomp, prog.eval(r as usize));
+                                    }
+                                    rows.len() as u64
+                                }
+                            };
+                            accs[oi].count = cnt;
+                            accs[oi].fsum = fsum;
+                            accs[oi].fcomp = fcomp;
+                        }
                         _ => match &sel {
                             None => {
                                 for ri in 0..seg_tc.len {
@@ -7201,6 +7364,7 @@ pub fn execute_segmented(
                 CountStar,
                 Count(&'v VCol<'v>),
                 IntSum(&'v VCol<'v>),
+                FloatProg(FlatVColF64Prog<'v>),
                 FloatSum(&'v VCol<'v>),
                 Dup(usize),
             }
@@ -7230,7 +7394,11 @@ pub fn execute_segmented(
                         fast_specs.push(FastDictAgg::IntSum(vc))
                     }
                     (AggKind::Sum | AggKind::Avg, Some(vc)) => {
-                        fast_specs.push(FastDictAgg::FloatSum(vc))
+                        if let Some(prog) = FlatVColF64Prog::compile(vc) {
+                            fast_specs.push(FastDictAgg::FloatProg(prog));
+                        } else {
+                            fast_specs.push(FastDictAgg::FloatSum(vc));
+                        }
                     }
                     _ => unreachable!(),
                 }
@@ -7273,6 +7441,10 @@ pub fn execute_segmented(
                                 a.count += 1;
                                 a.isum += x as i128;
                             }
+                        }
+                        FastDictAgg::FloatProg(prog) => {
+                            a.count += 1;
+                            neumaier(&mut a.fsum, &mut a.fcomp, prog.eval(ri));
                         }
                         FastDictAgg::FloatSum(vc) => {
                             if let Some(x) = vc.float_at(ri) {
@@ -9072,8 +9244,28 @@ pub fn execute_segmented_to_table_columns(
                     if slots.is_empty() {
                         slots.resize(span, SingleFloatSumSlot::default());
                     }
-                    match &sel {
-                        None => {
+                    let flat_prog = FlatVColF64Prog::compile(&vc);
+                    match (&sel, flat_prog) {
+                        (None, Some(prog)) => {
+                            for ri in 0..seg_tc.len {
+                                let idx = (k_ints.at(ri) - lo_i) as usize;
+                                let entry = &mut slots[idx];
+                                entry.seen = true;
+                                entry.cnt += 1;
+                                neumaier(&mut entry.sum, &mut entry.comp, prog.eval(ri));
+                            }
+                        }
+                        (Some(rows), Some(prog)) => {
+                            for &r in rows {
+                                let ri = r as usize;
+                                let idx = (k_ints.at(ri) - lo_i) as usize;
+                                let entry = &mut slots[idx];
+                                entry.seen = true;
+                                entry.cnt += 1;
+                                neumaier(&mut entry.sum, &mut entry.comp, prog.eval(ri));
+                            }
+                        }
+                        (None, None) => {
                             for ri in 0..seg_tc.len {
                                 let idx = (k_ints.at(ri) - lo_i) as usize;
                                 let entry = &mut slots[idx];
@@ -9084,7 +9276,7 @@ pub fn execute_segmented_to_table_columns(
                                 }
                             }
                         }
-                        Some(rows) => {
+                        (Some(rows), None) => {
                             for &r in rows {
                                 let ri = r as usize;
                                 let idx = (k_ints.at(ri) - lo_i) as usize;

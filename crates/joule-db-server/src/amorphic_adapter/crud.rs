@@ -810,6 +810,9 @@ impl AmorphicTableStorage {
             }
         }
         let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
+        if guard.pending_secondary_indexes() > 0 {
+            self.store.mark_sec_pending();
+        }
         // Release meta guards and global `AmorphicStore` write lock immediately!
         drop(agg_meta_guard);
         drop(row_meta_guard);

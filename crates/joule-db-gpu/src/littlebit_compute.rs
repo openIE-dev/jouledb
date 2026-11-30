@@ -399,9 +399,14 @@ pub struct LittleBitGpuKernel {
 impl LittleBitGpuKernel {
     /// Initialize a hardware `wgpu` context (Metal / Vulkan / DX12 / WebGPU) and compile both WGSL passes.
     pub async fn new_hardware() -> Result<Self, String> {
+        let flags = if std::env::var_os("JOULEDB_WGPU_VALIDATION").is_some() {
+            wgpu::InstanceFlags::default()
+        } else {
+            wgpu::InstanceFlags::empty()
+        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             display: None,
             memory_budget_thresholds: Default::default(),

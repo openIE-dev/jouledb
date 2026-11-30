@@ -378,6 +378,71 @@ pub struct WorldSnapshotPruneReport {
     pub pruned_ids: Vec<String>,
 }
 
+/// Optimization sense for `WORLD TOURNAMENT SNAPSHOT` (`MAXIMIZE` vs `MINIMIZE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorldTournamentDirection {
+    Maximize,
+    Minimize,
+}
+
+impl WorldTournamentDirection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Maximize => "MAXIMIZE",
+            Self::Minimize => "MINIMIZE",
+        }
+    }
+}
+
+/// Per-branch evaluation, `(score, energy_uj)` Pareto membership, and selection status
+/// from `WORLD TOURNAMENT SNAPSHOT`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldTournamentCandidate {
+    pub branch_index: usize,
+    pub branch_world: String,
+    pub args: Vec<String>,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub score: Option<f64>,
+    pub energy_uj: u64,
+    pub budget_exceeded: bool,
+    pub eligible: bool,
+    pub pareto_optimal: bool,
+    pub rank: Option<usize>,
+    pub selected_winner: bool,
+    pub merged: bool,
+    pub new_vfs_root: Option<String>,
+    pub next_snapshot_id: Option<String>,
+    pub stdout: String,
+    pub stderr: String,
+    pub error: Option<String>,
+}
+
+/// Cryptographically attested counterfactual branch tournament receipt (`sys_world_tournaments`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldTournamentReceipt {
+    pub tournament_id: String,
+    pub snapshot_id: String,
+    pub base_world: String,
+    pub score_sql: String,
+    pub direction: String,
+    pub max_energy_uj: Option<u64>,
+    pub candidate_count: usize,
+    pub eligible_count: usize,
+    pub pareto_count: usize,
+    pub winner_index: Option<usize>,
+    pub winner_world: Option<String>,
+    pub winner_score: Option<f64>,
+    pub winner_energy_uj: Option<u64>,
+    pub merged_into: Option<String>,
+    pub winner_merged: bool,
+    pub losers_aborted: usize,
+    pub total_duration_ms: f64,
+    pub attestation_blake3: String,
+    pub created_at_ms: u64,
+    pub candidates: Vec<WorldTournamentCandidate>,
+}
+
 /// Canonical runtime unifying `JouleAgentFs` + `CapsuleEngine` + `JouleSpaceEngine` +
 /// `SqlBranchSandboxManager` + `FinancialLedger` + `DurableWorkflowCheckpointStore` + `KineticOutbox`.
 pub struct WorldRuntime {
@@ -394,6 +459,7 @@ pub struct WorldRuntime {
     cached_vfs_snapshots: RwLock<HashMap<(String, String), Arc<BTreeMap<String, Vec<u8>>>>>,
     wasm_snapshots: RwLock<BTreeMap<String, Arc<WorldSnapshotRecord>>>,
     wasm_snapshot_order: RwLock<Vec<String>>,
+    world_tournaments: RwLock<Vec<WorldTournamentReceipt>>,
     mount_registry: Arc<crate::world_mount::WorldMountRegistry>,
 }
 
@@ -482,6 +548,7 @@ impl WorldRuntime {
             cached_vfs_snapshots: RwLock::new(HashMap::new()),
             wasm_snapshots: RwLock::new(BTreeMap::new()),
             wasm_snapshot_order: RwLock::new(Vec::new()),
+            world_tournaments: RwLock::new(Vec::new()),
             mount_registry: Arc::new(crate::world_mount::WorldMountRegistry::new()),
         }
     }
@@ -1147,6 +1214,444 @@ impl WorldRuntime {
                     serde_json::json!(s.fuel_used as i64),
                     serde_json::json!(s.tag),
                     serde_json::json!(s.created_at_ms as i64),
+                ]
+            })
+            .collect();
+        (cols, rows)
+    }
+
+    pub fn list_world_tournaments(&self) -> Vec<WorldTournamentReceipt> {
+        self.world_tournaments
+            .read()
+            .map(|v| v.clone())
+            .unwrap_or_default()
+    }
+
+    /// Run an in-database `K`-branch Copy-on-Write Wasm snapshot counterfactual tournament:
+    /// 1. Forks `K` (`1..=64`) isolated CoW worlds from `base_world` (optionally stamped with `max_energy_uj`).
+    /// 2. Resumes `snapshot_id` concurrently across all `K` branches via `std::thread::scope`.
+    /// 3. Evaluates `score_sql` inside each surviving branch's isolated SQL/VFS/Ledger state (`$WORLD` substituted).
+    /// 4. Computes exact `(score, energy_uj)` Pareto optimality, ranks eligible branches (`MAXIMIZE` | `MINIMIZE`,
+    ///    tie-broken deterministically by lowest `energy_uj` then `branch_index`), optionally 4-sort `STRICT`-merges
+    ///    the single winning world into `merge_into`, cleans up losing/ephemeral worlds, and records a `BLAKE3`
+    ///    `WorldTournamentReceipt` into `sys_world_tournaments`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tournament_wasm_snapshot(
+        &self,
+        executor: Option<&dyn crate::query::QueryExecutor>,
+        snapshot_id: &str,
+        score_sql: &str,
+        direction: WorldTournamentDirection,
+        max_energy_uj: Option<u64>,
+        base_world_override: Option<String>,
+        branch_prefix: Option<String>,
+        branch_args: Vec<Vec<String>>,
+        entrypoint: Option<String>,
+        merge_into: Option<String>,
+        cleanup_branches: bool,
+        keep_winner: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<WorldTournamentReceipt, QueryErrorResponse> {
+        static TOURN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let t0 = Instant::now();
+        let trimmed_score_sql = score_sql.trim();
+        if trimmed_score_sql.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "WORLD TOURNAMENT SNAPSHOT requires a non-empty SCORE SQL query",
+            ));
+        }
+        let snap = self.get_wasm_snapshot(snapshot_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!(
+                "Wasm snapshot '{snapshot_id}' not found"
+            ))
+        })?;
+        let exec = executor.ok_or_else(|| {
+            QueryErrorResponse::execution_error(
+                "WORLD TOURNAMENT SNAPSHOT requires an active QueryExecutor",
+            )
+        })?;
+        if branch_args.is_empty() || branch_args.len() > 64 {
+            return Err(QueryErrorResponse::execution_error(
+                "WORLD TOURNAMENT SNAPSHOT branch count must be in 1..=64",
+            ));
+        }
+
+        let base_world = match base_world_override {
+            Some(bw) => bw,
+            None if self.has_world(&snap.world) => snap.world.clone(),
+            None => "main".to_string(),
+        };
+        let seq = TOURN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pfx = branch_prefix.unwrap_or_else(|| format!("__jdb_tourn_{seq}"));
+        let k = branch_args.len();
+        let mut branch_worlds: Vec<String> = Vec::with_capacity(k);
+        for i in 0..k {
+            let wn = format!("{pfx}_{i}");
+            let mut fork_sql = format!(
+                "FORK WORLD '{}' FROM '{}'",
+                wn.replace('\'', "''"),
+                base_world.replace('\'', "''")
+            );
+            if let Some(cap_uj) = max_energy_uj {
+                fork_sql.push_str(&format!(" BUDGET {cap_uj}"));
+            }
+            exec.execute(&crate::query::QueryRequest {
+                sql: fork_sql,
+                ..Default::default()
+            })?;
+            branch_worlds.push(wn);
+        }
+
+        let raw_results: Vec<(
+            usize,
+            Result<crate::world_mount::WorldExecReceipt, QueryErrorResponse>,
+        )> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(k);
+            for (i, (wn, bargs)) in branch_worlds.iter().zip(branch_args.iter()).enumerate() {
+                let ep = entrypoint.clone();
+                let args_cl = bargs.clone();
+                let tag = Some(format!("tournament-{seq}-{i}"));
+                handles.push(s.spawn(move || {
+                    let r = crate::world_mount::resume_snapshot_in_world(
+                        self,
+                        Some(exec),
+                        wn,
+                        snapshot_id,
+                        ep,
+                        tag,
+                        args_cl,
+                        timeout_ms,
+                    );
+                    (i, r)
+                }));
+            }
+            let mut out = Vec::with_capacity(k);
+            for h in handles {
+                match h.join() {
+                    Ok(pair) => out.push(pair),
+                    Err(_) => out.push((
+                        0,
+                        Err(QueryErrorResponse::execution_error(
+                            "Wasm tournament worker thread panicked",
+                        )),
+                    )),
+                }
+            }
+            out
+        });
+
+        let mut candidates: Vec<WorldTournamentCandidate> = Vec::with_capacity(k);
+        for (idx, (_, res)) in raw_results.into_iter().enumerate() {
+            let wn = branch_worlds[idx].clone();
+            let args_vec = branch_args[idx].clone();
+            match res {
+                Ok(rec) => {
+                    let branch_ok = rec.exit_code == 0;
+                    let vfs_uj = self
+                        .branch_manager
+                        .get_branch(&wn)
+                        .map(|b| b.energy_spent_uj)
+                        .unwrap_or(0);
+                    let host_ops_uj =
+                        ((rec.host_sql_ops + rec.host_ledger_ops + rec.host_outbox_ops) as u64)
+                            .saturating_mul(25);
+                    let dur_uj = (rec.duration_ms * 1_000.0).round().max(1.0) as u64;
+                    let mut energy_uj = vfs_uj.saturating_add(host_ops_uj).saturating_add(dur_uj);
+                    let mut score_val: Option<f64> = None;
+                    let mut eval_err: Option<String> = None;
+
+                    if branch_ok {
+                        let resolved_sql =
+                            trimmed_score_sql.replace("$WORLD", &wn.replace('\'', "''"));
+                        match exec.execute(&crate::query::QueryRequest {
+                            sql: resolved_sql,
+                            branch_id: Some(wn.clone()),
+                            ..Default::default()
+                        }) {
+                            Ok(sresp) => {
+                                let q_uj = (sresp.energy_joules.unwrap_or(0.0) * 1_000_000.0)
+                                    .round()
+                                    .max(0.0)
+                                    as u64;
+                                energy_uj = energy_uj.saturating_add(q_uj);
+                                let cell = sresp.rows.first().and_then(|r| r.first());
+                                score_val = match cell {
+                                    Some(serde_json::Value::Number(n)) => n.as_f64(),
+                                    Some(serde_json::Value::String(st)) => st.trim().parse().ok(),
+                                    Some(serde_json::Value::Bool(b)) => {
+                                        Some(if *b { 1.0 } else { 0.0 })
+                                    }
+                                    _ => None,
+                                };
+                                if score_val.is_none_or(|v| !v.is_finite()) {
+                                    score_val = None;
+                                    eval_err = Some(
+                                        "SCORE SQL did not return a finite numeric scalar".into(),
+                                    );
+                                }
+                            }
+                            Err(qe) => {
+                                eval_err = Some(format!("SCORE SQL failed ({}): {}", qe.code, qe.message));
+                            }
+                        }
+                    }
+
+                    let budget_exceeded = max_energy_uj.is_some_and(|cap| energy_uj > cap);
+                    let eligible = branch_ok && score_val.is_some() && !budget_exceeded;
+                    candidates.push(WorldTournamentCandidate {
+                        branch_index: idx,
+                        branch_world: wn,
+                        args: args_vec,
+                        ok: branch_ok,
+                        exit_code: Some(rec.exit_code),
+                        score: score_val,
+                        energy_uj,
+                        budget_exceeded,
+                        eligible,
+                        pareto_optimal: false,
+                        rank: None,
+                        selected_winner: false,
+                        merged: false,
+                        new_vfs_root: Some(rec.new_vfs_root),
+                        next_snapshot_id: rec.snapshot_id,
+                        stdout: rec.stdout,
+                        stderr: rec.stderr,
+                        error: eval_err,
+                    });
+                }
+                Err(e) => {
+                    candidates.push(WorldTournamentCandidate {
+                        branch_index: idx,
+                        branch_world: wn,
+                        args: args_vec,
+                        ok: false,
+                        exit_code: None,
+                        score: None,
+                        energy_uj: 0,
+                        budget_exceeded: false,
+                        eligible: false,
+                        pareto_optimal: false,
+                        rank: None,
+                        selected_winner: false,
+                        merged: false,
+                        new_vfs_root: None,
+                        next_snapshot_id: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        error: Some(format!("{}: {}", e.code, e.message)),
+                    });
+                }
+            }
+        }
+
+        // Compute exact `(score, energy_uj)` Pareto frontier across all eligible candidates!
+        let mut eligible_idxs: Vec<usize> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.eligible.then_some(i))
+            .collect();
+        let mut pareto_count = 0usize;
+        for &i in &eligible_idxs {
+            let si = candidates[i].score.unwrap_or(0.0);
+            let ei = candidates[i].energy_uj;
+            let dominated = eligible_idxs.iter().any(|&j| {
+                if i == j {
+                    return false;
+                }
+                let sj = candidates[j].score.unwrap_or(0.0);
+                let ej = candidates[j].energy_uj;
+                let score_at_least_as_good = match direction {
+                    WorldTournamentDirection::Maximize => sj >= si,
+                    WorldTournamentDirection::Minimize => sj <= si,
+                };
+                let strictly_better_score = match direction {
+                    WorldTournamentDirection::Maximize => sj > si,
+                    WorldTournamentDirection::Minimize => sj < si,
+                };
+                score_at_least_as_good && ej <= ei && (strictly_better_score || ej < ei)
+            });
+            if !dominated {
+                candidates[i].pareto_optimal = true;
+                pareto_count += 1;
+            }
+        }
+
+        // Deterministic ranking: primary `score` (`MAXIMIZE` desc / `MINIMIZE` asc),
+        // tie-breaker 1: lowest `energy_uj`, tie-breaker 2: lowest `branch_index`.
+        eligible_idxs.sort_by(|&a, &b| {
+            let sa = candidates[a].score.unwrap_or(0.0);
+            let sb = candidates[b].score.unwrap_or(0.0);
+            let ord_score = match direction {
+                WorldTournamentDirection::Maximize => sb.total_cmp(&sa),
+                WorldTournamentDirection::Minimize => sa.total_cmp(&sb),
+            };
+            ord_score
+                .then_with(|| candidates[a].energy_uj.cmp(&candidates[b].energy_uj))
+                .then_with(|| candidates[a].branch_index.cmp(&candidates[b].branch_index))
+        });
+
+        for (rk, &ci) in eligible_idxs.iter().enumerate() {
+            candidates[ci].rank = Some(rk + 1);
+        }
+
+        let winner_ci = eligible_idxs.first().copied();
+        let mut winner_merged = false;
+        if let Some(w_idx) = winner_ci {
+            candidates[w_idx].selected_winner = true;
+            if let Some(ref tgt) = merge_into {
+                let win_world = candidates[w_idx].branch_world.clone();
+                match exec.execute(&crate::query::QueryRequest {
+                    sql: format!(
+                        "MERGE WORLD '{}' INTO '{}' STRICT",
+                        win_world.replace('\'', "''"),
+                        tgt.replace('\'', "''")
+                    ),
+                    ..Default::default()
+                }) {
+                    Ok(_) => {
+                        candidates[w_idx].merged = true;
+                        winner_merged = true;
+                    }
+                    Err(me) => {
+                        candidates[w_idx].error =
+                            Some(format!("Winner merge failed ({}): {}", me.code, me.message));
+                    }
+                }
+            }
+        }
+
+        let mut losers_aborted = 0usize;
+        if cleanup_branches || keep_winner {
+            for (idx, wn) in branch_worlds.iter().enumerate() {
+                let is_kept_winner = keep_winner && Some(idx) == winner_ci && !winner_merged;
+                if is_kept_winner {
+                    continue;
+                }
+                let _ = exec.execute(&crate::query::QueryRequest {
+                    sql: format!("ABORT WORLD '{}'", wn.replace('\'', "''")),
+                    ..Default::default()
+                });
+                let removed_head = self
+                    .worlds
+                    .write()
+                    .ok()
+                    .and_then(|mut wm| wm.remove(wn).map(|d| d.head_commit_id));
+                if let Some(cid) = removed_head {
+                    if let Ok(mut cm) = self.commits.write() {
+                        cm.remove(&cid);
+                    }
+                    if let Ok(mut co) = self.commit_order.write() {
+                        co.retain(|x| x != &cid);
+                    }
+                }
+                if Some(idx) != winner_ci {
+                    losers_aborted += 1;
+                }
+            }
+        }
+
+        let created_at_ms = now_ms();
+        let mut att_hasher = blake3::Hasher::new();
+        att_hasher.update(b"jdb-world-tournament-v1:");
+        att_hasher.update(snap.snapshot_id.as_bytes());
+        att_hasher.update(trimmed_score_sql.as_bytes());
+        att_hasher.update(direction.as_str().as_bytes());
+        att_hasher.update(&(k as u64).to_le_bytes());
+        for c in &candidates {
+            att_hasher.update(&(c.branch_index as u64).to_le_bytes());
+            att_hasher.update(&[
+                u8::from(c.ok),
+                u8::from(c.eligible),
+                u8::from(c.pareto_optimal),
+                u8::from(c.selected_winner),
+                u8::from(c.merged),
+            ]);
+            att_hasher.update(&c.score.unwrap_or(f64::NAN).to_bits().to_le_bytes());
+            att_hasher.update(&c.energy_uj.to_le_bytes());
+            if let Some(ref vr) = c.new_vfs_root {
+                att_hasher.update(vr.as_bytes());
+            }
+        }
+        let attestation_blake3 = att_hasher.finalize().to_hex().to_string();
+        let tournament_id = format!("tourn-{}", &attestation_blake3[..24]);
+
+        let receipt = WorldTournamentReceipt {
+            tournament_id,
+            snapshot_id: snap.snapshot_id.clone(),
+            base_world,
+            score_sql: trimmed_score_sql.to_string(),
+            direction: direction.as_str().to_string(),
+            max_energy_uj,
+            candidate_count: k,
+            eligible_count: eligible_idxs.len(),
+            pareto_count,
+            winner_index: winner_ci,
+            winner_world: winner_ci.map(|i| candidates[i].branch_world.clone()),
+            winner_score: winner_ci.and_then(|i| candidates[i].score),
+            winner_energy_uj: winner_ci.map(|i| candidates[i].energy_uj),
+            merged_into: merge_into,
+            winner_merged,
+            losers_aborted,
+            total_duration_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            attestation_blake3,
+            created_at_ms,
+            candidates,
+        };
+
+        if let Ok(mut hist) = self.world_tournaments.write() {
+            hist.push(receipt.clone());
+        }
+        Ok(receipt)
+    }
+
+    pub fn virtual_table_tournaments(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "tournament_id".into(),
+            "snapshot_id".into(),
+            "base_world".into(),
+            "direction".into(),
+            "score_sql".into(),
+            "candidate_count".into(),
+            "eligible_count".into(),
+            "pareto_count".into(),
+            "winner_index".into(),
+            "winner_world".into(),
+            "winner_score".into(),
+            "winner_energy_uj".into(),
+            "merged_into".into(),
+            "winner_merged".into(),
+            "losers_aborted".into(),
+            "total_duration_ms".into(),
+            "attestation_blake3".into(),
+            "created_at_ms".into(),
+        ];
+        let rows = self
+            .list_world_tournaments()
+            .into_iter()
+            .map(|t| {
+                vec![
+                    serde_json::json!(t.tournament_id),
+                    serde_json::json!(t.snapshot_id),
+                    serde_json::json!(t.base_world),
+                    serde_json::json!(t.direction),
+                    serde_json::json!(t.score_sql),
+                    serde_json::json!(t.candidate_count as i64),
+                    serde_json::json!(t.eligible_count as i64),
+                    serde_json::json!(t.pareto_count as i64),
+                    t.winner_index
+                        .map(|i| serde_json::json!(i as i64))
+                        .unwrap_or(serde_json::Value::Null),
+                    serde_json::json!(t.winner_world),
+                    serde_json::json!(t.winner_score),
+                    t.winner_energy_uj
+                        .map(|u| serde_json::json!(u as i64))
+                        .unwrap_or(serde_json::Value::Null),
+                    serde_json::json!(t.merged_into),
+                    serde_json::json!(t.winner_merged),
+                    serde_json::json!(t.losers_aborted as i64),
+                    serde_json::json!(t.total_duration_ms),
+                    serde_json::json!(t.attestation_blake3),
+                    serde_json::json!(t.created_at_ms as i64),
                 ]
             })
             .collect();
@@ -2226,6 +2731,7 @@ impl WorldRuntime {
                 Some(self.mount_registry.virtual_table_mounts(&worlds))
             }
             "sys_world_snapshots" => Some(self.virtual_table_snapshots()),
+            "sys_world_tournaments" => Some(self.virtual_table_tournaments()),
             _ => None,
         }
     }
@@ -2833,6 +3339,7 @@ pub fn is_world_sql(sql: &str) -> bool {
         || up.starts_with("SHOW WORLDS;")
         || up.starts_with("SHOW WORLD MOUNTS")
         || up.starts_with("SHOW WORLD SNAPSHOTS")
+        || up.starts_with("SHOW WORLD TOURNAMENTS")
         || up.starts_with("COMMIT WORLD")
         || up.starts_with("DIFF WORLD ")
         || up.starts_with("MERGE WORLD ")
@@ -2879,6 +3386,14 @@ pub fn execute_world_sql(
         {
             let (cols, rows) = world_rt.virtual_table_snapshots();
             Ok(world_rows_resp(cols, rows, None, start, "world-snapshot-list"))
+        }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("TOURNAMENTS")) =>
+        {
+            let (cols, rows) = world_rt.virtual_table_tournaments();
+            Ok(world_rows_resp(cols, rows, None, start, "world-tournament-list"))
         }
         ("FORK" | "CREATE", "WORLD") => {
             let name = toks.get(2).cloned().ok_or_else(|| {
@@ -4091,6 +4606,229 @@ fn execute_world_subcommand(
                 Some(rep.merged_count),
                 start,
                 "world-wasm-snapshot-fanout",
+            ))
+        }
+        ("TOURNAMENT", "SNAPSHOT") => {
+            // WORLD TOURNAMENT SNAPSHOT '<snap_id>' [COUNT <k>] [FROM '<base_world>'] [PREFIX '<pfx>']
+            //   [ENTRYPOINT '<fn>'] [ARGS_JSON '<[[...],...]>'] SCORE [SQL] '<scalar_sql>'
+            //   [MAXIMIZE | MINIMIZE] [MAX ENERGY <uj> | BUDGET <uj>]
+            //   [MERGE [WINNER] INTO '<target>'] [KEEP WINNER | KEEP WORLDS | KEEP BRANCHES | CLEANUP]
+            //   [TIMEOUT_MS <ms>]
+            let snap_id = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing snapshot_id in WORLD TOURNAMENT SNAPSHOT",
+                    1,
+                    1,
+                )
+            })?;
+            let mut count_opt: Option<usize> = None;
+            let mut base_world: Option<String> = None;
+            let mut prefix: Option<String> = None;
+            let mut entrypoint: Option<String> = None;
+            let mut args_matrix: Option<Vec<Vec<String>>> = None;
+            let mut score_sql: Option<String> = None;
+            let mut direction = WorldTournamentDirection::Maximize;
+            let mut max_energy_uj: Option<u64> = None;
+            let mut merge_into: Option<String> = None;
+            let mut cleanup_opt: Option<bool> = None;
+            let mut keep_winner = false;
+            let mut timeout_ms: Option<u64> = None;
+
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "COUNT" | "BRANCHES" => {
+                        i += 1;
+                        count_opt = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    "FROM" | "BASE" => {
+                        i += 1;
+                        base_world = toks.get(i).cloned();
+                    }
+                    "PREFIX" => {
+                        i += 1;
+                        prefix = toks.get(i).cloned();
+                    }
+                    "ENTRYPOINT" | "EXPORT" => {
+                        i += 1;
+                        entrypoint = toks.get(i).cloned();
+                    }
+                    "ARGS_JSON" | "BRANCH_ARGS" => {
+                        i += 1;
+                        if let Some(raw) = toks.get(i) {
+                            let parsed: Vec<Vec<String>> =
+                                serde_json::from_str(raw).map_err(|e| {
+                                    QueryErrorResponse::execution_error(&format!(
+                                        "invalid ARGS_JSON in WORLD TOURNAMENT SNAPSHOT: {e}"
+                                    ))
+                                })?;
+                            args_matrix = Some(parsed);
+                        }
+                    }
+                    "SCORE" | "SCORE_SQL" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("SQL"))
+                        {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        score_sql = toks.get(i).cloned();
+                    }
+                    "MAXIMIZE" | "MAX"
+                        if !toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("ENERGY")) =>
+                    {
+                        direction = WorldTournamentDirection::Maximize;
+                    }
+                    "MINIMIZE" | "MIN" => {
+                        direction = WorldTournamentDirection::Minimize;
+                    }
+                    "MAX" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("ENERGY"))
+                        {
+                            i += 2;
+                            max_energy_uj =
+                                toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                        }
+                    }
+                    "BUDGET" | "MAX_ENERGY_UJ" => {
+                        i += 1;
+                        max_energy_uj = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "MERGE" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("WINNER"))
+                        {
+                            i += 1;
+                        }
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("INTO"))
+                        {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        merge_into = toks.get(i).cloned();
+                    }
+                    "KEEP" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("WINNER"))
+                        {
+                            i += 1;
+                            keep_winner = true;
+                            cleanup_opt = Some(false);
+                        } else {
+                            cleanup_opt = Some(false);
+                            if toks.get(i + 1).is_some_and(|nx| {
+                                nx.eq_ignore_ascii_case("WORLDS")
+                                    || nx.eq_ignore_ascii_case("BRANCHES")
+                            }) {
+                                i += 1;
+                            }
+                        }
+                    }
+                    "CLEANUP" | "EPHEMERAL" => {
+                        cleanup_opt = Some(true);
+                        keep_winner = false;
+                    }
+                    "TIMEOUT_MS" => {
+                        i += 1;
+                        timeout_ms = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+
+            let score_sql_str = score_sql.ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing SCORE SQL '<query>' in WORLD TOURNAMENT SNAPSHOT",
+                    1,
+                    1,
+                )
+            })?;
+            let final_args = match args_matrix {
+                Some(m) => m,
+                None => {
+                    let k = count_opt.unwrap_or(4);
+                    if k == 0 || k > 64 {
+                        return Err(QueryErrorResponse::execution_error(
+                            "WORLD TOURNAMENT SNAPSHOT COUNT must be in 1..=64",
+                        ));
+                    }
+                    (0..k).map(|bi| vec![bi.to_string()]).collect()
+                }
+            };
+            let cleanup_branches = cleanup_opt.unwrap_or(!keep_winner);
+            let rec = world_rt.tournament_wasm_snapshot(
+                Some(main_executor),
+                &snap_id,
+                &score_sql_str,
+                direction,
+                max_energy_uj,
+                base_world,
+                prefix,
+                final_args,
+                entrypoint,
+                merge_into,
+                cleanup_branches,
+                keep_winner,
+                timeout_ms,
+            )?;
+            let tid = rec.tournament_id.clone();
+            let att = rec.attestation_blake3.clone();
+            let merged_flag = usize::from(rec.winner_merged);
+            let rows: Vec<Vec<serde_json::Value>> = rec
+                .candidates
+                .into_iter()
+                .map(|c| {
+                    vec![
+                        serde_json::json!(tid),
+                        serde_json::json!(c.branch_index as i64),
+                        serde_json::json!(c.branch_world),
+                        serde_json::json!(c.args),
+                        serde_json::json!(c.ok),
+                        serde_json::json!(c.score),
+                        serde_json::json!(c.energy_uj as i64),
+                        serde_json::json!(c.eligible),
+                        serde_json::json!(c.pareto_optimal),
+                        c.rank
+                            .map(|r| serde_json::json!(r as i64))
+                            .unwrap_or(serde_json::Value::Null),
+                        serde_json::json!(c.selected_winner),
+                        serde_json::json!(c.merged),
+                        serde_json::json!(att),
+                    ]
+                })
+                .collect();
+            Ok(world_rows_resp(
+                vec![
+                    "tournament_id".into(),
+                    "branch_index".into(),
+                    "branch_world".into(),
+                    "args".into(),
+                    "ok".into(),
+                    "score".into(),
+                    "energy_uj".into(),
+                    "eligible".into(),
+                    "pareto_optimal".into(),
+                    "rank".into(),
+                    "selected_winner".into(),
+                    "merged".into(),
+                    "attestation_blake3".into(),
+                ],
+                rows,
+                Some(merged_flag),
+                start,
+                "world-wasm-snapshot-tournament",
             ))
         }
         ("PRUNE", "SNAPSHOT" | "SNAPSHOTS") => {

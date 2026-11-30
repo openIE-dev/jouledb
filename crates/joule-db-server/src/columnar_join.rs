@@ -7359,16 +7359,23 @@ enum JoinFlatNumOp {
     Add,
     Sub,
     Mul,
+    BranchSelectMask(usize),
+    ProbeSelectMask(usize),
 }
+
+type BranchDictMask<'a> = (u8, &'a [u32], Vec<u8>, u8);
+type ProbeDictMask<'a> = (&'a [u32], Vec<u8>, u8);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct JoinFlatNumProg {
-    ops: [JoinFlatNumOp; 16],
+    ops: [JoinFlatNumOp; 24],
     len: u8,
     has_float: bool,
+    int_exact_in_f64: bool,
 }
 
 impl JoinFlatNumProg {
+    #[allow(clippy::too_many_arguments)]
     fn compile<'a>(
         je: &JoinExpr,
         slot_srcs: &[SlotSource],
@@ -7378,14 +7385,17 @@ impl JoinFlatNumProg {
         pi64: &mut Vec<&'a Ints>,
         bf64: &mut Vec<&'a [f64]>,
         bi64: &mut Vec<&'a Ints>,
+        bmasks: &mut Vec<BranchDictMask<'a>>,
+        pmasks: &mut Vec<ProbeDictMask<'a>>,
     ) -> Option<Self> {
         let mut prog = Self {
-            ops: [JoinFlatNumOp::Nop; 16],
+            ops: [JoinFlatNumOp::Nop; 24],
             len: 0,
             has_float: false,
+            int_exact_in_f64: true,
         };
         Self::emit(
-            je, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, &mut prog,
+            je, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks, &mut prog,
         )?;
         Some(prog)
     }
@@ -7400,6 +7410,8 @@ impl JoinFlatNumProg {
         pi64: &mut Vec<&'a Ints>,
         bf64: &mut Vec<&'a [f64]>,
         bi64: &mut Vec<&'a Ints>,
+        bmasks: &mut Vec<BranchDictMask<'a>>,
+        pmasks: &mut Vec<ProbeDictMask<'a>>,
         prog: &mut Self,
     ) -> Option<()> {
         let push = |p: &mut Self, op: JoinFlatNumOp| -> Option<()> {
@@ -7412,7 +7424,12 @@ impl JoinFlatNumProg {
             Some(())
         };
         match je {
-            JoinExpr::LitInt(i) => push(prog, JoinFlatNumOp::ConstBits((*i as f64).to_bits())),
+            JoinExpr::LitInt(i) => {
+                if i.unsigned_abs() > (1u64 << 48) {
+                    prog.int_exact_in_f64 = false;
+                }
+                push(prog, JoinFlatNumOp::ConstBits((*i as f64).to_bits()))
+            }
             JoinExpr::LitFloat(f) => {
                 prog.has_float = true;
                 push(prog, JoinFlatNumOp::ConstBits(f.to_bits()))
@@ -7430,6 +7447,7 @@ impl JoinFlatNumProg {
                         push(prog, JoinFlatNumOp::ProbeF64(pos))
                     }
                     Col::Int(ints, nulls) if nulls.is_empty() => {
+                        prog.int_exact_in_f64 = false;
                         let ptr = ints as *const Ints;
                         let pos = pi64
                             .iter()
@@ -7461,6 +7479,7 @@ impl JoinFlatNumProg {
                             push(prog, JoinFlatNumOp::BranchF64(bi as u8, pos))
                         }
                         Col::Int(ints, nulls) if nulls.is_empty() => {
+                            prog.int_exact_in_f64 = false;
                             let ptr = ints as *const Ints;
                             let pos = bi64
                                 .iter()
@@ -7478,16 +7497,17 @@ impl JoinFlatNumProg {
             },
             JoinExpr::Neg(x) => {
                 Self::emit(
-                    x, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                    x, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks, prog,
                 )?;
                 push(prog, JoinFlatNumOp::Neg)
             }
             JoinExpr::Arith(l, op @ (Operator::Add | Operator::Sub | Operator::Mul), r) => {
+                prog.int_exact_in_f64 = false;
                 Self::emit(
-                    l, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                    l, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks, prog,
                 )?;
                 Self::emit(
-                    r, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, prog,
+                    r, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks, prog,
                 )?;
                 push(
                     prog,
@@ -7498,24 +7518,98 @@ impl JoinFlatNumProg {
                     },
                 )
             }
+            JoinExpr::Case {
+                operand: None,
+                whens,
+                else_expr: Some(else_e),
+            } if whens.len() == 1 => {
+                let (cond, then_e) = &whens[0];
+                let mut cslots = HashSet::new();
+                cond.collect_slots(&mut cslots);
+                if cslots.len() != 1 {
+                    return None;
+                }
+                let &only_s = cslots.iter().next()?;
+                let tup_len = only_s + 1;
+                let mask_op = match *slot_srcs.get(only_s)? {
+                    SlotSource::Branch(bi, ci) if bi <= u8::MAX as usize => {
+                        let Col::Text(codes, dict) = &branches.get(bi)?.cols.get(ci)?.data else {
+                            return None;
+                        };
+                        if dict.len() > 4096 {
+                            return None;
+                        }
+                        let mut tmp_tup = vec![BVal::Null; tup_len];
+                        let mut mask = Vec::with_capacity(dict.len());
+                        for ds in dict {
+                            tmp_tup[only_s] = BVal::Str(ds.as_ref());
+                            mask.push(u8::from(matches!(cond.eval(&tmp_tup), BVal::Bool(true))));
+                        }
+                        tmp_tup[only_s] = BVal::Null;
+                        let null_true = u8::from(matches!(cond.eval(&tmp_tup), BVal::Bool(true)));
+                        let m_idx = bmasks.len();
+                        bmasks.push((bi as u8, codes.as_slice(), mask, null_true));
+                        JoinFlatNumOp::BranchSelectMask(m_idx)
+                    }
+                    SlotSource::Probe(pci) => {
+                        let Col::Text(codes, dict) = *pcols.get(pci)? else {
+                            return None;
+                        };
+                        if dict.len() > 4096 {
+                            return None;
+                        }
+                        let mut tmp_tup = vec![BVal::Null; tup_len];
+                        let mut mask = Vec::with_capacity(dict.len());
+                        for ds in dict {
+                            tmp_tup[only_s] = BVal::Str(ds.as_ref());
+                            mask.push(u8::from(matches!(cond.eval(&tmp_tup), BVal::Bool(true))));
+                        }
+                        tmp_tup[only_s] = BVal::Null;
+                        let null_true = u8::from(matches!(cond.eval(&tmp_tup), BVal::Bool(true)));
+                        let m_idx = pmasks.len();
+                        pmasks.push((codes.as_slice(), mask, null_true));
+                        JoinFlatNumOp::ProbeSelectMask(m_idx)
+                    }
+                    _ => return None,
+                };
+                Self::emit(
+                    then_e, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks,
+                    prog,
+                )?;
+                Self::emit(
+                    else_e, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks,
+                    prog,
+                )?;
+                push(prog, mask_op)
+            }
             _ => None,
         }
     }
+}
 
+struct CompiledJoinFlatAggPlan<'a> {
+    pf64: Vec<&'a [f64]>,
+    pi64: Vec<&'a Ints>,
+    bf64: Vec<&'a [f64]>,
+    bi64: Vec<&'a Ints>,
+    bmasks: Vec<BranchDictMask<'a>>,
+    pmasks: Vec<ProbeDictMask<'a>>,
+    progs: Vec<Option<JoinFlatNumProg>>,
+}
+
+impl CompiledJoinFlatAggPlan<'_> {
     #[inline(always)]
-    fn eval_join_row(
-        &self,
-        pf64: &[&[f64]],
-        pi64: &[&Ints],
-        bf64: &[&[f64]],
-        bi64: &[&Ints],
-        r_idx: usize,
-        chosen_b: &[usize],
-    ) -> f64 {
-        let mut stk = [0.0f64; 16];
+    fn eval_prog(&self, prog: &JoinFlatNumProg, r_idx: usize, chosen_b: &[usize]) -> f64 {
+        let mut stk = [0.0f64; 24];
         let mut sp = 0usize;
-        for i in 0..(self.len as usize) {
-            match self.ops[i] {
+        let pf64 = self.pf64.as_slice();
+        let pi64 = self.pi64.as_slice();
+        let bf64 = self.bf64.as_slice();
+        let bi64 = self.bi64.as_slice();
+        let bmasks = self.bmasks.as_slice();
+        let pmasks = self.pmasks.as_slice();
+        for i in 0..(prog.len as usize) {
+            match prog.ops[i] {
                 JoinFlatNumOp::Nop => {}
                 JoinFlatNumOp::ProbeF64(c) => {
                     stk[sp] = pf64[c][r_idx];
@@ -7552,18 +7646,36 @@ impl JoinFlatNumProg {
                     sp -= 1;
                     stk[sp - 1] *= stk[sp];
                 }
+                JoinFlatNumOp::BranchSelectMask(mi) => {
+                    sp -= 1;
+                    let else_v = stk[sp];
+                    let then_v = stk[sp - 1];
+                    let (bi, codes, ref mask, null_true) = bmasks[mi];
+                    let c = codes[chosen_b[bi as usize]];
+                    let cond_ok = if c == NULL_TEXT_CODE {
+                        null_true != 0
+                    } else {
+                        mask[c as usize] != 0
+                    };
+                    stk[sp - 1] = if cond_ok { then_v } else { else_v };
+                }
+                JoinFlatNumOp::ProbeSelectMask(mi) => {
+                    sp -= 1;
+                    let else_v = stk[sp];
+                    let then_v = stk[sp - 1];
+                    let (codes, ref mask, null_true) = pmasks[mi];
+                    let c = codes[r_idx];
+                    let cond_ok = if c == NULL_TEXT_CODE {
+                        null_true != 0
+                    } else {
+                        mask[c as usize] != 0
+                    };
+                    stk[sp - 1] = if cond_ok { then_v } else { else_v };
+                }
             }
         }
         stk[0]
     }
-}
-
-struct CompiledJoinFlatAggPlan<'a> {
-    pf64: Vec<&'a [f64]>,
-    pi64: Vec<&'a Ints>,
-    bf64: Vec<&'a [f64]>,
-    bi64: Vec<&'a Ints>,
-    progs: Vec<Option<JoinFlatNumProg>>,
 }
 
 fn try_compile_join_flat_aggs<'a>(
@@ -7579,6 +7691,8 @@ fn try_compile_join_flat_aggs<'a>(
     let mut pi64 = Vec::new();
     let mut bf64 = Vec::new();
     let mut bi64 = Vec::new();
+    let mut bmasks = Vec::new();
+    let mut pmasks = Vec::new();
     let mut progs = Vec::with_capacity(agg_specs.len());
     for spec in agg_specs {
         match spec.op {
@@ -7587,6 +7701,7 @@ fn try_compile_join_flat_aggs<'a>(
                 let je = spec.arg.as_ref()?;
                 let _ = JoinFlatNumProg::compile(
                     je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
+                    &mut bmasks, &mut pmasks,
                 )?;
                 progs.push(None);
             }
@@ -7594,8 +7709,9 @@ fn try_compile_join_flat_aggs<'a>(
                 let je = spec.arg.as_ref()?;
                 let p = JoinFlatNumProg::compile(
                     je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
+                    &mut bmasks, &mut pmasks,
                 )?;
-                if matches!(spec.op, AggOp::Sum) && !p.has_float {
+                if matches!(spec.op, AggOp::Sum) && !p.has_float && !p.int_exact_in_f64 {
                     return None;
                 }
                 progs.push(Some(p));
@@ -7608,6 +7724,8 @@ fn try_compile_join_flat_aggs<'a>(
         pi64,
         bf64,
         bi64,
+        bmasks,
+        pmasks,
         progs,
     })
 }
@@ -8886,6 +9004,40 @@ fn exec_bushy_plan(
     if is_agg_query {
         if compiled_groups.is_empty() {
             // Ungrouped aggregate (`Q06`, `Q14`, `Q17`, `Q19`)
+            let ungrouped_all_unique = !branches.is_empty()
+                && branches.iter().all(|b| {
+                    matches!(
+                        b.lookup,
+                        BranchLookup::DenseUnique1 { .. }
+                            | BranchLookup::PackedU32Unique1 { .. }
+                            | BranchLookup::HashUnique1(_)
+                            | BranchLookup::PackedU32Unique2 { .. }
+                            | BranchLookup::HashUnique2(_)
+                    )
+                });
+            let mut ungrouped_res_slots: Vec<usize> = Vec::new();
+            let mut ungrouped_agg_slots: Vec<usize> = Vec::new();
+            if ungrouped_all_unique {
+                let mut rset = HashSet::new();
+                for rj in &compiled_residuals {
+                    rj.collect_slots(&mut rset);
+                }
+                ungrouped_res_slots.extend(rset.iter().copied());
+                ungrouped_res_slots.sort_unstable();
+                let mut aset = HashSet::new();
+                for sp in &agg_specs {
+                    if let Some(ref je) = sp.arg {
+                        je.collect_slots(&mut aset);
+                    }
+                }
+                for s in aset {
+                    if !rset.contains(&s) {
+                        ungrouped_agg_slots.push(s);
+                    }
+                }
+                ungrouped_agg_slots.sort_unstable();
+            }
+
             let seg_accs: Option<Vec<Vec<AggState>>> = (0..n_probe_segs)
                 .into_par_iter()
                 .map(|si| {
@@ -8940,6 +9092,62 @@ fn exec_bushy_plan(
                     }
                     let mut chosen_b = vec![0usize; branches.len()];
                     let mut tuple = vec![BVal::Null; n_slots];
+
+                    if ungrouped_all_unique {
+                        let flat_aggs = try_compile_join_flat_aggs(
+                            &agg_specs, &slot_srcs, &pcols, &branches,
+                        );
+                        'uflat: for &r_u32 in &sel {
+                            let r_idx = r_u32 as usize;
+                            if !probe_unique_branches_flat(
+                                r_idx,
+                                &pcols,
+                                &branches,
+                                &branch_probe_key_idxs,
+                                &mut chosen_b,
+                            ) {
+                                continue;
+                            }
+                            if !compiled_residuals.is_empty() {
+                                for &si_slot in &ungrouped_res_slots {
+                                    tuple[si_slot] =
+                                        slot_srcs[si_slot].read_val(r_idx, &pcols, &branches, &chosen_b);
+                                }
+                                for res in &compiled_residuals {
+                                    if !matches!(res.eval(&tuple), BVal::Bool(true)) {
+                                        continue 'uflat;
+                                    }
+                                }
+                            }
+                            if let Some(ref fplan) = flat_aggs {
+                                for (ai, p_opt) in fplan.progs.iter().enumerate() {
+                                    accs[ai].cnt += 1;
+                                    if let Some(p) = p_opt {
+                                        let v = fplan.eval_prog(p, r_idx, &chosen_b);
+                                        if p.has_float || matches!(agg_specs[ai].op, AggOp::Avg) {
+                                            accs[ai].saw_float = true;
+                                            accs[ai].add_f64(v);
+                                        } else {
+                                            accs[ai].isum += v as i128;
+                                        }
+                                    }
+                                }
+                            } else {
+                                for &si_slot in &ungrouped_agg_slots {
+                                    tuple[si_slot] =
+                                        slot_srcs[si_slot].read_val(r_idx, &pcols, &branches, &chosen_b);
+                                }
+                                for (ai, spec) in agg_specs.iter().enumerate() {
+                                    let v = spec
+                                        .arg
+                                        .as_ref()
+                                        .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                                    accs[ai].update(spec.op, v);
+                                }
+                            }
+                        }
+                        return Some(accs);
+                    }
 
                     for &r_u32 in &sel {
                         probe_row_recursive(
@@ -10306,13 +10514,18 @@ fn exec_bushy_plan(
 
                         let any_flat_err = std::sync::atomic::AtomicBool::new(false);
                         type FlatWorkerPart = (Vec<[CompactNumAgg; 4]>, Vec<bool>);
-                        let flat_parts: Vec<FlatWorkerPart> = (0..n_probe_segs)
-                            .into_par_iter()
-                            .fold(
-                                || (Vec::new(), Vec::new()),
-                                |mut wpart: FlatWorkerPart, si| {
+                        let probe_seg_indices: Vec<usize> = (0..n_probe_segs).collect();
+                        let n_flat_workers = rayon::current_num_threads()
+                            .clamp(1, 8)
+                            .min(n_probe_segs.max(1));
+                        let flat_chunk_len = n_probe_segs.div_ceil(n_flat_workers).max(1);
+                        let flat_parts: Vec<FlatWorkerPart> = probe_seg_indices
+                            .par_chunks(flat_chunk_len)
+                            .map(|seg_chunk| {
+                                let mut wpart: FlatWorkerPart = (Vec::new(), Vec::new());
+                                for &si in seg_chunk {
                                     if any_flat_err.load(std::sync::atomic::Ordering::Relaxed) {
-                                        return wpart;
+                                        break;
                                     }
                                     let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
                                         si,
@@ -10321,13 +10534,13 @@ fn exec_bushy_plan(
                                     ) else {
                                         any_flat_err
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        return wpart;
+                                        break;
                                     };
                                     let Some((seg, sel)) = loaded else {
-                                        return wpart;
+                                        continue;
                                     };
                                     if sel.is_empty() {
-                                        return wpart;
+                                        continue;
                                     }
                                     let tc = seg.tc();
                                     let pcols: Vec<&Col> = probe_col_vec
@@ -10337,41 +10550,36 @@ fn exec_bushy_plan(
                                     if pcols.len() != probe_col_vec.len() {
                                         any_flat_err
                                             .store(true, std::sync::atomic::Ordering::Relaxed);
-                                        return wpart;
+                                        break;
                                     }
 
                                     // Build per-segment probe code maps (`~250` dates / `<= 64` dict strings -> `< 2 µs`!)
                                     let mut seg_probe_maps: [Option<(&[u32], Vec<u16>, usize)>; 4] =
                                         [None, None, None, None];
+                                    let mut map_ok = true;
                                     for (ai_ax, ax) in axes.iter().enumerate() {
                                         match ax {
                                             SmallJoinAxis::ProbeExtractYear { pci, .. } => {
                                                 let Col::Text(codes, dict) = pcols[*pci] else {
-                                                    any_flat_err.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    return wpart;
+                                                    map_ok = false;
+                                                    break;
                                                 };
                                                 let mut map_v = Vec::with_capacity(dict.len());
                                                 for ds in dict {
                                                     let Some((yr, _, _)) =
                                                         parse_iso_ymd_fast(ds.as_ref())
                                                     else {
-                                                        any_flat_err.store(
-                                                            true,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        );
-                                                        return wpart;
+                                                        map_ok = false;
+                                                        break;
                                                     };
                                                     if !(1970..=2035).contains(&yr) {
-                                                        any_flat_err.store(
-                                                            true,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        );
-                                                        return wpart;
+                                                        map_ok = false;
+                                                        break;
                                                     }
                                                     map_v.push((yr - 1970) as u16);
+                                                }
+                                                if !map_ok {
+                                                    break;
                                                 }
                                                 seg_probe_maps[ai_ax] =
                                                     Some((codes.as_slice(), map_v, 66usize));
@@ -10383,22 +10591,19 @@ fn exec_bushy_plan(
                                                 ..
                                             } => {
                                                 let Col::Text(codes, dict) = pcols[*pci] else {
-                                                    any_flat_err.store(
-                                                        true,
-                                                        std::sync::atomic::Ordering::Relaxed,
-                                                    );
-                                                    return wpart;
+                                                    map_ok = false;
+                                                    break;
                                                 };
                                                 let mut map_v = Vec::with_capacity(dict.len());
                                                 for ds in dict {
                                                     let Some(&bid) = val_to_bucket.get(ds) else {
-                                                        any_flat_err.store(
-                                                            true,
-                                                            std::sync::atomic::Ordering::Relaxed,
-                                                        );
-                                                        return wpart;
+                                                        map_ok = false;
+                                                        break;
                                                     };
                                                     map_v.push(bid);
+                                                }
+                                                if !map_ok {
+                                                    break;
                                                 }
                                                 seg_probe_maps[ai_ax] = Some((
                                                     codes.as_slice(),
@@ -10409,9 +10614,16 @@ fn exec_bushy_plan(
                                             _ => {}
                                         }
                                     }
+                                    if !map_ok {
+                                        any_flat_err
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    }
 
                                     if wpart.0.is_empty() {
-                                        wpart.0.resize(total_buckets, [CompactNumAgg::default(); 4]);
+                                        wpart
+                                            .0
+                                            .resize(total_buckets, [CompactNumAgg::default(); 4]);
                                         wpart.1.resize(total_buckets, false);
                                     }
                                     let (ref mut b_accs, ref mut b_used) = wpart;
@@ -10495,17 +10707,18 @@ fn exec_bushy_plan(
                                         b_used[bucket] = true;
                                         let dst = &mut b_accs[bucket];
                                         if let Some(ref fplan) = flat_aggs {
-                                            let pf64 = fplan.pf64.as_slice();
-                                            let pi64 = fplan.pi64.as_slice();
-                                            let bf64 = fplan.bf64.as_slice();
-                                            let bi64 = fplan.bi64.as_slice();
                                             for (ai, p_opt) in fplan.progs.iter().enumerate() {
                                                 dst[ai].cnt += 1;
                                                 if let Some(p) = p_opt {
-                                                    dst[ai].saw_float = true;
-                                                    dst[ai].add_f64(p.eval_join_row(
-                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
-                                                    ));
+                                                    let v = fplan.eval_prog(p, r_idx, &chosen_b);
+                                                    if p.has_float
+                                                        || matches!(agg_specs[ai].op, AggOp::Avg)
+                                                    {
+                                                        dst[ai].saw_float = true;
+                                                        dst[ai].add_f64(v);
+                                                    } else {
+                                                        dst[ai].isum += v as i128;
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -10522,9 +10735,9 @@ fn exec_bushy_plan(
                                             }
                                         }
                                     }
-                                    wpart
-                                },
-                            )
+                                }
+                                wpart
+                            })
                             .collect();
 
                         if !any_flat_err.load(std::sync::atomic::Ordering::Relaxed) {
@@ -10597,13 +10810,19 @@ fn exec_bushy_plan(
                     FxMap<Box<str>, u32>,
                     Vec<Arc<str>>,
                 );
-                let worker_states: Vec<WorkerInternState> = (0..n_probe_segs)
-                    .into_par_iter()
-                    .fold(
-                        || (FxMap::default(), FxMap::default(), Vec::new()),
-                        |mut wst: WorkerInternState, si| {
+                let gen_seg_indices: Vec<usize> = (0..n_probe_segs).collect();
+                let n_gen_workers = rayon::current_num_threads()
+                    .clamp(1, 16)
+                    .min(n_probe_segs.max(1));
+                let gen_chunk_len = n_probe_segs.div_ceil(n_gen_workers).max(1);
+                let worker_states: Vec<WorkerInternState> = gen_seg_indices
+                    .par_chunks(gen_chunk_len)
+                    .map(|seg_chunk| {
+                        let mut wst: WorkerInternState =
+                            (FxMap::default(), FxMap::default(), Vec::new());
+                        for &si in seg_chunk {
                             if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
-                                return wst;
+                                break;
                             }
                             let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
                                 si,
@@ -10611,10 +10830,10 @@ fn exec_bushy_plan(
                                 &local_filters[probe_ri],
                             ) else {
                                 any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return wst;
+                                break;
                             };
                             let Some((seg, sel)) = loaded else {
-                                return wst;
+                                continue;
                             };
                             let tc = seg.tc();
                             let pcols: Vec<&Col> = probe_col_vec
@@ -10623,7 +10842,7 @@ fn exec_bushy_plan(
                                 .collect();
                             if pcols.len() != probe_col_vec.len() {
                                 any_gen_err.store(true, std::sync::atomic::Ordering::Relaxed);
-                                return wst;
+                                break;
                             }
                             let mut chosen_b = vec![0usize; branches.len()];
                             let mut tuple = vec![BVal::Null; n_slots];
@@ -10690,18 +10909,19 @@ fn exec_bushy_plan(
                                         };
                                     }
                                     if let Some(ref fplan) = flat_aggs {
-                                        let pf64 = fplan.pf64.as_slice();
-                                        let pi64 = fplan.pi64.as_slice();
-                                        let bf64 = fplan.bf64.as_slice();
-                                        let bi64 = fplan.bi64.as_slice();
                                         if let Some(accs) = wmap.get_mut(&ikey) {
                                             for (ai, p_opt) in fplan.progs.iter().enumerate() {
                                                 accs[ai].cnt += 1;
                                                 if let Some(p) = p_opt {
-                                                    accs[ai].saw_float = true;
-                                                    accs[ai].add_f64(p.eval_join_row(
-                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
-                                                    ));
+                                                    let v = fplan.eval_prog(p, r_idx, &chosen_b);
+                                                    if p.has_float
+                                                        || matches!(agg_specs[ai].op, AggOp::Avg)
+                                                    {
+                                                        accs[ai].saw_float = true;
+                                                        accs[ai].add_f64(v);
+                                                    } else {
+                                                        accs[ai].isum += v as i128;
+                                                    }
                                                 }
                                             }
                                         } else {
@@ -10712,10 +10932,15 @@ fn exec_bushy_plan(
                                             for (ai, p_opt) in fplan.progs.iter().enumerate() {
                                                 accs[ai].cnt = 1;
                                                 if let Some(p) = p_opt {
-                                                    accs[ai].saw_float = true;
-                                                    accs[ai].add_f64(p.eval_join_row(
-                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
-                                                    ));
+                                                    let v = fplan.eval_prog(p, r_idx, &chosen_b);
+                                                    if p.has_float
+                                                        || matches!(agg_specs[ai].op, AggOp::Avg)
+                                                    {
+                                                        accs[ai].saw_float = true;
+                                                        accs[ai].add_f64(v);
+                                                    } else {
+                                                        accs[ai].isum += v as i128;
+                                                    }
                                                 }
                                             }
                                             wmap.insert(ikey, accs);
@@ -10743,7 +10968,7 @@ fn exec_bushy_plan(
                                         wmap.insert(ikey, accs);
                                     }
                                 }
-                                return wst;
+                                continue;
                             }
 
                             for &r_u32 in &sel {
@@ -10809,9 +11034,9 @@ fn exec_bushy_plan(
                                     },
                                 );
                             }
-                            wst
-                        },
-                    )
+                        }
+                        wst
+                    })
                     .collect();
                 if any_gen_err.load(std::sync::atomic::Ordering::Relaxed) {
                     return None;

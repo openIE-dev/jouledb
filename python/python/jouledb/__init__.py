@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.26.0"
+__version__ = "0.27.0"
 
 
 class JouleDBError(RuntimeError):
@@ -945,6 +945,46 @@ class Connection:
             "/api/v1/worlds/snapshots/prune",
             {"world": world, "keep_latest": keep_latest},
         )
+
+    def tournament_world_snapshot(
+        self,
+        snapshot_id: str,
+        score_sql: str,
+        direction: str = "MAXIMIZE",
+        max_energy_uj: Optional[int] = None,
+        count: int = 4,
+        branch_args: Optional[List[List[str]]] = None,
+        base_world: Optional[str] = None,
+        branch_prefix: Optional[str] = None,
+        entrypoint: Optional[str] = None,
+        merge_into: Optional[str] = None,
+        cleanup_branches: bool = True,
+        keep_winner: bool = False,
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        """Run a K-branch CoW Wasm snapshot counterfactual tournament, score via SQL, compute Pareto frontier, and optionally merge winner."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/snapshots/{snapshot_id}/tournament",
+            {
+                "score_sql": score_sql,
+                "direction": direction,
+                "max_energy_uj": max_energy_uj,
+                "count": count,
+                "branch_args": branch_args,
+                "base_world": base_world,
+                "branch_prefix": branch_prefix,
+                "entrypoint": entrypoint,
+                "merge_into": merge_into,
+                "cleanup_branches": cleanup_branches,
+                "keep_winner": keep_winner,
+                "timeout_ms": timeout_ms,
+            },
+        )
+
+    def list_world_tournaments(self) -> Dict[str, Any]:
+        """List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts."""
+        return self._json_request("GET", "/api/v1/worlds/tournaments")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

@@ -92,10 +92,16 @@ impl WgpuComputeBackend {
 
     /// Create with custom configuration
     pub async fn with_config(config: WgpuComputeConfig) -> Result<Self, StorageError> {
-        // Create wgpu instance
+        // Create wgpu instance (`InstanceFlags::empty()` by default so debug/test binaries
+        // do not dlopen `libVkLayer_khronos_validation.so` unless explicitly requested)
+        let flags = if std::env::var_os("JOULEDB_WGPU_VALIDATION").is_some() {
+            wgpu::InstanceFlags::default()
+        } else {
+            wgpu::InstanceFlags::empty()
+        };
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
-            flags: wgpu::InstanceFlags::default(),
+            flags,
             backend_options: wgpu::BackendOptions::default(),
             display: None,
             memory_budget_thresholds: Default::default(),

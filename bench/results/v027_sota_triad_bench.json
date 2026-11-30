@@ -1,0 +1,60 @@
+{
+  "benchmark": "jouledb_v027_sota_triad",
+  "version": "0.27.0",
+  "timestamp_utc": "2026-11-30T10:21:39Z",
+  "platform": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "world_tournament_snapshot": {
+    "snapshot_root": "snap-ace06d1cc1484f41fd68ff50eca62265",
+    "candidates_k": 8,
+    "pareto_count": 3,
+    "attestation_blake3": "7582861c9e5a16db5966942d339edf89a4d72467ce5925bf079b54b6e47e73d3",
+    "parallel_8way_tournament": {
+      "runs": 80,
+      "p50_ms": 2.5771,
+      "p95_ms": 2.7577,
+      "per_candidate_amortized_ms": 0.3221,
+      "reported_j": 22.9861,
+      "mj_per_8way_tournament": 287.3264,
+      "mj_per_candidate": 35.9158
+    },
+    "posix_8way_zero_ambient_sh": {
+      "runs": 30,
+      "p50_ms": 18.9757,
+      "p95_ms": 20.0684,
+      "reported_j": 63.6576,
+      "mj_per_8way_batch": 2121.9189
+    },
+    "speedup_vs_posix_8way_x": 7.36,
+    "energy_reduction_vs_posix_8way_x": 7.39
+  },
+  "flat_vcol_prog_and_dict_case_joins": {
+    "rows": 1000000,
+    "copy_ingest_rows_per_sec": 427759.4,
+    "q01_8agg_dict_groupby_p50_ms": 30.2583,
+    "q01_8agg_dict_groupby_p95_ms": 37.0403,
+    "q01_million_rows_per_sec": 33.05,
+    "q01_reported_j": 90.3657,
+    "q14_dict_mask_promo_join_p50_ms": 4.1151,
+    "q14_dict_mask_promo_join_p95_ms": 4.3399,
+    "q14_reported_j": 12.4119,
+    "q12_int_case_mask_join_p50_ms": 16.9321,
+    "q12_int_case_mask_join_p95_ms": 21.5233,
+    "q12_reported_j": 60.8062
+  },
+  "hot_deferred_secondary_index_oltp": {
+    "concurrency": 16,
+    "total_transactions": 1920,
+    "hot_branches": 100,
+    "hot_accounts": 10000,
+    "tps": 5390.3,
+    "reported_j": 42.1933,
+    "mj_per_tx": 21.9757,
+    "post_burst_secondary_settle_scan_ms": 6.3855
+  }
+}

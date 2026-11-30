@@ -1357,6 +1357,14 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.prune_snapshots",
             "Reclaim older content-addressed Wasm 4 KiB snapshot pages while retaining the newest K snapshots per world",
         ),
+        (
+            "world.tournament_snapshot",
+            "Run a K-branch CoW Wasm snapshot counterfactual tournament, score each branch via SQL, compute the (score, energy_uj) Pareto frontier, and optionally 4-sort merge the winner",
+        ),
+        (
+            "world.list_tournaments",
+            "List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts (sys_world_tournaments)",
+        ),
     ] {
         tools.push(plain_tool(
             name,

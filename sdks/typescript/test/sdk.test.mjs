@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.26.0 client query, world snapshots, diff/verify/fanout/prune & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.26.0");
+test("@openie/jouledb v0.27.0 client query, world snapshots, diff/verify/fanout/tournament/prune & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.27.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -31,6 +31,10 @@ test("@openie/jouledb v0.26.0 client query, world snapshots, diff/verify/fanout/
       res.end(JSON.stringify({ ok: true, verification: { blake3_valid: true, replay_deterministic: true } }));
     } else if (req.url === "/api/v1/worlds/snapshots/snap-abc123/fanout") {
       res.end(JSON.stringify({ ok: true, fanout: { branch_count: 8, succeeded_count: 8, merged_count: 8 } }));
+    } else if (req.url === "/api/v1/worlds/snapshots/snap-abc123/tournament") {
+      res.end(JSON.stringify({ ok: true, tournament: { tournament_id: "tourn-123", candidate_count: 8, pareto_count: 2, winner_index: 3, winner_merged: true } }));
+    } else if (req.url === "/api/v1/worlds/tournaments") {
+      res.end(JSON.stringify({ ok: true, tournaments: [{ tournament_id: "tourn-123", winner_index: 3 }] }));
     } else if (req.url === "/api/v1/worlds/snapshots/prune") {
       res.end(JSON.stringify({ ok: true, prune: { pruned_count: 2, retained_count: 4 } }));
     } else {
@@ -57,6 +61,11 @@ test("@openie/jouledb v0.26.0 client query, world snapshots, diff/verify/fanout/
     const fo = await db.fanoutWorldSnapshot("snap-abc123", { count: 8, mergeInto: "main" });
     assert.equal(fo.fanout.branch_count, 8);
     assert.equal(fo.fanout.merged_count, 8);
+    const tn = await db.tournamentWorldSnapshot("snap-abc123", "SELECT score FROM metrics", { count: 8, mergeInto: "main" });
+    assert.equal(tn.tournament.winner_index, 3);
+    assert.equal(tn.tournament.winner_merged, true);
+    const tls = await db.listWorldTournaments();
+    assert.equal(tls.tournaments.length, 1);
     const pr = await db.pruneWorldSnapshots({ keepLatest: 4 });
     assert.equal(pr.prune.pruned_count, 2);
     const p = await db.powerhouseSuite();

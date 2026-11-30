@@ -801,6 +801,8 @@ impl DatabaseToolHandler {
             "world.verify_snapshot" => self.handle_world_verify_snapshot(&request),
             "world.fanout_snapshot" => self.handle_world_fanout_snapshot(&request),
             "world.prune_snapshots" => self.handle_world_prune_snapshots(&request),
+            "world.tournament_snapshot" => self.handle_world_tournament_snapshot(&request),
+            "world.list_tournaments" => self.handle_world_list_tournaments(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2094,6 +2096,93 @@ impl DatabaseToolHandler {
             sql.push_str(&format!(" KEEP {keep}"));
         }
         self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_tournament_snapshot(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(snapshot_id) = request
+            .arguments
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_id");
+        };
+        let Some(score_sql) = request
+            .arguments
+            .get("score_sql")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: score_sql");
+        };
+        let mut sql = format!(
+            "WORLD TOURNAMENT SNAPSHOT '{}' SCORE SQL '{}'",
+            snapshot_id.replace('\'', "''"),
+            score_sql.replace('\'', "''")
+        );
+        if let Some(cnt) = request.arguments.get("count").and_then(|v| v.as_u64()) {
+            sql.push_str(&format!(" COUNT {cnt}"));
+        }
+        if let Some(dir) = request.arguments.get("direction").and_then(|v| v.as_str()) {
+            if dir.eq_ignore_ascii_case("minimize") || dir.eq_ignore_ascii_case("min") {
+                sql.push_str(" MINIMIZE");
+            } else {
+                sql.push_str(" MAXIMIZE");
+            }
+        }
+        if let Some(cap) = request
+            .arguments
+            .get("max_energy_uj")
+            .and_then(|v| v.as_u64())
+        {
+            sql.push_str(&format!(" MAX ENERGY {cap}"));
+        }
+        if let Some(bw) = request.arguments.get("base_world").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" FROM '{}'", bw.replace('\'', "''")));
+        }
+        if let Some(pfx) = request
+            .arguments
+            .get("branch_prefix")
+            .and_then(|v| v.as_str())
+        {
+            sql.push_str(&format!(" PREFIX '{}'", pfx.replace('\'', "''")));
+        }
+        if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));
+        }
+        if let Some(ba) = request.arguments.get("branch_args") {
+            sql.push_str(&format!(
+                " ARGS_JSON '{}'",
+                ba.to_string().replace('\'', "''")
+            ));
+        }
+        if let Some(tgt) = request.arguments.get("merge_into").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(
+                " MERGE WINNER INTO '{}'",
+                tgt.replace('\'', "''")
+            ));
+        }
+        if request
+            .arguments
+            .get("keep_winner")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            sql.push_str(" KEEP WINNER");
+        } else if request
+            .arguments
+            .get("cleanup_branches")
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            sql.push_str(" KEEP WORLDS");
+        }
+        if let Some(tms) = request.arguments.get("timeout_ms").and_then(|v| v.as_u64()) {
+            sql.push_str(&format!(" TIMEOUT_MS {tms}"));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_list_tournaments(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        self.query_sql(&request.id, "SHOW WORLD TOURNAMENTS".to_string())
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

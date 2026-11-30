@@ -2240,6 +2240,33 @@ struct PruneSnapshotsHttpReq {
     keep_latest: Option<usize>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TournamentSnapshotHttpReq {
+    score_sql: String,
+    #[serde(default)]
+    direction: Option<String>,
+    #[serde(default)]
+    max_energy_uj: Option<u64>,
+    #[serde(default)]
+    count: Option<usize>,
+    #[serde(default)]
+    base_world: Option<String>,
+    #[serde(default)]
+    branch_prefix: Option<String>,
+    #[serde(default)]
+    branch_args: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    entrypoint: Option<String>,
+    #[serde(default)]
+    merge_into: Option<String>,
+    #[serde(default)]
+    cleanup_branches: Option<bool>,
+    #[serde(default)]
+    keep_winner: Option<bool>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
 pub fn world_mount_router(state: WorldHttpState) -> Router {
     Router::new()
         .route(
@@ -2334,6 +2361,84 @@ pub fn world_mount_router(state: WorldHttpState) -> Router {
                     }
                 },
             ),
+        )
+        .route(
+            "/api/v1/worlds/snapshots/{snapshot_id}/tournament",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(snapshot_id): Path<String>,
+                 Json(req): Json<TournamentSnapshotHttpReq>| async move {
+                    let args_matrix = match req.branch_args {
+                        Some(m) => m,
+                        None => {
+                            let k = req.count.unwrap_or(4);
+                            (0..k).map(|bi| vec![bi.to_string()]).collect()
+                        }
+                    };
+                    let dir = match req
+                        .direction
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .as_deref()
+                    {
+                        Some("MINIMIZE" | "MIN") => {
+                            crate::world_commit::WorldTournamentDirection::Minimize
+                        }
+                        _ => crate::world_commit::WorldTournamentDirection::Maximize,
+                    };
+                    let keep_win = req.keep_winner.unwrap_or(false);
+                    let cleanup = req.cleanup_branches.unwrap_or(!keep_win);
+                    let rt = st.world_rt.clone();
+                    let ex = st.executor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        rt.tournament_wasm_snapshot(
+                            Some(&*ex),
+                            &snapshot_id,
+                            &req.score_sql,
+                            dir,
+                            req.max_energy_uj,
+                            req.base_world,
+                            req.branch_prefix,
+                            args_matrix,
+                            req.entrypoint,
+                            req.merge_into,
+                            cleanup,
+                            keep_win,
+                            req.timeout_ms,
+                        )
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
+                    match res {
+                        Ok(tournament) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "tournament": tournament })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": e.code,
+                                "error": e.message,
+                            })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/tournaments",
+            get(|State(st): State<WorldHttpState>| async move {
+                let tournaments = st.world_rt.list_world_tournaments();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "ok": true, "tournaments": tournaments })),
+                )
+                    .into_response()
+            }),
         )
         .route(
             "/api/v1/worlds/snapshots/{snapshot_id}/verify",

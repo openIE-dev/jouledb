@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.26.0
+ * @openie/jouledb v0.27.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.26.0";
+export const VERSION = "0.27.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -238,6 +238,33 @@ export class JouleDBClient {
       world: options.world ?? null,
       keep_latest: options.keepLatest ?? 8,
     });
+  }
+
+  /** Run a K-branch CoW Wasm snapshot counterfactual tournament, score via SQL, compute Pareto frontier, and optionally merge winner. */
+  async tournamentWorldSnapshot(snapshotId, scoreSql, options = {}) {
+    return this._request(
+      "POST",
+      `/api/v1/worlds/snapshots/${encodeURIComponent(snapshotId)}/tournament`,
+      {
+        score_sql: scoreSql,
+        direction: options.direction ?? "MAXIMIZE",
+        max_energy_uj: options.maxEnergyUj ?? null,
+        count: options.count ?? 4,
+        branch_args: options.branchArgs ?? null,
+        base_world: options.baseWorld ?? null,
+        branch_prefix: options.branchPrefix ?? null,
+        entrypoint: options.entrypoint ?? null,
+        merge_into: options.mergeInto ?? null,
+        cleanup_branches: options.cleanupBranches ?? true,
+        keep_winner: options.keepWinner ?? false,
+        timeout_ms: options.timeoutMs ?? 15000,
+      }
+    );
+  }
+
+  /** List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts. */
+  async listWorldTournaments() {
+    return this._request("GET", "/api/v1/worlds/tournaments");
   }
 }
 

@@ -547,6 +547,23 @@ impl MvccTransaction {
         Ok(())
     }
 
+    /// Rewrite serialized payloads for this transaction's own uncommitted versions BEFORE
+    /// acquiring the global `commit_lock` (e.g., attaching pre-allocated durable record IDs).
+    /// Safe outside `commit_lock` because uncommitted versions (`version.tx_id == self.id`)
+    /// are strictly private to `self.id` until `commit_transaction_with_ts_keys` publishes `commit_ts`.
+    pub fn rewrite_uncommitted(
+        &self,
+        rewritten: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), TransactionError> {
+        if self.state != TxState::Active {
+            return Err(TransactionError::AlreadyCommitted { tx_id: self.id });
+        }
+        if !rewritten.is_empty() {
+            self.store.update_uncommitted_data(self.id, rewritten)?;
+        }
+        Ok(())
+    }
+
     /// Commit the transaction, invoking `persist_fn` under `commit_lock` ONLY AFTER
     /// SI/SSI validation passes. `persist_fn` may return rewritten serialized payloads
     /// `(key, new_bytes)` for newly inserted keys (e.g. populating durable record IDs)

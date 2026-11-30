@@ -968,6 +968,13 @@ impl MvccTableStorage {
             }
         }
 
+        // Pre-rewrite uncommitted MVCC record payloads with newly allocated `amorphic_id`s
+        // BEFORE acquiring `MvccStore::commit_lock` (zero shard write locks inside `commit_lock`!).
+        if !pre_rewritten.is_empty() {
+            tx.rewrite_uncommitted(&pre_rewritten)
+                .map_err(|e| QueryError::ExecutionError(format!("MVCC pre-rewrite failed: {e}")))?;
+        }
+
         // Pre-populate `table_id_shards` for newly allocated unique `real_id`s BEFORE acquiring
         // `MvccStore::commit_lock` (and roll back if SI/SSI validation aborts).
         for (tbl, real_id, mvcc_id) in &pre_shard_inserts {
@@ -1003,7 +1010,7 @@ impl MvccTableStorage {
                 self.has_any_deleted.store(true, Ordering::Release);
             }
 
-            Ok(pre_rewritten)
+            Ok(Vec::new())
         });
 
         if let Err(e) = commit_res {

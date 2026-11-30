@@ -8,10 +8,10 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.26.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.27.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.26.0";
+    public static final String VERSION = "0.27.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;

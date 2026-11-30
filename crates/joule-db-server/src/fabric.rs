@@ -287,11 +287,16 @@ fn detected_kinds() -> &'static [AcceleratorKind] {
 fn wgpu_adapter_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
-        std::thread::spawn(|| {
+        let ok = std::thread::spawn(|| {
             pollster::block_on(async {
+                let flags = if std::env::var_os("JOULEDB_WGPU_VALIDATION").is_some() {
+                    wgpu::InstanceFlags::default()
+                } else {
+                    wgpu::InstanceFlags::empty()
+                };
                 let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                     backends: wgpu::Backends::all(),
-                    flags: wgpu::InstanceFlags::default(),
+                    flags,
                     backend_options: wgpu::BackendOptions::default(),
                     display: None,
                     memory_budget_thresholds: Default::default(),
@@ -307,7 +312,9 @@ fn wgpu_adapter_available() -> bool {
             })
         })
         .join()
-        .unwrap_or(false)
+        .unwrap_or(false);
+        register_receipts_atexit_once();
+        ok
     })
 }
 
@@ -1430,11 +1437,36 @@ fn host_meter_blocks() -> bool {
     crate::power_meter::Meter::global().source() == "powermetrics"
 }
 
+static RECEIPTS_SHUTTING_DOWN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static RECEIPTS_IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(unix)]
+extern "C" fn drain_receipts_on_exit() {
+    RECEIPTS_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let _guard = RECEIPTS_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+}
+
+fn register_receipts_atexit_once() {
+    #[cfg(unix)]
+    {
+        static REG: std::sync::Once = std::sync::Once::new();
+        REG.call_once(|| unsafe {
+            let _ = libc::atexit(drain_receipts_on_exit);
+        });
+    }
+}
+
 /// Queue a live, measured receipt dispatch on the background worker. If the
 /// queue is full, the job is skipped (that sample only calibrates the cost
 /// model, and the response already has its receipt).
 fn submit_measured_receipt(values: Vec<f64>, algorithm: AlgorithmType) {
     use std::sync::mpsc::{SyncSender, sync_channel};
+    if RECEIPTS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     static TX: std::sync::OnceLock<
         Option<std::sync::Mutex<SyncSender<(Vec<f64>, AlgorithmType)>>>,
     > = std::sync::OnceLock::new();
@@ -1444,7 +1476,16 @@ fn submit_measured_receipt(values: Vec<f64>, algorithm: AlgorithmType) {
             .name("joule-receipts".into())
             .spawn(move || {
                 for (v, a) in rx {
+                    let guard = RECEIPTS_IN_FLIGHT
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    if RECEIPTS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
+                        drop(guard);
+                        break;
+                    }
                     let _ = dispatch_sum(&v, a, false);
+                    register_receipts_atexit_once();
+                    drop(guard);
                 }
             })
             .ok()

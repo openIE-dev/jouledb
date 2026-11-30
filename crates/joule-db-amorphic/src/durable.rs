@@ -149,22 +149,33 @@ impl DurableAmorphicStore {
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))
     }
 
-    /// Apply an already-WAL-committed OLTP `INSERT` to in-memory indexes (deferred hologram).
+    /// Apply an already-WAL-committed OLTP `INSERT` to primary RAM storage (`HOT` deferred secondary indexes).
     pub fn apply_oltp_ram_insert(
         &mut self,
         id: RecordId,
         fields: HashMap<String, Value>,
     ) -> AmorphicResult<()> {
-        self.store.apply_prepared_ingest_deferred_holo(id, fields)
+        self.store.apply_oltp_hot_insert(id, fields)
     }
 
-    /// Apply an already-WAL-committed OLTP `UPDATE` to in-memory indexes (deferred hologram).
+    /// Apply an already-WAL-committed OLTP `UPDATE` to primary RAM storage (`HOT` deferred secondary indexes).
     pub fn apply_oltp_ram_update(
         &mut self,
         id: RecordId,
         updates: HashMap<String, Value>,
     ) -> AmorphicResult<()> {
-        self.store.update_fields_deferred_holo(id, updates)
+        self.store.apply_oltp_hot_update(id, updates)
+    }
+
+    /// Number of `HOT` secondary/columnar index operations awaiting lazy catch-up.
+    #[inline]
+    pub fn pending_secondary_indexes(&self) -> usize {
+        self.store.pending_secondary_indexes()
+    }
+
+    /// Flush all queued `HOT` secondary/columnar index operations.
+    pub fn catch_up_secondary_indexes(&mut self) -> usize {
+        self.store.catch_up_secondary_indexes()
     }
 
     /// Apply an already-WAL-committed OLTP `DELETE` to in-memory indexes.
@@ -266,10 +277,18 @@ impl DurableAmorphicStore {
     fn apply_recovery(store: &mut AmorphicStore, result: &RecoveryResult) -> AmorphicResult<()> {
         let mut applied = 0usize;
 
-        // Sort by page_id ascending: record ingests (small IDs) before
-        // deletes/updates (virtual page_ids near u64::MAX)
+        // Replay record ingests (`page_id < 1 << 62`) first in ascending `RecordId` order,
+        // followed by virtual `Update`/`Delete`/`IngestEdge` pages (`u64::MAX - tx_id * 65536 - op_idx - 1`)
+        // in chronological `(tx_id, op_idx)` commit order (`u64::MAX - page_id` ascending!).
         let mut sorted_pages: Vec<_> = result.pages_to_apply.iter().collect();
-        sorted_pages.sort_by_key(|(page_id, _)| *page_id);
+        sorted_pages.sort_by_key(|(page_id, _)| {
+            let pid = *page_id;
+            if pid < (1u64 << 62) {
+                (0u8, pid)
+            } else {
+                (1u8, u64::MAX - pid)
+            }
+        });
 
         for (_page_id, data) in sorted_pages {
             // Binary columnar batch (JWB1) first, then the JSON formats
@@ -826,7 +845,7 @@ impl DurableAmorphicStore {
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))?;
 
         // Use virtual page_id to avoid colliding with record-based page_ids
-        let virtual_page_id = u64::MAX - tx_id;
+        let virtual_page_id = u64::MAX - tx_id.wrapping_mul(65_536) - 1;
         self.lock_wal()
             .log_page_write(tx_id, virtual_page_id, &serialized)
             .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
@@ -851,14 +870,13 @@ impl DurableAmorphicStore {
         let tx_id = self.next_tx_id();
 
         // WAL-log the delete operation BEFORE applying.
-        // Use a virtual page_id (u64::MAX - tx_id) to avoid colliding with
-        // record-based page_ids used by ingest operations. The WAL recovery
-        // deduplicates by page_id, so each operation needs a unique one.
+        // Use a virtual page_id (`u64::MAX - tx_id * 65536 - 1`) to avoid colliding with
+        // record-based page_ids used by ingest operations.
         let op = WalOperation::Delete { id };
         let serialized = serde_json::to_vec(&op)
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))?;
 
-        let virtual_page_id = u64::MAX - tx_id;
+        let virtual_page_id = u64::MAX - tx_id.wrapping_mul(65_536) - 1;
         self.lock_wal()
             .log_page_write(tx_id, virtual_page_id, &serialized)
             .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
@@ -887,7 +905,7 @@ impl DurableAmorphicStore {
         let serialized = serde_json::to_vec(&op)
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))?;
         self.lock_wal()
-            .log_page_write(tx_id, u64::MAX - tx_id, &serialized)
+            .log_page_write(tx_id, u64::MAX - tx_id.wrapping_mul(65_536) - 1, &serialized)
             .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
         let n = self.store.delete_batch(ids);
         self.lock_wal()
@@ -917,7 +935,7 @@ impl DurableAmorphicStore {
         let serialized = serde_json::to_vec(&op)
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))?;
 
-        let virtual_page_id = u64::MAX - tx_id;
+        let virtual_page_id = u64::MAX - tx_id.wrapping_mul(65_536) - 1;
         self.lock_wal()
             .log_page_write(tx_id, virtual_page_id, &serialized)
             .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
@@ -1049,6 +1067,7 @@ impl DurableAmorphicStore {
         }
         self.pending_off = kept.front().map_or(0, |(off, _)| *off);
         self.pending = kept.into_iter().map(|(_, b)| b).collect();
+        self.store.catch_up_secondary_indexes();
 
         let tag = Value::String(table.to_string());
         let existing_recs: Vec<crate::AmorphicRecord> = self
@@ -1065,7 +1084,7 @@ impl DurableAmorphicStore {
                 AmorphicError::IngestionError(format!("Serialization failed: {}", e))
             })?;
             self.lock_wal()
-                .log_page_write(tx_id, u64::MAX - tx_id, &serialized)
+                .log_page_write(tx_id, u64::MAX - tx_id.wrapping_mul(65_536) - 1, &serialized)
                 .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
             self.store.delete_batch(&ids);
             self.lock_wal()
@@ -1079,6 +1098,7 @@ impl DurableAmorphicStore {
     /// Materialize every queued columnar row (row writes need the row
     /// records current: deletes/updates of those ids, id order).
     pub fn settle_pending(&mut self) -> AmorphicResult<()> {
+        self.store.catch_up_secondary_indexes();
         if self.pending_rows > 0 {
             self.materialize_pending(usize::MAX)?;
         }

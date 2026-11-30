@@ -241,6 +241,10 @@ pub(crate) struct HoloLock {
     /// so row readers and writers always see every committed row; the
     /// background thread materializes them once writes go idle.
     cols_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// `HOT`-style secondary/columnar index operations queued by OLTP RAM commits
+    /// (`apply_oltp_ram_insert` / `apply_oltp_ram_update`), flushed lazily on secondary reads
+    /// or write-idle background catch-up without bumping `non_ram_epoch`.
+    sec_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     non_ram_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
@@ -344,12 +348,15 @@ pub(crate) static PAUSE_BG_MATERIALIZE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
-    /// Store read guards this thread holds (see `HoloLock::settle_columns`).
-    static READS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Zero-allocation `Copy` stack of `RwLock<DurableAmorphicStore>` addresses currently
+    /// read-locked on this thread (`!needs_drop` avoids glibc `__cxa_thread_atexit` TLS destructors!).
+    static HELD_READ_LOCKS: std::cell::Cell<([usize; 8], usize)> =
+        const { std::cell::Cell::new(([0usize; 8], 0usize)) };
 }
 
-/// Read guard of the store (counts held guards per thread).
+/// Read guard of the store (tracks held lock addresses per thread).
 pub(crate) struct StoreReadGuard<'a> {
+    lock_addr: usize,
     guard: std::sync::RwLockReadGuard<'a, DurableAmorphicStore>,
 }
 
@@ -362,16 +369,36 @@ impl std::ops::Deref for StoreReadGuard<'_> {
 
 impl Drop for StoreReadGuard<'_> {
     fn drop(&mut self) {
-        READS_HELD.with(|c| c.set(c.get().saturating_sub(1)));
+        let addr = self.lock_addr;
+        let _ = HELD_READ_LOCKS.try_with(|cell| {
+            let (mut arr, mut len) = cell.get();
+            for i in (0..len.min(arr.len())).rev() {
+                if arr[i] == addr {
+                    for j in i..(len.min(arr.len()) - 1) {
+                        arr[j] = arr[j + 1];
+                    }
+                    break;
+                }
+            }
+            len = len.saturating_sub(1);
+            cell.set((arr, len));
+        });
     }
 }
 
 fn wrap_read(
+    lock_addr: usize,
     r: std::sync::LockResult<std::sync::RwLockReadGuard<'_, DurableAmorphicStore>>,
 ) -> std::sync::LockResult<StoreReadGuard<'_>> {
     let wrap = |guard| {
-        READS_HELD.with(|c| c.set(c.get() + 1));
-        StoreReadGuard { guard }
+        let _ = HELD_READ_LOCKS.try_with(|cell| {
+            let (mut arr, len) = cell.get();
+            if len < arr.len() {
+                arr[len] = lock_addr;
+            }
+            cell.set((arr, len + 1));
+        });
+        StoreReadGuard { lock_addr, guard }
     };
     match r {
         Ok(g) => Ok(wrap(g)),
@@ -413,6 +440,8 @@ impl HoloLock {
         let last = last_bulk_ms.clone();
         let cols_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cols_flag = cols_pending.clone();
+        let sec_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sec_flag = sec_pending.clone();
         let non_ram_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
         let bg_epoch_ctr = non_ram_epoch.clone();
         let writers_waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -424,6 +453,18 @@ impl HoloLock {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     let Some(lock) = weak.upgrade() else { return };
+                    if sec_flag.load(std::sync::atomic::Ordering::Acquire) {
+                        let now = epoch.elapsed().as_millis() as u64;
+                        if now.saturating_sub(last.load(std::sync::atomic::Ordering::Relaxed))
+                            >= Self::IDLE_MS
+                            && let Ok(mut g) = lock.try_write()
+                        {
+                            g.catch_up_secondary_indexes();
+                            if g.pending_secondary_indexes() == 0 {
+                                sec_flag.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                        }
+                    }
                     // columnar rows -> row records first (bounded steps,
                     // only when bulk writes are idle)
                     if cols_flag.load(std::sync::atomic::Ordering::Acquire)
@@ -520,6 +561,7 @@ impl HoloLock {
             sync,
             writers_waiting,
             cols_pending,
+            sec_pending,
             non_ram_epoch,
         }
     }
@@ -541,7 +583,33 @@ impl HoloLock {
             sync: None,
             writers_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cols_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sec_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             non_ram_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_sec_pending(&self) {
+        self.sec_pending
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[inline]
+    fn is_read_held_by_current_thread(&self) -> bool {
+        let addr = std::sync::Arc::as_ptr(&self.inner) as usize;
+        HELD_READ_LOCKS
+            .try_with(|cell| {
+                let (arr, len) = cell.get();
+                arr[..len.min(arr.len())].contains(&addr)
+            })
+            .unwrap_or(false)
+    }
+
+    fn settle_sec_locked(&self, g: &mut DurableAmorphicStore) {
+        g.catch_up_secondary_indexes();
+        if g.pending_secondary_indexes() == 0 {
+            self.sec_pending
+                .store(false, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -627,7 +695,7 @@ impl HoloLock {
     /// already settled, so it only settles if the lock is free.
     fn settle_columns(&self) {
         if self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
-            if READS_HELD.with(|c| c.get()) > 0 {
+            if self.is_read_held_by_current_thread() {
                 if let Ok(mut g) = self.inner.try_write() {
                     self.settle_locked(&mut g);
                 }
@@ -638,6 +706,7 @@ impl HoloLock {
     }
 
     fn settle_locked(&self, g: &mut DurableAmorphicStore) {
+        self.settle_sec_locked(g);
         self.non_ram_epoch
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         if g.pending_rows() > 0 {
@@ -670,12 +739,43 @@ impl HoloLock {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Read lock that does not materialize queued columnar rows: only for
-    /// readers that never look at row records of user tables (column
-    /// snapshots keyed by `generation()`, which counts queued rows; schema
-    /// metadata, which is always written through the row path).
+    fn read_with_sec_settled(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
+        let addr = std::sync::Arc::as_ptr(&self.inner) as usize;
+        let already_holding = self.is_read_held_by_current_thread();
+        loop {
+            if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
+                if already_holding {
+                    if let Ok(mut g) = self.inner.try_write() {
+                        self.settle_sec_locked(&mut g);
+                    }
+                } else if let Ok(mut g) = self.inner.write() {
+                    self.settle_sec_locked(&mut g);
+                }
+            }
+            let r = self.inner.read();
+            if !already_holding
+                && r.is_ok()
+                && self.sec_pending.load(std::sync::atomic::Ordering::Acquire)
+            {
+                drop(r);
+                continue;
+            }
+            return wrap_read(addr, r);
+        }
+    }
+
+    /// Lightweight metadata/generation read lock (`generation()`, `pending_rows()`) that
+    /// neither materializes queued bulk columns nor flushes `HOT` secondary indexes.
+    #[inline]
+    pub(crate) fn read_meta_generation(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
+        let addr = std::sync::Arc::as_ptr(&self.inner) as usize;
+        wrap_read(addr, self.inner.read())
+    }
+
+    /// Read lock that does not materialize queued columnar rows, while ensuring any
+    /// `HOT`-deferred secondary index updates are visible to schema/metadata/index readers.
     pub(crate) fn read_columns(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
-        wrap_read(self.inner.read())
+        self.read_with_sec_settled()
     }
 
     pub(crate) fn write(&self) -> std::sync::LockResult<SyncWriteGuard<'_>> {
@@ -705,6 +805,8 @@ impl HoloLock {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
+                } else if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    self.settle_sec_locked(&mut g);
                 }
                 Ok((g, sync))
             }
@@ -733,6 +835,8 @@ impl HoloLock {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if settle && self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
+                } else if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
+                    self.settle_sec_locked(&mut g);
                 }
                 Ok(SyncWriteGuard {
                     guard: Some(g),
@@ -757,7 +861,7 @@ impl HoloLock {
     /// catch-up put ~7 ms on every query until a 1M-row backlog drained).
     pub(crate) fn read(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
         self.settle_columns();
-        wrap_read(self.inner.read())
+        self.read_with_sec_settled()
     }
 
     /// Read lock for hypervector consumers (similarity search): finishes any
@@ -767,16 +871,18 @@ impl HoloLock {
         if self.pending.load(std::sync::atomic::Ordering::Acquire) {
             if let Ok(mut g) = self.inner.write() {
                 g.catch_up_holograms(usize::MAX);
+                self.sec_pending
+                    .store(false, std::sync::atomic::Ordering::Release);
                 self.pending
                     .store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        wrap_read(self.inner.read())
+        self.read_with_sec_settled()
     }
 
     pub(crate) fn read_primary(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
         self.settle_columns();
-        wrap_read(self.inner.read())
+        self.read_with_sec_settled()
     }
 
     /// Note that bulk ingest queued hypervector work.
@@ -1295,7 +1401,7 @@ impl AmorphicTableStorage {
     /// Columnar rows not yet row records (tests and diagnostics).
     pub fn pending_column_rows(&self) -> usize {
         self.store
-            .read_columns()
+            .read_meta_generation()
             .map(|s| s.pending_rows())
             .unwrap_or(0)
     }
@@ -1310,13 +1416,13 @@ impl AmorphicTableStorage {
     /// Return the current `(data_generation, row_count)` tuple for O(1) materialized view watermark checks.
     #[inline]
     pub fn current_generation(&self) -> Option<(u64, usize)> {
-        self.store.read_columns().ok().map(|s| s.generation())
+        self.store.read_meta_generation().ok().map(|s| s.generation())
     }
 
     /// Composite generation watermark covering both in-RAM `DurableAmorphicStore` and `.jcol` disk segments.
     #[inline]
     pub fn view_watermark(&self) -> Option<(u64, usize, u64, usize)> {
-        let (g, rows) = self.store.read_columns().ok()?.generation();
+        let (g, rows) = self.store.read_meta_generation().ok()?.generation();
         let non_ram = self.store.non_ram_epoch();
         let disk_sig = if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
             0usize
@@ -1469,7 +1575,7 @@ impl AmorphicTableStorage {
         // A current snapshot covers queued columnar rows too (generation
         // counts them), so a hit does not materialize them.
         {
-            let store = self.store.read_columns().ok()?;
+            let store = self.store.read_meta_generation().ok()?;
             let generation = store.generation();
             if let Some((g, t)) = self.col_cache.lock().ok()?.get(table) {
                 if *g == generation {

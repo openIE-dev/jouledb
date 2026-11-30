@@ -48,6 +48,21 @@ impl AmorphicTableStorage {
             return Ok(()); // PK columns not in row -- skip
         }
 
+        // Fast lock-free 64-shard `eq_row_shards` probe for single-column scalar PK
+        if let [(col, val)] = pk_values.as_slice()
+            && let Some(def) = pk_cols.first()
+            && scalar_type_matches(def, val)
+            && let Some(rows) = self.lookup_records_by_eq(table, col, val)?
+        {
+            if !rows.is_empty() {
+                return Err(QueryError::ExecutionError(format!(
+                    "UNIQUE constraint failed: duplicate primary key ({} = {:?})",
+                    col, val
+                )));
+            }
+            return Ok(());
+        }
+
         let store = self.store.read().map_err(lock_error)?;
         // Fast O(1) secondary-index probe for single scalar PK
         if let [(col, val)] = pk_values.as_slice()

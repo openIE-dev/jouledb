@@ -134,6 +134,24 @@ export declare class JouleDBClient {
     world?: string | null;
     keepLatest?: number;
   }): Promise<Record<string, unknown>>;
+  tournamentWorldSnapshot(
+    snapshotId: string,
+    scoreSql: string,
+    options?: {
+      direction?: "MAXIMIZE" | "MINIMIZE" | string;
+      maxEnergyUj?: number | null;
+      count?: number;
+      branchArgs?: string[][] | null;
+      baseWorld?: string | null;
+      branchPrefix?: string | null;
+      entrypoint?: string | null;
+      mergeInto?: string | null;
+      cleanupBranches?: boolean;
+      keepWinner?: boolean;
+      timeoutMs?: number;
+    }
+  ): Promise<Record<string, unknown>>;
+  listWorldTournaments(): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(
