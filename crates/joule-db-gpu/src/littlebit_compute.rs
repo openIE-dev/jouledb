@@ -416,6 +416,7 @@ impl LittleBitGpuKernel {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|e| format!("no wgpu adapter available: {e:?}"))?;
@@ -890,7 +891,9 @@ impl LittleBitGpuKernel {
             .map_err(|e| format!("GPU staging map channel closed: {e}"))?
             .map_err(|e| format!("GPU staging map error: {e:?}"))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU staging mapped range error: {e}"))?;
         let output: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&mapped)[..weights.rows].to_vec();
         drop(mapped);
         staging.unmap();
@@ -1120,7 +1123,9 @@ impl LittleBitGpuKernel {
             .map_err(|e| format!("GPU batch staging channel closed: {e}"))?
             .map_err(|e| format!("GPU batch staging map error: {e:?}"))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU batch staging mapped range error: {e}"))?;
         let output: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&mapped)[..total_out_elems].to_vec();
         drop(mapped);
         staging.unmap();
@@ -1270,7 +1275,9 @@ impl LittleBitGpuKernel {
             .map_err(|e| format!("GPU GQA staging channel closed: {e}"))?
             .map_err(|e| format!("GPU GQA staging map error: {e:?}"))?;
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .map_err(|e| format!("GPU GQA staging mapped range error: {e}"))?;
         let output: Vec<f32> = bytemuck::cast_slice::<u8, f32>(&mapped)[..out_elems].to_vec();
         drop(mapped);
         staging.unmap();

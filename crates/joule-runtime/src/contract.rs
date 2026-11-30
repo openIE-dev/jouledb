@@ -159,7 +159,9 @@ impl ContractProposal {
         hasher.update(self.time_limit.as_nanos().to_le_bytes());
         hasher.update(self.proposed_at_ns.to_le_bytes());
         hasher.update(self.scope.description().as_bytes());
-        format!("sha256:{:x}", hasher.finalize())
+        let digest = hasher.finalize();
+        let hex_str: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex_str}")
     }
 
     /// Verify the proposal hash hasn't been tampered with.
@@ -458,7 +460,7 @@ pub enum ContractError {
 // --- Internal helpers ---
 
 fn compute_contract_signature(key: &AttestationKey, input: &str) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let key_bytes = key.to_bytes();
     // Use first 32 bytes of the transport encoding as HMAC key
     let hmac_key = if key_bytes.len() >= 32 {
@@ -469,7 +471,9 @@ fn compute_contract_signature(key: &AttestationKey, input: &str) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(hmac_key).expect("HMAC key length should be valid");
     mac.update(input.as_bytes());
-    format!("contract:{:x}", mac.finalize().into_bytes())
+    let tag = mac.finalize().into_bytes();
+    let hex_str: String = tag.iter().map(|b| format!("{b:02x}")).collect();
+    format!("contract:{hex_str}")
 }
 
 #[cfg(test)]

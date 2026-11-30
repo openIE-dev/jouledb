@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.27.0 client query, world snapshots, diff/verify/fanout/tournament/prune & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.27.0");
+test("@openie/jouledb v0.28.0 client query, world snapshots, scholar morphic distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.28.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -37,6 +37,23 @@ test("@openie/jouledb v0.27.0 client query, world snapshots, diff/verify/fanout/
       res.end(JSON.stringify({ ok: true, tournaments: [{ tournament_id: "tourn-123", winner_index: 3 }] }));
     } else if (req.url === "/api/v1/worlds/snapshots/prune") {
       res.end(JSON.stringify({ ok: true, prune: { pruned_count: 2, retained_count: 4 } }));
+    } else if (req.url === "/api/v1/scholar/ingest") {
+      res.end(JSON.stringify({ ok: true, report: { ingested_new: 3, total_states_in_store: 3, active_basins: 2 } }));
+    } else if (req.url === "/api/v1/scholar/distinguish") {
+      res.end(JSON.stringify({
+        ok: true,
+        hits: [{ content_cid: "cid:blake3:abc", distinction_score: 0.91 }],
+        receipt: {
+          receipt_id: "ppd-1",
+          states_distinguished: 3,
+          distinction_bits: 4.58,
+          contradiction_dipoles: [{ resolution_stance: "non_arbiter_preserved" }],
+        },
+      }));
+    } else if (req.url === "/api/v1/scholar/receipts") {
+      res.end(JSON.stringify({ ok: true, count: 1, receipts: [{ receipt_id: "ppd-1" }] }));
+    } else if (req.url === "/api/v1/scholar/basins") {
+      res.end(JSON.stringify({ ok: true, active_basins: 2, basins: [{ basin_id: 7, frustration_index: 0.5 }] }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -68,6 +85,14 @@ test("@openie/jouledb v0.27.0 client query, world snapshots, diff/verify/fanout/
     assert.equal(tls.tournaments.length, 1);
     const pr = await db.pruneWorldSnapshots({ keepLatest: 4 });
     assert.equal(pr.prune.pruned_count, 2);
+    const si = await db.ingestScholarSeam("scholar_ask", { payload: { claims: [] } });
+    assert.equal(si.report.ingested_new, 3);
+    const sd = await db.distinguishScholar("entropy", { limit: 5 });
+    assert.equal(sd.receipt.contradiction_dipoles[0].resolution_stance, "non_arbiter_preserved");
+    const sr = await db.listDistinctionReceipts();
+    assert.equal(sr.count, 1);
+    const sb = await db.listMorphicBasins();
+    assert.equal(sb.active_basins, 2);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

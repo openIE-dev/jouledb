@@ -92,9 +92,9 @@ ed25519-dalek = { workspace = true }
 inv-pqcrypto = { workspace = true }
 sha2 = { workspace = true }
 hmac = { workspace = true }
-pbkdf2 = "0.12"
-hkdf = "0.12"
-md-5 = "0.10"
+pbkdf2 = "0.13"
+hkdf = "0.13"
+md-5 = "0.11"
 hex = { workspace = true }
 base64 = { workspace = true }
 
@@ -108,11 +108,11 @@ chrono = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
 
 # Wasm runtime (optional, for trigger execution)
-wasmtime = { version = "48.0.7", optional = true }   # >=48.0.7 patches GHSA-c87w-332q-5jch & GHSA-x45m-v3v2-2545
+wasmtime = { version = "51.0.0", optional = true }
 joule-db-hdc = { workspace = true, features = ["hyperdimensional", "manifold"] }
 
 # WebTransport (HTTP/3 + QUIC, optional)
-wtransport = { version = "0.6", optional = true }
+wtransport = { version = "0.7", optional = true }
 
 # JWP (Joule Wire Protocol) — energy-aware binary transport (optional)
 jwp = { workspace = true, optional = true }

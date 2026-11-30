@@ -23,7 +23,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_BACKTRACE: 1
   # Matches `rust-version` in the workspace Cargo.toml.
-  RUST_TOOLCHAIN: 1.94.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   linux:
@@ -31,7 +31,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Free disk space
         run: |
@@ -93,7 +93,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
         uses: dtolnay/rust-toolchain@master

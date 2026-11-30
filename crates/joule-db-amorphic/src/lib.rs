@@ -79,6 +79,9 @@ pub use scholar_morphic::{
     MorphicClaimAtom, MorphicClaimLeaf, MorphicClaimStore, MorphicFootprint, MorphicQuery,
     PodcastTranscriptSegment, PodcastWaiSeamPacket, SpatialLocator, StancePolarity,
 };
+/// Deformable Attractor Landscape, 4-Axis Cross-Domain Separability, Gravity-Well Seams &
+/// `PricePerDistinctionReceipt` (`Scholar × JouleDB` native searchable world substrate).
+pub mod morphic_distinction;
 
 // Batch feature serving for content recommendation
 pub mod batch;

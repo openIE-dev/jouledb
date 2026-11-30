@@ -75,14 +75,15 @@ pub fn apple_neural_engine_present(os: &str, arch: &str) -> bool {
 pub fn detect_platform() -> PlatformInfo {
     use sysinfo::System;
 
-    let mut sys = System::new();
-    sys.refresh_cpu_all();
-
-    let cpu_brand = sys
-        .cpus()
-        .first()
-        .map(|c| c.brand().trim().to_string())
-        .unwrap_or_else(|| "Unknown CPU".to_string());
+    let cpu_brand = if let Ok(mut sys) = System::new() {
+        sys.refresh_cpu_all();
+        sys.cpus()
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .unwrap_or_else(|| "Unknown CPU".to_string())
+    } else {
+        "Unknown CPU".to_string()
+    };
 
     let (tdp_watts, tdp_source) = estimate_tdp(&cpu_brand);
 

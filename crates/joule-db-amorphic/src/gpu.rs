@@ -256,6 +256,7 @@ impl GpuContext {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|e| {
@@ -576,7 +577,9 @@ impl GpuContext {
             .map_err(|_| AmorphicError::QueryError("GPU channel closed".to_string()))?
             .map_err(|e| AmorphicError::QueryError(format!("Buffer map failed: {:?}", e)))?;
 
-        let data = buffer_slice.get_mapped_range();
+        let data = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| AmorphicError::QueryError(format!("Buffer map range failed: {e}")))?;
         let similarities: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging_buffer.unmap();
@@ -714,7 +717,9 @@ impl GpuContext {
             .map_err(|_| AmorphicError::QueryError("GPU channel closed".to_string()))?
             .map_err(|e| AmorphicError::QueryError(format!("Buffer map failed: {:?}", e)))?;
 
-        let data = buffer_slice.get_mapped_range();
+        let data = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| AmorphicError::QueryError(format!("Buffer map range failed: {e}")))?;
         let similarities: Vec<u32> = bytemuck::cast_slice(&data).to_vec();
         drop(data);
         staging_buffer.unmap();
@@ -853,7 +858,9 @@ impl GpuContext {
             .map_err(|_| AmorphicError::QueryError("GPU batch channel closed".to_string()))?
             .map_err(|e| AmorphicError::QueryError(format!("Batch buffer map failed: {:?}", e)))?;
 
-        let data = buffer_slice.get_mapped_range();
+        let data = buffer_slice
+            .get_mapped_range()
+            .map_err(|e| AmorphicError::QueryError(format!("Batch buffer map range failed: {e}")))?;
         let flat: &[u32] = bytemuck::cast_slice(&data);
 
         // Split flat output into per-query result vectors

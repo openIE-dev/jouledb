@@ -300,7 +300,7 @@ pub async fn write_hrp_v2_envelope<S: AsyncWrite + Unpin>(
     write_token: Option<&crate::hrp_security::WriteToken>,
     hmac_key: Option<&[u8; 32]>,
 ) -> Result<(), RaftError> {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
     let bincode_data = bincode::serde::encode_to_vec(envelope, bincode::config::standard())

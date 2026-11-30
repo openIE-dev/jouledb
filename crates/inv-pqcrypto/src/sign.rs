@@ -206,7 +206,7 @@ pub struct HybridSignature {
 /// Generate a hybrid Ed25519 + ML-DSA-65 signing key pair using real cryptography.
 pub fn hybrid_sign_keygen() -> HybridSigningKeyPair {
     // Real Ed25519 key generation
-    let mut rng = rand_core_06::OsRng;
+    let mut rng = rand::rng();
     let ed_signing_key = ed25519_dalek::SigningKey::generate(&mut rng);
     let ed_verifying_key = ed_signing_key.verifying_key();
 

@@ -37,6 +37,14 @@ pub struct SemanticHologram10K {
 
 const HOLO_WORDS: usize = 160; // 10,240 bits
 
+impl Default for SemanticHologram10K {
+    fn default() -> Self {
+        Self {
+            words: vec![0u64; HOLO_WORDS],
+        }
+    }
+}
+
 impl SemanticHologram10K {
     /// Deterministic SplitMix64 hypervector seeded by a canonical semantic symbol.
     pub fn from_symbol(symbol: &str) -> Self {
@@ -70,44 +78,67 @@ impl SemanticHologram10K {
 
     /// Majority-vote VSA Superposition ($\bigoplus_i h_i$) across multiple bound role-filler pairs.
     pub fn bundle(items: &[Self]) -> Self {
-        if items.is_empty() {
-            return Self {
+        match items.len() {
+            0 => Self {
                 words: vec![0u64; HOLO_WORDS],
-            };
-        }
-        let mut counts = vec![0i32; HOLO_WORDS * 64];
-        for hv in items {
-            for (w_idx, &w) in hv.words.iter().enumerate() {
-                let base = w_idx * 64;
-                for b in 0..64 {
-                    if ((w >> b) & 1) == 1 {
-                        counts[base + b] += 1;
-                    } else {
-                        counts[base + b] -= 1;
-                    }
+            },
+            1 => items[0].clone(),
+            2 => {
+                let a = &items[0].words;
+                let b = &items[1].words;
+                let mut words = Vec::with_capacity(HOLO_WORDS);
+                for w_idx in 0..HOLO_WORDS {
+                    let aw = a[w_idx];
+                    let bw = b[w_idx];
+                    let tie = aw
+                        .rotate_left(17)
+                        .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    words.push((aw & bw) | ((aw ^ bw) & tie));
                 }
+                Self { words }
+            }
+            3 => {
+                let a = &items[0].words;
+                let b = &items[1].words;
+                let c = &items[2].words;
+                let mut words = Vec::with_capacity(HOLO_WORDS);
+                for w_idx in 0..HOLO_WORDS {
+                    let (aw, bw, cw) = (a[w_idx], b[w_idx], c[w_idx]);
+                    words.push((aw & bw) | (bw & cw) | (aw & cw));
+                }
+                Self { words }
+            }
+            _ => {
+                let mut words = vec![0u64; HOLO_WORDS];
+                let first_words = &items[0].words;
+                for w_idx in 0..HOLO_WORDS {
+                    let mut counts = [0i16; 64];
+                    for hv in items {
+                        let w = hv.words[w_idx];
+                        for b in 0..64 {
+                            counts[b] += if ((w >> b) & 1) == 1 { 1 } else { -1 };
+                        }
+                    }
+                    let tie = first_words[w_idx]
+                        .rotate_left(17)
+                        .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut w_out = 0u64;
+                    for b in 0..64 {
+                        let c = counts[b];
+                        let bit = if c > 0 {
+                            1u64
+                        } else if c < 0 {
+                            0u64
+                        } else {
+                            (tie >> b) & 1
+                        };
+                        w_out |= bit << b;
+                    }
+                    words[w_idx] = w_out;
+                }
+                Self { words }
             }
         }
-        // Tie-break deterministically with a parity mask so even-cardinality bundles stay balanced!
-        let tie_hv = Self::from_symbol("__amorphic_tie_breaker__");
-        let mut words = vec![0u64; HOLO_WORDS];
-        for w_idx in 0..HOLO_WORDS {
-            let mut w = 0u64;
-            let base = w_idx * 64;
-            for b in 0..64 {
-                let c = counts[base + b];
-                let bit = if c > 0 {
-                    1u64
-                } else if c < 0 {
-                    0u64
-                } else {
-                    (tie_hv.words[w_idx] >> b) & 1
-                };
-                w |= bit << b;
-            }
-            words[w_idx] = w;
-        }
-        Self { words }
     }
 
     /// Normalized Hamming similarity in `[0.0, 1.0]` (`0.5` = orthogonal random, `1.0` = identical).

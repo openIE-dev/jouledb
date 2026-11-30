@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.27.0
+ * @openie/jouledb v0.28.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.27.0";
+export const VERSION = "0.28.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -265,6 +265,46 @@ export class JouleDBClient {
   /** List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts. */
   async listWorldTournaments() {
     return this._request("GET", "/api/v1/worlds/tournaments");
+  }
+
+  /** Ingest Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore. */
+  async ingestScholarSeam(seam, options = {}) {
+    return this._request("POST", "/api/v1/scholar/ingest", {
+      seam,
+      payload: options.payload ?? null,
+      raw_text: options.rawText ?? null,
+      media_id: options.mediaId ?? null,
+      base_uri: options.baseUri ?? null,
+      channel_owner: options.channelOwner ?? null,
+      media_duration_ms: options.mediaDurationMs ?? null,
+      claims: options.claims ?? [],
+    });
+  }
+
+  /** Execute a metered 4-axis Morphic Distinction query, surfacing non-arbiter ContradictionDipoles and a PricePerDistinctionReceipt. */
+  async distinguishScholar(queryText = "", options = {}) {
+    return this._request("POST", "/api/v1/scholar/distinguish", {
+      query_text: queryText,
+      limit: options.limit ?? 8,
+      modality_filter: options.modalityFilter ?? null,
+      time_window_ms: options.timeWindowMs ?? null,
+      spectral_probe: options.spectralProbe ?? [],
+      visual_probe: options.visualProbe ?? [],
+      sensor_probe: options.sensorProbe ?? [],
+      spatial_probe: options.spatialProbe ?? null,
+      max_basins_to_probe: options.maxBasinsToProbe ?? null,
+      calibrate_iters: options.calibrateIters ?? 1,
+    });
+  }
+
+  /** List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts (reported_j vs est_j). */
+  async listDistinctionReceipts() {
+    return this._request("GET", "/api/v1/scholar/receipts");
+  }
+
+  /** Inspect plastic DeformableAttractorStore basins, well depths, and spin-glass frustration indices. */
+  async listMorphicBasins() {
+    return this._request("GET", "/api/v1/scholar/basins");
   }
 }
 

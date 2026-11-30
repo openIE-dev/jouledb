@@ -18,14 +18,14 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
-  RUST_TOOLCHAIN: 1.94.1
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   clients:
     runs-on: ubuntu-latest
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Free disk space
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
       - uses: dtolnay/rust-toolchain@master
@@ -36,13 +36,13 @@ jobs:
           shared-key: pg-clients
       - name: Build jouledb (release)
         run: cargo build --release --locked -p joule-db-server --bin jouledb
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
@@ -51,7 +51,7 @@ jobs:
           sudo apt-get update -q && sudo apt-get install -y -q postgresql-client
           pip install "psycopg[binary]==3.*" "sqlalchemy==2.*" pandas
           cd tests/clients && npm install --no-save pg@8
-          curl -fsSL -o /tmp/pgjdbc.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
+          curl -fsSL --retry 5 --retry-all-errors -o /tmp/pgjdbc.jar https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.4/postgresql-42.7.4.jar
       - name: Start jouledb
         run: |
           ./target/release/jouledb -p 18080 -d "$RUNNER_TEMP/jdb" > "$RUNNER_TEMP/jouledb.log" 2>&1 &

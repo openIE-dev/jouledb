@@ -540,6 +540,8 @@ pub struct SimpleQueryExecutor {
     >,
     /// Lazily or eagerly initialized unified `WorldCommit` (`Database ≡ Capability OS ≡ Post-Git VCS`) substrate
     world_runtime: Arc<std::sync::OnceLock<Arc<crate::world_commit::WorldRuntime>>>,
+    /// Content-native deformable attractor store & `PricePerDistinctionReceipt` substrate (`Scholar × JouleDB`)
+    scholar_morphic: Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>,
 }
 
 impl SimpleQueryExecutor {
@@ -586,6 +588,7 @@ impl SimpleQueryExecutor {
                 let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
                 lock
             }),
+            scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
         }
     }
 
@@ -626,6 +629,7 @@ impl SimpleQueryExecutor {
             matview_zset_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
             view_result_cache: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
             world_runtime: Arc::new(std::sync::OnceLock::new()),
+            scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
         }
     }
 
@@ -800,7 +804,15 @@ impl SimpleQueryExecutor {
                 let _ = lock.set(Arc::new(crate::world_commit::WorldRuntime::default()));
                 lock
             }),
+            scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
         }
+    }
+
+    /// Return the shared `ScholarMorphicRuntime` handle (`Scholar × JouleDB` substrate).
+    pub fn scholar_morphic_handle(
+        &self,
+    ) -> Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime> {
+        self.scholar_morphic.clone()
     }
 
     /// Set a GPU dispatcher for accelerating batch HDC operations.
@@ -2543,6 +2555,8 @@ impl SimpleQueryExecutor {
         // except when querying top-level `sys_world_*` system catalog tables directly.
         if let Some(ref bname) = resolved_branch
             && !sql.to_ascii_lowercase().contains("sys_world_")
+            && !sql.to_ascii_lowercase().contains("sys_morphic_")
+            && !sql.to_ascii_lowercase().contains("sys_distinction_")
         {
             let branch_exec = self
                 .branch_sandboxes
@@ -2593,6 +2607,20 @@ impl SimpleQueryExecutor {
             return crate::kinetic_ontology::execute_ontology_sql(
                 self,
                 &self.kinetic_ontology,
+                &effective_sql,
+                start,
+            );
+        }
+
+        // Native Scholar × JouleDB Deformable Attractor & Price-per-Distinction SQL
+        if crate::scholar_morphic_routes::is_morphic_sql(&sql) {
+            let effective_sql = if request.args.is_empty() {
+                sql
+            } else {
+                substitute_sql_args_fallback(&sql, &request.args)
+            };
+            return crate::scholar_morphic_routes::execute_morphic_sql(
+                &self.scholar_morphic,
                 &effective_sql,
                 start,
             );
@@ -4007,6 +4035,9 @@ impl SimpleQueryExecutor {
                 }
                 if let Some(world_tbl) = self.world_runtime_ref().try_virtual_table(self, other) {
                     return Ok(Some(world_tbl));
+                }
+                if let Some(morphic_tbl) = self.scholar_morphic.try_virtual_table(other) {
+                    return Ok(Some(morphic_tbl));
                 }
                 Ok(None)
             }

@@ -1365,6 +1365,18 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.list_tournaments",
             "List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts (sys_world_tournaments)",
         ),
+        (
+            "scholar.ingest_seam",
+            "Ingest Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT speaker captions, or Bilibili subtitle JSON into JouleDB's content-addressed deformable attractor store",
+        ),
+        (
+            "scholar.distinguish",
+            "Resolve multi-axis content-native spoken/media distinctions with non-arbiter contradiction dipoles and emit a Merkle-chained PricePerDistinctionReceipt (sys_distinction_receipts)",
+        ),
+        (
+            "scholar.list_receipts",
+            "List Merkle-chained PricePerDistinctionReceipt records showing joules vs states distinguished (sys_distinction_receipts)",
+        ),
     ] {
         tools.push(plain_tool(
             name,

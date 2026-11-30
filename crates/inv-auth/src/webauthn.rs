@@ -160,13 +160,9 @@ pub fn verify_es256(
     client_data_hash: &[u8; 32],
     signature: &[u8],
 ) -> Result<(), VerifyError> {
-    use p256::EncodedPoint;
     use p256::ecdsa::{DerSignature, VerifyingKey, signature::Verifier};
 
-    let point = EncodedPoint::from_bytes(public_key_bytes)
-        .map_err(|e| VerifyError::InvalidPublicKey(format!("P-256 point: {e}")))?;
-
-    let verifying_key = VerifyingKey::from_encoded_point(&point)
+    let verifying_key = VerifyingKey::from_sec1_bytes(public_key_bytes)
         .map_err(|e| VerifyError::InvalidPublicKey(format!("P-256 key: {e}")))?;
 
     let sig = DerSignature::try_from(signature)
@@ -503,11 +499,12 @@ mod tests {
         use p256::ecdsa::{SigningKey, signature::Signer};
 
         // Generate a P-256 keypair
-        let signing_key = SigningKey::random(&mut rand_core_06::OsRng);
+        let mut rng = rand::rng();
+        let signing_key = SigningKey::random(&mut rng);
         let verifying_key = signing_key.verifying_key();
 
         // Uncompressed P-256 public key (65 bytes: 0x04 || x || y)
-        let public_key_bytes = verifying_key.to_encoded_point(false);
+        let public_key_bytes = verifying_key.to_sec1_point(false);
 
         // Construct authenticator data (37 bytes)
         let mut auth_data = vec![0u8; 37];
@@ -534,8 +531,9 @@ mod tests {
     fn verify_es256_wrong_key() {
         use p256::ecdsa::{SigningKey, signature::Signer};
 
-        let signing_key = SigningKey::random(&mut rand_core_06::OsRng);
-        let wrong_key = SigningKey::random(&mut rand_core_06::OsRng);
+        let mut rng = rand::rng();
+        let signing_key = SigningKey::random(&mut rng);
+        let wrong_key = SigningKey::random(&mut rng);
 
         let auth_data = vec![0u8; 37];
         let client_data_hash: [u8; 32] = Sha256::digest(b"test").into();
@@ -545,7 +543,7 @@ mod tests {
         let signature: p256::ecdsa::DerSignature = signing_key.sign(&signed_data);
 
         let result = verify_es256(
-            wrong_key.verifying_key().to_encoded_point(false).as_bytes(),
+            wrong_key.verifying_key().to_sec1_point(false).as_bytes(),
             &auth_data,
             &client_data_hash,
             signature.as_bytes(),
@@ -560,7 +558,7 @@ mod tests {
         use rsa::pkcs1v15::Pkcs1v15Sign;
 
         // Generate a 2048-bit RSA keypair
-        let mut rng = rand_core_06::OsRng;
+        let mut rng = rand::rng();
         let private_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
         let public_key = private_key.to_public_key();
         let public_key_der = public_key.to_pkcs1_der().unwrap();
@@ -591,7 +589,8 @@ mod tests {
     fn verify_assertion_es256_full_flow() {
         use p256::ecdsa::{SigningKey, signature::Signer};
 
-        let signing_key = SigningKey::random(&mut rand_core_06::OsRng);
+        let mut rng = rand::rng();
+        let signing_key = SigningKey::random(&mut rng);
         let verifying_key = signing_key.verifying_key();
 
         let rp_id = "invisible.dev";
@@ -611,7 +610,7 @@ mod tests {
 
         let sign_count = verify_assertion(
             -7, // ES256
-            verifying_key.to_encoded_point(false).as_bytes(),
+            verifying_key.to_sec1_point(false).as_bytes(),
             &auth_data,
             client_data_json,
             signature.as_bytes(),

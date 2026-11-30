@@ -2106,7 +2106,8 @@ pub fn eval_scalar_function(
                 let mut hasher = md5::Md5::new();
                 hasher.update(s.as_bytes());
                 let result = hasher.finalize();
-                return Ok(Value::String(format!("{:x}", result)));
+                let hex_str: String = result.iter().map(|b| format!("{b:02x}")).collect();
+                return Ok(Value::String(hex_str));
             }
             Ok(Value::Null)
         }
@@ -2116,7 +2117,8 @@ pub fn eval_scalar_function(
                 let mut hasher = sha2::Sha256::new();
                 hasher.update(s.as_bytes());
                 let result = hasher.finalize();
-                return Ok(Value::String(format!("{:x}", result)));
+                let hex_str: String = result.iter().map(|b| format!("{b:02x}")).collect();
+                return Ok(Value::String(hex_str));
             }
             Ok(Value::Null)
         }

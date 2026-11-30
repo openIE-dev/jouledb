@@ -803,6 +803,9 @@ impl DatabaseToolHandler {
             "world.prune_snapshots" => self.handle_world_prune_snapshots(&request),
             "world.tournament_snapshot" => self.handle_world_tournament_snapshot(&request),
             "world.list_tournaments" => self.handle_world_list_tournaments(&request),
+            "scholar.ingest_seam" => self.handle_scholar_ingest_seam(&request),
+            "scholar.distinguish" => self.handle_scholar_distinguish(&request),
+            "scholar.list_receipts" => self.handle_scholar_list_receipts(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2183,6 +2186,63 @@ impl DatabaseToolHandler {
 
     fn handle_world_list_tournaments(&self, request: &ToolCallRequest) -> ToolCallResponse {
         self.query_sql(&request.id, "SHOW WORLD TOURNAMENTS".to_string())
+    }
+
+    fn handle_scholar_ingest_seam(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let seam = request
+            .arguments
+            .get("seam")
+            .and_then(|v| v.as_str())
+            .unwrap_or("scholar_ask");
+        let kind_kw = match seam.to_ascii_lowercase().as_str() {
+            "podcast_rss" | "rss" => "RSS",
+            "webvtt" | "vtt" => "WEBVTT",
+            "bilibili" | "bilibili_wild" => "BILIBILI",
+            "state" | "claim" | "claims" => "CLAIMS",
+            _ => "SCHOLAR",
+        };
+        let raw_payload = if let Some(txt) = request.arguments.get("raw_text").and_then(|v| v.as_str()) {
+            txt.to_string()
+        } else if let Some(p) = request.arguments.get("payload") {
+            p.to_string()
+        } else {
+            return Self::missing(&request.id, "missing required parameter: payload or raw_text");
+        };
+        let sql = format!(
+            "MORPHIC INGEST {kind_kw} '{}'",
+            raw_payload.replace('\'', "''")
+        );
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_scholar_distinguish(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(query_text) = request
+            .arguments
+            .get("query_text")
+            .or_else(|| request.arguments.get("query"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: query_text");
+        };
+        let mut sql = format!(
+            "MORPHIC DISTINGUISH '{}'",
+            query_text.replace('\'', "''")
+        );
+        if let Some(lim) = request.arguments.get("limit").and_then(|v| v.as_u64()) {
+            sql.push_str(&format!(" LIMIT {lim}"));
+        }
+        if let Some(cal) = request
+            .arguments
+            .get("calibrate_iters")
+            .and_then(|v| v.as_u64())
+        {
+            sql.push_str(&format!(" CALIBRATE {cal}"));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_scholar_list_receipts(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        self.query_sql(&request.id, "SHOW DISTINCTION RECEIPTS".to_string())
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

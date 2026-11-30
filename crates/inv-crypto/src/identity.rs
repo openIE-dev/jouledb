@@ -1,6 +1,5 @@
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use inv_core::NodeId;
-use rand_core_06::OsRng;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -15,7 +14,8 @@ pub struct NodeKeypair {
 impl NodeKeypair {
     /// Generate a new random Ed25519 keypair.
     pub fn generate() -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut rng = rand::rng();
+        let signing_key = SigningKey::generate(&mut rng);
         Self { signing_key }
     }
 

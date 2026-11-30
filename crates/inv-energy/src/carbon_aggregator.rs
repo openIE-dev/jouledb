@@ -1902,16 +1902,15 @@ impl EntsoeBackend {
         // Simple stateful XML parse for ENTSO-E generation output.
         // Structure: <TimeSeries>...<MktPSRType><psrType>B04</psrType>...
         //            <Point><position>1</position><quantity>1234</quantity></Point>
-        let reader = quick_xml::Reader::from_str(xml);
-        let mut buf = Vec::new();
+        let mut reader = quick_xml::Reader::from_str(xml);
         let mut in_psr_type = false;
         let mut in_quantity = false;
-        let mut reader = reader;
 
         loop {
-            match reader.read_event_into(&mut buf) {
+            match reader.read_event() {
                 Ok(quick_xml::events::Event::Start(ref e)) => {
-                    let local = String::from_utf8_lossy(e.local_name().as_ref()).to_string();
+                    let local_name = e.local_name();
+                    let local: &str = local_name.as_ref();
                     if local == "psrType" {
                         in_psr_type = true;
                     } else if local == "quantity" {
@@ -1920,10 +1919,10 @@ impl EntsoeBackend {
                 }
                 Ok(quick_xml::events::Event::Text(ref e)) => {
                     if in_psr_type {
-                        current_psr = e.xml_content().unwrap_or_default().to_string();
+                        current_psr = e.xml10_content().into_owned();
                         in_psr_type = false;
                     } else if in_quantity {
-                        if let Ok(val) = e.xml_content().unwrap_or_default().parse::<f64>()
+                        if let Ok(val) = e.xml10_content().parse::<f64>()
                             && !current_psr.is_empty()
                         {
                             results.push((current_psr.clone(), val));
@@ -1935,7 +1934,6 @@ impl EntsoeBackend {
                 Err(_) => break,
                 _ => {}
             }
-            buf.clear();
         }
 
         results

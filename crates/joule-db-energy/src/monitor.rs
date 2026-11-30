@@ -110,7 +110,7 @@ impl Default for EnergySnapshot {
 #[cfg(not(target_arch = "wasm32"))]
 pub struct EnergyMonitor {
     config: EnergyConfig,
-    system: System,
+    system: Option<System>,
     platform: Box<dyn PlatformEnergyProvider>,
     latest: Arc<RwLock<EnergySnapshot>>,
     last_collect_time: Option<Instant>,
@@ -121,8 +121,10 @@ pub struct EnergyMonitor {
 impl EnergyMonitor {
     /// Create a new energy monitor with the given configuration.
     pub fn new(config: EnergyConfig) -> Self {
-        let mut system = System::new_all();
-        system.refresh_all();
+        let mut system = System::new_all().ok();
+        if let Some(ref mut sys) = system {
+            sys.refresh_all();
+        }
         let provider = platform::create_provider(config.default_tdp_watts);
         Self {
             config,
@@ -137,10 +139,18 @@ impl EnergyMonitor {
     /// Collect a single snapshot. Call this periodically.
     pub fn collect(&mut self) -> EnergySnapshot {
         let now = Instant::now();
-        self.system.refresh_cpu_usage();
-        self.system.refresh_memory();
-
-        let cpu_util = self.system.global_cpu_usage() as f64 / 100.0;
+        let (cpu_util, mem_used, mem_total, swap_used) = if let Some(ref mut sys) = self.system {
+            sys.refresh_cpu_usage();
+            sys.refresh_memory();
+            (
+                sys.global_cpu_usage() as f64 / 100.0,
+                sys.used_memory(),
+                sys.total_memory(),
+                sys.used_swap(),
+            )
+        } else {
+            (0.0, 0, 0, 0)
+        };
 
         // Feed CPU utilization to the platform provider (used by fallback)
         self.platform.set_cpu_utilization(cpu_util);
@@ -160,8 +170,8 @@ impl EnergyMonitor {
         // If platform didn't provide memory pressure, estimate from usage
         let effective_memory_pressure = if memory_pressure > 0.0 {
             memory_pressure
-        } else if self.system.total_memory() > 0 {
-            self.system.used_memory() as f64 / self.system.total_memory() as f64
+        } else if mem_total > 0 {
+            mem_used as f64 / mem_total as f64
         } else {
             0.0
         };
@@ -189,8 +199,8 @@ impl EnergyMonitor {
             cpu_utilization: cpu_util,
             thermal_state,
             memory_pressure: effective_memory_pressure,
-            memory_used_bytes: self.system.used_memory(),
-            memory_total_bytes: self.system.total_memory(),
+            memory_used_bytes: mem_used,
+            memory_total_bytes: mem_total,
             gpu_available,
             gpu_utilization,
             npu_available,
@@ -201,7 +211,7 @@ impl EnergyMonitor {
             lpu_utilization,
             battery_percent,
             battery_charging,
-            swap_used_bytes: self.system.used_swap(),
+            swap_used_bytes: swap_used,
             cumulative_joules: self.cumulative_joules,
         };
 

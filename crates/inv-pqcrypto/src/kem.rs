@@ -4,16 +4,19 @@
 //! encapsulation, and `x25519-dalek` for classical X25519 Diffie-Hellman
 //! in hybrid mode.
 
-use ml_kem::kem::{Decapsulate, Encapsulate};
-use ml_kem::{Encoded, EncodedSizeUser, KemCore, MlKem768, MlKem768Params};
+#[allow(deprecated)]
+use ml_kem::{
+    Decapsulate, Encapsulate, ExpandedDecapsulationKey, ExpandedKeyEncoding, Key, KeyExport,
+    MlKem768,
+};
 use serde::{Deserialize, Serialize};
 use x25519_dalek::{EphemeralSecret, PublicKey as X25519Public, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::PqCryptoError;
 
-type Ek = ml_kem::kem::EncapsulationKey<MlKem768Params>;
-type Dk = ml_kem::kem::DecapsulationKey<MlKem768Params>;
+type Ek = ml_kem::ml_kem_768::EncapsulationKey;
+type Dk = ml_kem::ml_kem_768::DecapsulationKey;
 
 /// ML-KEM-768 public key size in bytes.
 pub const MLKEM768_PK_SIZE: usize = 1184;
@@ -115,12 +118,16 @@ pub struct KemKeyPair {
 }
 
 /// Generate an ML-KEM-768 key pair using real lattice-based cryptography.
+#[allow(deprecated)]
 pub fn kem_keygen() -> KemKeyPair {
-    let mut rng = rand_core_06::OsRng;
-    let (dk, ek) = MlKem768::generate(&mut rng);
+    let mut seed = [0u8; 64];
+    seed[..32].copy_from_slice(&rand::random::<[u8; 32]>());
+    seed[32..].copy_from_slice(&rand::random::<[u8; 32]>());
+    let dk = Dk::from_seed(seed.into());
+    seed.zeroize();
 
-    let ek_bytes = ek.as_bytes();
-    let dk_bytes = dk.as_bytes();
+    let ek_bytes = dk.encapsulation_key().to_bytes();
+    let dk_bytes = dk.to_expanded_bytes();
 
     KemKeyPair {
         public_key: KemPublicKey(ek_bytes.to_vec()),
@@ -147,19 +154,18 @@ pub fn kem_encapsulate(
         });
     }
 
-    let mut rng = rand_core_06::OsRng;
+    let mut rng = rand::rng();
 
     // Deserialize the encapsulation key from bytes
-    let ek_encoded: &Encoded<Ek> = public_key
+    let ek_encoded: &Key<Ek> = public_key
         .as_bytes()
         .try_into()
         .map_err(|_| PqCryptoError::Encapsulation("invalid ML-KEM-768 public key".into()))?;
-    let ek = Ek::from_bytes(ek_encoded);
+    let ek = Ek::new(ek_encoded)
+        .map_err(|_| PqCryptoError::Encapsulation("invalid ML-KEM-768 public key".into()))?;
 
     // Real ML-KEM-768 encapsulation
-    let (ct, ss) = ek.encapsulate(&mut rng).map_err(|e| {
-        PqCryptoError::Encapsulation(format!("ML-KEM-768 encapsulation failed: {e:?}"))
-    })?;
+    let (ct, ss) = ek.encapsulate_with_rng(&mut rng);
 
     Ok((KemCiphertext(ct.to_vec()), KemSharedSecret(ss.to_vec())))
 }
@@ -170,6 +176,7 @@ pub fn kem_encapsulate(
 ///
 /// Returns [`PqCryptoError::InvalidKeySize`] if the secret key length is wrong.
 /// Returns [`PqCryptoError::Decapsulation`] if the ciphertext is malformed.
+#[allow(deprecated)]
 pub fn kem_decapsulate(
     secret_key: &SecretKeyBytes,
     ciphertext: &KemCiphertext,
@@ -188,11 +195,12 @@ pub fn kem_decapsulate(
     }
 
     // Deserialize the decapsulation key from bytes
-    let dk_encoded: &Encoded<Dk> = secret_key
+    let dk_encoded: &ExpandedDecapsulationKey<MlKem768> = secret_key
         .as_bytes()
         .try_into()
         .map_err(|_| PqCryptoError::Decapsulation("invalid ML-KEM-768 secret key".into()))?;
-    let dk = Dk::from_bytes(dk_encoded);
+    let dk = Dk::from_expanded_bytes(dk_encoded)
+        .map_err(|_| PqCryptoError::Decapsulation("invalid ML-KEM-768 secret key".into()))?;
 
     // Deserialize ciphertext
     let ct_arr: &ml_kem::Ciphertext<MlKem768> = ciphertext
@@ -201,9 +209,7 @@ pub fn kem_decapsulate(
         .map_err(|_| PqCryptoError::Decapsulation("invalid ML-KEM-768 ciphertext".into()))?;
 
     // Real ML-KEM-768 decapsulation
-    let ss = dk.decapsulate(ct_arr).map_err(|e| {
-        PqCryptoError::Decapsulation(format!("ML-KEM-768 decapsulation failed: {e:?}"))
-    })?;
+    let ss = dk.decapsulate(ct_arr);
 
     Ok(KemSharedSecret(ss.to_vec()))
 }
@@ -226,7 +232,8 @@ pub struct HybridKemKeyPair {
 /// Generate a hybrid X25519 + ML-KEM-768 key pair using real cryptography.
 pub fn hybrid_kem_keygen() -> HybridKemKeyPair {
     // Real X25519 key generation
-    let classical_secret = StaticSecret::random_from_rng(rand_core_06::OsRng);
+    let mut rng = rand::rng();
+    let classical_secret = StaticSecret::random_from_rng(&mut rng);
     let classical_public = X25519Public::from(&classical_secret);
 
     // Real ML-KEM-768 key generation
@@ -264,7 +271,8 @@ pub fn hybrid_encapsulate(
         PqCryptoError::Encapsulation("classical public key must be 32 bytes".into())
     })?;
     let peer_public = X25519Public::from(peer_pk_bytes);
-    let ephemeral_secret = EphemeralSecret::random_from_rng(rand_core_06::OsRng);
+    let mut rng = rand::rng();
+    let ephemeral_secret = EphemeralSecret::random_from_rng(&mut rng);
     let ephemeral_public = X25519Public::from(&ephemeral_secret);
     let classical_ss = ephemeral_secret.diffie_hellman(&peer_public);
 

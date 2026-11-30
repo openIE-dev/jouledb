@@ -893,7 +893,7 @@ fn generate_otp_code() -> String {
 
 /// HMAC-SHA256 sign a message.
 fn hmac_sign(secret: &[u8], message: &str) -> String {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("HMAC key length is valid");
     mac.update(message.as_bytes());
     hex::encode(mac.finalize().into_bytes())

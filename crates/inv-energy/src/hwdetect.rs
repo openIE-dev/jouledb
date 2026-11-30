@@ -10,18 +10,20 @@ use inv_core::energy::EnergySource;
 
 /// Detect the hardware inventory of the current machine.
 pub fn detect_hardware() -> HardwareInventory {
-    let mut sys = sysinfo::System::new_all();
-    sys.refresh_all();
-
-    let cpu_model = sys
-        .cpus()
-        .first()
-        .map(|cpu| cpu.brand().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let (cpu_model, total_memory_mb) = if let Ok(mut sys) = sysinfo::System::new_all() {
+        sys.refresh_all();
+        let brand = sys
+            .cpus()
+            .first()
+            .map(|cpu| cpu.brand().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        (brand, sys.total_memory() / (1024 * 1024))
+    } else {
+        ("unknown".to_string(), 0)
+    };
 
     let cpu_cores = sysinfo::System::physical_core_count().unwrap_or(1) as u32;
     let cpu_arch = detect_cpu_arch();
-    let total_memory_mb = sys.total_memory() / (1024 * 1024);
     let total_storage_gb = detect_storage_gb();
     let accelerators = detect_accelerators();
     let bandwidth_mbps = estimate_bandwidth();
@@ -53,9 +55,12 @@ fn detect_cpu_arch() -> CpuArch {
 }
 
 fn detect_storage_gb() -> u64 {
-    let disks = sysinfo::Disks::new_with_refreshed_list();
-    let total_bytes: u64 = disks.iter().map(|d| d.available_space()).sum();
-    total_bytes / (1024 * 1024 * 1024)
+    if let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() {
+        let total_bytes: u64 = disks.iter().map(|d| d.available_space()).sum();
+        total_bytes / (1024 * 1024 * 1024)
+    } else {
+        0
+    }
 }
 
 fn detect_accelerators() -> Vec<AcceleratorInfo> {
@@ -117,8 +122,9 @@ fn detect_apple_gpu(accels: &mut Vec<AcceleratorInfo>) {
         .unwrap_or_else(|| "Apple GPU".to_string());
 
     // Unified memory — estimate GPU-available portion as system total / 2.
-    let sys = sysinfo::System::new_all();
-    let gpu_memory_mb = sys.total_memory() / (1024 * 1024 * 2);
+    let gpu_memory_mb = sysinfo::System::new_all()
+        .map(|sys| sys.total_memory() / (1024 * 1024 * 2))
+        .unwrap_or(0);
 
     let idx = accels.len();
     accels.push(AcceleratorInfo {
@@ -131,11 +137,14 @@ fn detect_apple_gpu(accels: &mut Vec<AcceleratorInfo>) {
 }
 
 fn estimate_bandwidth() -> u32 {
-    let networks = sysinfo::Networks::new_with_refreshed_list();
-    // If any physical interface exists, assume gigabit; otherwise conservative default.
-    let has_wired = networks.iter().any(|(name, _)| {
-        name.starts_with("en") || name.starts_with("eth") || name.starts_with("bond")
-    });
+    let has_wired = sysinfo::Networks::new_with_refreshed_list()
+        .map(|networks| {
+            networks.iter().any(|(name, _)| {
+                let n = name.to_string_lossy();
+                n.starts_with("en") || n.starts_with("eth") || n.starts_with("bond")
+            })
+        })
+        .unwrap_or(false);
     if has_wired { 1000 } else { 100 }
 }
 

@@ -433,6 +433,7 @@ async fn open_gpu() -> Result<GpuContext, String> {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
+            apply_limit_buckets: false,
         })
         .await
         .map_err(|e| format!("no wgpu adapter: {e}"))?;
@@ -880,13 +881,16 @@ fn run_on_gpu(
 
     let mut outputs = std::collections::HashMap::new();
     for ((name, value), (staging, len)) in stores.into_iter().zip(&staged) {
-        let data: Vec<f64> = staging
+        let mapped = staging
             .slice(..)
             .get_mapped_range()
+            .map_err(|e| format!("mapped range of output {name} failed: {e}"))?;
+        let data: Vec<f64> = mapped
             .chunks_exact(4)
             .take(*len)
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
             .collect();
+        drop(mapped);
         staging.unmap();
         let out = match value {
             GpuValue::Signal {
@@ -1947,6 +1951,7 @@ mod tests {
             let data: Vec<f32> = staging
                 .slice(..)
                 .get_mapped_range()
+                .expect("bench staging mapped range")
                 .chunks_exact(4)
                 .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .collect();
@@ -2011,6 +2016,7 @@ mod tests {
             let ticks: Vec<u64> = read
                 .slice(..)
                 .get_mapped_range()
+                .expect("bench query mapped range")
                 .chunks_exact(8)
                 .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
                 .collect();

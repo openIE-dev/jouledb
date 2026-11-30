@@ -253,8 +253,10 @@ impl AuthenticationManager {
         };
 
         Self {
-            encoding_key: jsonwebtoken::EncodingKey::from_secret(&secret),
-            decoding_key: jsonwebtoken::DecodingKey::from_secret(&secret),
+            encoding_key: jsonwebtoken::EncodingKey::from_secret(&secret)
+                .expect("padded >=32-byte JWT secret"),
+            decoding_key: jsonwebtoken::DecodingKey::from_secret(&secret)
+                .expect("padded >=32-byte JWT secret"),
             api_key_service: inv_auth::ApiKeyService::new(),
             session_manager: inv_auth::SessionManager::new(),
             revocation_service: inv_auth::RevocationService::new(),

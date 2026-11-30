@@ -117,6 +117,7 @@ pub mod mcp_transport;
 pub mod mvcc_adapter;
 pub mod pq_verifiable;
 pub mod pulse_mesh_routes;
+pub mod scholar_morphic_routes;
 pub mod spatial_index;
 pub mod swot_capsule_routes;
 pub mod synapse_routes;
@@ -565,6 +566,7 @@ pub struct Server {
     joule_route_runtime: Arc<joule_route::JouleRouteRuntime>,
     kinetic_ontology_runtime: Arc<kinetic_ontology::KineticOntologyRuntime>,
     world_runtime: Arc<world_commit::WorldRuntime>,
+    scholar_morphic: Arc<scholar_morphic_routes::ScholarMorphicRuntime>,
 }
 
 /// Database handler for TCP server - bridges TCP protocol to actual database
@@ -790,6 +792,7 @@ impl Server {
         let financial_ledger_handle = base_executor.financial_ledger_handle();
         let kinetic_ontology_handle = base_executor.kinetic_ontology_handle();
         let world_runtime = base_executor.world_runtime_handle();
+        let scholar_morphic = base_executor.scholar_morphic_handle();
         base_executor.set_timeout_config(config.query_timeout_ms, config.slow_query_threshold_ms);
         base_executor.set_max_result_rows(config.max_result_rows);
         if let Some(ref rbac) = rbac_manager {
@@ -982,6 +985,7 @@ impl Server {
             joule_route_runtime,
             kinetic_ontology_runtime,
             world_runtime,
+            scholar_morphic,
         })
     }
 
@@ -1294,6 +1298,9 @@ impl Server {
                     executor: app_state.query_executor.clone(),
                     world_rt: self.world_runtime.clone(),
                 },
+            ))
+            .merge(scholar_morphic_routes::scholar_morphic_router(
+                self.scholar_morphic.clone(),
             ))
             .merge(certification_routes::certification_router(
                 certification_routes::CertificationRuntime {

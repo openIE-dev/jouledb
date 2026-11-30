@@ -19,7 +19,6 @@ x509-parser = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 rand = { workspace = true }
-rand_core_06 = { package = "rand_core", version = "0.6", features = ["getrandom"] }
 zeroize = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

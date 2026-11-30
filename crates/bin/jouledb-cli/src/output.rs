@@ -110,7 +110,7 @@ impl Output {
             }
             _ => {
                 let mut table = Table::new();
-                table.load_preset(presets::UTF8_FULL_CONDENSED);
+                table.load_style(presets::UTF8_FULL_CONDENSED);
                 table.set_content_arrangement(ContentArrangement::Dynamic);
 
                 table.set_header(headers);

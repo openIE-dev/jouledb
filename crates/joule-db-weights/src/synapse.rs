@@ -2498,7 +2498,8 @@ impl JouleHarnessEngine {
         let (scrubbed, redacted_secrets) = scrub_credentials(raw_output);
         let mut hasher = Sha256::new();
         hasher.update(scrubbed.as_bytes());
-        let cas_sha256 = format!("{:x}", hasher.finalize());
+        let digest = hasher.finalize();
+        let cas_sha256: String = digest.iter().map(|b| format!("{b:02x}")).collect();
 
         if self.raw_cas.len() >= MAX_OBSERVATIONS
             && let Some(evict_k) = self.raw_cas.keys().next().cloned()

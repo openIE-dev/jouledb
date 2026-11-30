@@ -761,7 +761,9 @@ impl HdcGpuEncoder {
             .expect("GPU map channel closed unexpectedly")
             .expect("GPU buffer map failed");
 
-        let mapped = slice.get_mapped_range();
+        let mapped = slice
+            .get_mapped_range()
+            .expect("GPU mapped range failed");
         let result: Vec<u32> = bytemuck::cast_slice(&mapped)[..num_words].to_vec();
         drop(mapped);
         staging.unmap();

@@ -32,7 +32,7 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use joule_db_weights::harness_super_adapter::{
     HarnessLoRAAdapter, HarnessTrajectoryEpisode, SuperAdapterCombineMode,
     append_super_adapter_to_littlebit, audit_adapter_orthogonality, compose_super_adapter,

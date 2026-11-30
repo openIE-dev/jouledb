@@ -14,7 +14,7 @@
 //! sandbox at startup via the JWP channel. The sandbox signs every energy
 //! receipt with this key. The host verifies on receipt.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -296,14 +296,14 @@ fn compute_payload_hash(
     hasher.update(energy_uj.to_le_bytes());
     hasher.update(carbon_ugco2eq.to_le_bytes());
     hasher.update(timestamp_ns.to_le_bytes());
-    format!("sha256:{:x}", hasher.finalize())
+    format!("sha256:{}", hex_encode(&hasher.finalize()))
 }
 
 fn compute_signature(hmac_key: &[u8; 32], payload_hash: &str, session_nonce: &[u8; 16]) -> String {
     let mut mac = HmacSha256::new_from_slice(hmac_key).expect("HMAC key length is always 32");
     mac.update(payload_hash.as_bytes());
     mac.update(session_nonce);
-    format!("hmac256:{:x}", mac.finalize().into_bytes())
+    format!("hmac256:{}", hex_encode(&mac.finalize().into_bytes()))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

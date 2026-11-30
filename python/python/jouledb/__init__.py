@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.27.0"
+__version__ = "0.28.0"
 
 
 class JouleDBError(RuntimeError):
@@ -985,6 +985,72 @@ class Connection:
     def list_world_tournaments(self) -> Dict[str, Any]:
         """List immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts."""
         return self._json_request("GET", "/api/v1/worlds/tournaments")
+
+    def ingest_scholar_seam(
+        self,
+        seam: str,
+        payload: Optional[Any] = None,
+        raw_text: Optional[str] = None,
+        media_id: Optional[str] = None,
+        base_uri: Optional[str] = None,
+        channel_owner: Optional[str] = None,
+        media_duration_ms: Optional[int] = None,
+        claims: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        """Ingest Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore."""
+        return self._json_request(
+            "POST",
+            "/api/v1/scholar/ingest",
+            {
+                "seam": seam,
+                "payload": payload,
+                "raw_text": raw_text,
+                "media_id": media_id,
+                "base_uri": base_uri,
+                "channel_owner": channel_owner,
+                "media_duration_ms": media_duration_ms,
+                "claims": claims or [],
+            },
+        )
+
+    def distinguish_scholar(
+        self,
+        query_text: str = "",
+        limit: int = 8,
+        modality_filter: Optional[str] = None,
+        time_window_ms: Optional[List[int]] = None,
+        spectral_probe: Optional[List[float]] = None,
+        visual_probe: Optional[List[float]] = None,
+        sensor_probe: Optional[List[float]] = None,
+        spatial_probe: Optional[List[float]] = None,
+        max_basins_to_probe: Optional[int] = None,
+        calibrate_iters: int = 1,
+    ) -> Dict[str, Any]:
+        """Execute a metered 4-axis Morphic Distinction query, surfacing ContradictionDipoles (non-arbiter) and emitting a PricePerDistinctionReceipt."""
+        return self._json_request(
+            "POST",
+            "/api/v1/scholar/distinguish",
+            {
+                "query_text": query_text,
+                "limit": limit,
+                "modality_filter": modality_filter,
+                "time_window_ms": time_window_ms,
+                "spectral_probe": spectral_probe or [],
+                "visual_probe": visual_probe or [],
+                "sensor_probe": sensor_probe or [],
+                "spatial_probe": spatial_probe,
+                "max_basins_to_probe": max_basins_to_probe,
+                "calibrate_iters": calibrate_iters,
+            },
+        )
+
+    def list_distinction_receipts(self) -> Dict[str, Any]:
+        """List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts (reported_j vs est_j)."""
+        return self._json_request("GET", "/api/v1/scholar/receipts")
+
+    def list_morphic_basins(self) -> Dict[str, Any]:
+        """Inspect plastic DeformableAttractorStore basins, well depths, and non-arbiter frustration indices."""
+        return self._json_request("GET", "/api/v1/scholar/basins")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

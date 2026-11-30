@@ -3,7 +3,7 @@
 # Ports: 8080 HTTP, 8081 TCP, 8082 Postgres wire (password = JOULEDB_JWT_SECRET), 8083 JWP.
 # The container binds 0.0.0.0, so auth is always on; without JOULEDB_JWT_SECRET
 # every client is refused.
-FROM rust:1.94-bookworm AS build
+FROM rust:1.100-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p joule-db-server --bin jouledb \

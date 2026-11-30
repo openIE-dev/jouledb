@@ -1,0 +1,84 @@
+{
+  "benchmark": "jouledb_v028_scholar_morphic_price_per_distinction",
+  "version": "0.28.0",
+  "rust_toolchain": "1.100.1",
+  "timestamp_utc": "2026-11-30T16:16:31Z",
+  "host": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "live_seams_ingested": {
+    "scholar_ask_live_https_queries": 4,
+    "scholar_ask_claims_ingested": 24,
+    "openie_radio_rss_live_https": true,
+    "openie_radio_episodes_ingested": 172,
+    "openie_radio_webvtt_files_live": 5,
+    "openie_radio_webvtt_speaker_cues_ingested": 67,
+    "bilibili_wild_cues_ingested": 2,
+    "cross_modal_carriers_ingested": [
+      "spoken",
+      "audio_spectrum",
+      "video_keyframe",
+      "physical_sensor_ina226"
+    ],
+    "total_states_in_deformable_store": 2270,
+    "active_deformable_basins": 256,
+    "frustrated_non_arbiter_basins": 26,
+    "secondary_btrees_created": 0,
+    "bulk_ingest_reported_j": 26.4849
+  },
+  "featured_joint_receipt": {
+    "receipt_id": "ppd-0ff9ae93688b12a1560bb6d8",
+    "energy_evidence": "reported_j",
+    "energy_source": "rapl-package",
+    "energy_joules": 0.0044715625,
+    "states_distinguished": 8,
+    "pool_states_total": 2270,
+    "basins_probed": 8,
+    "candidates_evaluated": 99,
+    "distinction_bits": 116.27233,
+    "joules_per_state_distinguished": 0.0005589453125,
+    "joules_per_distinction_bit": 3.8457666511350324e-05,
+    "landauer_multiple": 1.3394768587100648e+16,
+    "refusal_visibility_ratio": 223.63547417709134,
+    "non_arbiter": true,
+    "contradiction_dipoles_count": 8,
+    "sample_contradiction_stance": "non_arbiter_preserved",
+    "pmest_energy_populated": [
+      "receipt:ppd-0ff9ae93688b12a1560bb6d8",
+      "evidence:reported_j",
+      "j_per_state:0.000558945",
+      "j_per_bit:0.000038457667",
+      "attractor:CompetitiveComparison"
+    ],
+    "sample_content_cid": "cid:blake3:b6224d21cae03df5df9223a76ce36009d7bbcb0b0f04107da61fd33769258a54",
+    "receipt_blake3": "0ff9ae93688b12a1560bb6d8a68fb7dc631eb6438abfe58123c416b349c482c4",
+    "merkle_root_hex": "0ff9ae93688b12a1560bb6d8a68fb7dc631eb6438abfe58123c416b349c482c4"
+  },
+  "morphic_vs_relational_index_tax": {
+    "query_runs": 120,
+    "morphic_deformable_attractor": {
+      "p50_ms": 0.3918,
+      "p95_ms": 0.7145,
+      "batch_reported_j": 3.62233,
+      "uj_per_distinction_query": 30186.042,
+      "uj_per_state_distinguished": 3773.255,
+      "uj_per_distinction_bit": 266.1416
+    },
+    "relational_indexed_table_scan": {
+      "ingest_with_2_secondary_indexes_reported_j": 2.9998,
+      "p50_ms": 0.2948,
+      "p95_ms": 0.3993,
+      "batch_reported_j": 3.68163,
+      "uj_per_query": 30680.275
+    },
+    "query_latency_speedup_x": 0.75,
+    "query_energy_reduction_x": 1.02,
+    "ingest_index_tax_avoided_x": 0.11,
+    "sql_virtual_table_receipts_verified": 121,
+    "sql_virtual_table_basins_verified": 256
+  }
+}

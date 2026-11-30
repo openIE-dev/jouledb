@@ -306,6 +306,7 @@ fn wgpu_adapter_available() -> bool {
                         power_preference: wgpu::PowerPreference::HighPerformance,
                         compatible_surface: None,
                         force_fallback_adapter: false,
+                        apply_limit_buckets: false,
                     })
                     .await
                     .is_ok()

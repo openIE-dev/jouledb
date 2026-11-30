@@ -113,6 +113,7 @@ impl WgpuComputeBackend {
                 power_preference: config.power_preference,
                 compatible_surface: None,
                 force_fallback_adapter: config.force_fallback,
+                apply_limit_buckets: false,
             })
             .await
             .map_err(|e| StorageError::Backend(format!("Failed to get GPU adapter: {:?}", e)))?;
@@ -631,7 +632,9 @@ impl WgpuComputeBackend {
             .map_err(|e| StorageError::Backend(format!("aggregate map failed: {e:?}")))?;
         let (mut sum, mut cnt, mut mn, mut mx) = (0.0f64, 0.0f64, f64::INFINITY, f64::NEG_INFINITY);
         {
-            let bytes = slice.get_mapped_range();
+            let bytes = slice
+                .get_mapped_range()
+                .map_err(|e| StorageError::Backend(format!("aggregate map range failed: {e}")))?;
             let vals: &[f32] = bytemuck::cast_slice(&bytes);
             for p in vals.chunks_exact(4) {
                 sum += p[0] as f64;
@@ -1863,7 +1866,12 @@ impl ComputeBackend for WgpuComputeBackend {
             .map_err(|_| StorageError::Backend("Failed to receive map result".to_string()))?
             .map_err(|e| StorageError::Backend(format!("Map failed: {:?}", e)))?;
 
-        let data = buffer_slice.get_mapped_range()[..size as usize].to_vec();
+        let data = {
+            let mapped = buffer_slice
+                .get_mapped_range()
+                .map_err(|e| StorageError::Backend(format!("Map range failed: {e}")))?;
+            mapped[..size as usize].to_vec()
+        };
         staging_buffer.unmap();
 
         // Return staging buffer to pool for reuse

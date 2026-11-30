@@ -145,11 +145,12 @@ pub fn negotiate_pq_handshake(
     if client_config.classical_fallback || server_config.classical_fallback {
         // Real X25519 Diffie-Hellman key exchange
         use x25519_dalek::{EphemeralSecret, PublicKey};
-        let secret = EphemeralSecret::random_from_rng(rand_core_06::OsRng);
+        let mut rng = rand::rng();
+        let secret = EphemeralSecret::random_from_rng(&mut rng);
         let _public = PublicKey::from(&secret);
         // In a real TLS handshake, the peer would provide their public key.
         // Here we generate both sides to produce a valid shared secret.
-        let peer_secret = EphemeralSecret::random_from_rng(rand_core_06::OsRng);
+        let peer_secret = EphemeralSecret::random_from_rng(&mut rng);
         let peer_public = PublicKey::from(&peer_secret);
         let shared_secret = secret.diffie_hellman(&peer_public);
 
