@@ -1,0 +1,56 @@
+{
+  "benchmark": "jouledb_v026_sota_triad",
+  "version": "0.26.0",
+  "timestamp_utc": "2026-11-30T01:36:47Z",
+  "platform": {
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "wasm_snapshot_parallel_fanout": {
+    "snapshot_root": "snap-e35b6ca117c577a277f75952925382d7",
+    "fanout_branches_k": 8,
+    "fanout_attestation_blake3": "9b4b6eb7f95dc479b657ae0684c5ead81b8d813ce2427e70a2720c0599d23625",
+    "parallel_8way_wasm_fanout": {
+      "runs": 80,
+      "p50_ms": 7.3632,
+      "p95_ms": 13.1457,
+      "per_branch_amortized_ms": 0.9204,
+      "total_branch_resumes_per_sec": 997.9,
+      "reported_j": 76.3513,
+      "mj_per_8way_fanout": 954.3913,
+      "mj_per_branch": 119.2989
+    },
+    "posix_8way_zero_ambient_sh": {
+      "runs": 30,
+      "p50_ms": 72.4705,
+      "p95_ms": 79.3312,
+      "reported_j": 257.5819,
+      "mj_per_8way_batch": 8586.0637
+    },
+    "speedup_vs_posix_8way_x": 9.84,
+    "energy_reduction_vs_posix_8way_x": 9.0,
+    "prune_snapshots_reclaimed_count": 648,
+    "prune_snapshots_bytes_reclaimed": 5308416,
+    "prune_snapshots_ms": 3.3127
+  },
+  "flat_join_groupby_and_direct_jcol_view": {
+    "rows": 1000000,
+    "suppliers": 10000,
+    "orders": 100000,
+    "nations": 25,
+    "copy_ingest_rows_per_sec": 359765.1,
+    "q15_10k_supp_cold_materialize_p50_ms": 46.2308,
+    "q15_10k_supp_cold_materialize_p95_ms": 57.1611,
+    "q15_10k_supp_cold_reported_j": 69.0029,
+    "q15_10k_supp_warm_cached_p50_ms": 0.3079,
+    "q15_10k_supp_warm_cached_p95_ms": 0.4827,
+    "q15_10k_supp_warm_reported_j": 1.3458,
+    "q09_4table_flat_array_groupby_p50_ms": 36.0907,
+    "q09_4table_flat_array_groupby_p95_ms": 45.4169,
+    "q09_million_rows_per_sec": 27.71,
+    "q09_30_runs_reported_j": 133.4702
+  }
+}

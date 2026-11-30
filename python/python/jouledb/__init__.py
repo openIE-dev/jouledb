@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.25.0"
+__version__ = "0.26.0"
 
 
 class JouleDBError(RuntimeError):
@@ -904,6 +904,46 @@ class Connection:
             "POST",
             f"/api/v1/worlds/snapshots/{snapshot_id}/verify",
             {"replay": replay, "entrypoint": entrypoint},
+        )
+
+    def fanout_world_snapshot(
+        self,
+        snapshot_id: str,
+        count: int = 4,
+        branch_args: Optional[List[List[str]]] = None,
+        base_world: Optional[str] = None,
+        branch_prefix: Optional[str] = None,
+        entrypoint: Optional[str] = None,
+        merge_into: Optional[str] = None,
+        cleanup_branches: bool = True,
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        """Speculatively fan out a Wasm snapshot across K isolated CoW child worlds in parallel and optionally merge winners."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/snapshots/{snapshot_id}/fanout",
+            {
+                "count": count,
+                "branch_args": branch_args,
+                "base_world": base_world,
+                "branch_prefix": branch_prefix,
+                "entrypoint": entrypoint,
+                "merge_into": merge_into,
+                "cleanup_branches": cleanup_branches,
+                "timeout_ms": timeout_ms,
+            },
+        )
+
+    def prune_world_snapshots(
+        self,
+        world: Optional[str] = None,
+        keep_latest: int = 8,
+    ) -> Dict[str, Any]:
+        """Reclaim older content-addressed Wasm snapshot pages while retaining keep_latest newest snapshots."""
+        return self._json_request(
+            "POST",
+            "/api/v1/worlds/snapshots/prune",
+            {"world": world, "keep_latest": keep_latest},
         )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use

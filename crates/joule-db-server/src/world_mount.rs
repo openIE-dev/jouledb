@@ -2212,6 +2212,34 @@ struct VerifySnapshotHttpReq {
     entrypoint: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct FanoutSnapshotHttpReq {
+    #[serde(default)]
+    count: Option<usize>,
+    #[serde(default)]
+    base_world: Option<String>,
+    #[serde(default)]
+    branch_prefix: Option<String>,
+    #[serde(default)]
+    branch_args: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    entrypoint: Option<String>,
+    #[serde(default)]
+    merge_into: Option<String>,
+    #[serde(default)]
+    cleanup_branches: Option<bool>,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PruneSnapshotsHttpReq {
+    #[serde(default)]
+    world: Option<String>,
+    #[serde(default)]
+    keep_latest: Option<usize>,
+}
+
 pub fn world_mount_router(state: WorldHttpState) -> Router {
     Router::new()
         .route(
@@ -2223,6 +2251,75 @@ pub fn world_mount_router(state: WorldHttpState) -> Router {
                         Ok(diff) => (
                             StatusCode::OK,
                             Json(serde_json::json!({ "ok": true, "diff": diff })),
+                        )
+                            .into_response(),
+                        Err(e) => (
+                            StatusCode::BAD_REQUEST,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": e.code,
+                                "error": e.message,
+                            })),
+                        )
+                            .into_response(),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/snapshots/prune",
+            post(
+                |State(st): State<WorldHttpState>,
+                 body: Option<Json<PruneSnapshotsHttpReq>>| async move {
+                    let req = body.map(|Json(r)| r).unwrap_or_default();
+                    let rep = st
+                        .world_rt
+                        .prune_wasm_snapshots(req.world.as_deref(), req.keep_latest.unwrap_or(8));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "ok": true, "prune": rep })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/snapshots/{snapshot_id}/fanout",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(snapshot_id): Path<String>,
+                 body: Option<Json<FanoutSnapshotHttpReq>>| async move {
+                    let req = body.map(|Json(r)| r).unwrap_or_default();
+                    let args_matrix = match req.branch_args {
+                        Some(m) => m,
+                        None => {
+                            let k = req.count.unwrap_or(4);
+                            (0..k).map(|bi| vec![bi.to_string()]).collect()
+                        }
+                    };
+                    let cleanup = req.cleanup_branches.unwrap_or(true);
+                    let rt = st.world_rt.clone();
+                    let ex = st.executor.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        rt.fanout_wasm_snapshot(
+                            Some(&*ex),
+                            &snapshot_id,
+                            req.base_world,
+                            req.branch_prefix,
+                            args_matrix,
+                            req.entrypoint,
+                            req.merge_into,
+                            cleanup,
+                            req.timeout_ms,
+                        )
+                    })
+                    .await
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))
+                    .and_then(|r| r);
+                    match res {
+                        Ok(fanout) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({ "ok": true, "fanout": fanout })),
                         )
                             .into_response(),
                         Err(e) => (

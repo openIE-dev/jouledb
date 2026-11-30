@@ -793,26 +793,31 @@ where
                             }
                         }
                     } else {
-                        // Describe Portal: use O(1) static catalog column OIDs whenever
-                        // available so pipelined `Parse+Bind+Describe+Execute` never runs
-                        // a dry-run query probe before `Execute`!
-                        let portal_info = conn_state.portals.get(&name).map(|p| {
-                            (
-                                p.statement_name.clone(),
-                                p.sql.clone(),
-                                bound_sql(p),
-                                p.result_formats.clone(),
-                            )
-                        });
-                        match portal_info {
-                            Some((stmt_key, raw_sql, sql, formats)) if returns_rows(&sql) => {
+                        // Describe Portal: short-circuit non-row statements (`BEGIN`/`UPDATE`/`INSERT`/`COMMIT`)
+                        // with zero heap allocations and zero `bound_sql` string substitution!
+                        let row_portal = conn_state.portals.get(&name).and_then(|p| {
+                            returns_rows(&p.sql).then(|| {
                                 let static_cols = conn_state
                                     .select_cols
-                                    .get(&stmt_key)
-                                    .and_then(|opt| opt.clone())
-                                    .or_else(|| {
-                                        executor.describe_query(&raw_sql).and_then(|(_, sc)| sc)
-                                    });
+                                    .get(&p.statement_name)
+                                    .and_then(|opt| opt.clone());
+                                (
+                                    p.statement_name.clone(),
+                                    p.sql.clone(),
+                                    p.result_formats.clone(),
+                                    static_cols,
+                                )
+                            })
+                        });
+                        match row_portal {
+                            Some((stmt_key, raw_sql, formats, pre_static)) => {
+                                let static_cols = pre_static.or_else(|| {
+                                    let desc = executor.describe_query(&raw_sql).and_then(|(_, sc)| sc);
+                                    if desc.is_some() && !stmt_key.is_empty() {
+                                        conn_state.select_cols.insert(stmt_key.clone(), desc.clone());
+                                    }
+                                    desc
+                                });
                                 if let Some(typed_cols) = static_cols {
                                     let cnames: Vec<String> =
                                         typed_cols.iter().map(|(c, _)| c.clone()).collect();
@@ -829,6 +834,11 @@ where
                                         p.described_oids = Some(coids);
                                     }
                                 } else {
+                                    let sql = conn_state
+                                        .portals
+                                        .get(&name)
+                                        .map(bound_sql)
+                                        .unwrap_or(raw_sql);
                                     let timeout = (config.query_timeout_ms > 0)
                                         .then_some(config.query_timeout_ms);
                                     let res =
@@ -857,7 +867,12 @@ where
                                     }
                                 }
                             }
-                            _ => write_message(&mut writer, b'n', &[]).await?,
+                            None => {
+                                writer
+                                    .write_all(b"n\x00\x00\x00\x04")
+                                    .await
+                                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                            }
                         }
                     }
                 } else {

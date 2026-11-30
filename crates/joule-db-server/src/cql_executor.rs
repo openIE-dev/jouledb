@@ -779,29 +779,108 @@ pub fn is_cql_query(sql: &str) -> bool {
 }
 
 /// Detect CQL statements that reference keyspace-qualified table names (e.g. ks.table).
-/// Checks for `word.word` patterns after keywords like INTO, FROM, TABLE, UPDATE, TRUNCATE.
-/// Excludes known SQL schema prefixes (information_schema, pg_catalog).
+/// Checks for `word.word` patterns after top-level keywords (`INTO`, `FROM`, `TABLE`,
+/// `UPDATE`, `TRUNCATE`) at parenthesis depth `0` outside string literals so SQL
+/// expressions such as `EXTRACT(YEAR FROM o.o_orderdate)` or `SUBSTRING(t.c FROM 1)`
+/// are never misclassified as Cassandra keyspace references.
+/// Excludes known SQL schema prefixes (`information_schema`, `pg_catalog`, `public`)
+/// and multi-table SQL `JOIN` queries (unsupported in CQL).
 fn has_keyspace_qualified_table(upper: &str) -> bool {
-    const SQL_SCHEMAS: &[&str] = &["INFORMATION_SCHEMA", "PG_CATALOG"];
+    const SQL_SCHEMAS: &[&str] = &["INFORMATION_SCHEMA", "PG_CATALOG", "PUBLIC"];
+    const PREFIXES: &[&[u8]] = &[b"INTO ", b"FROM ", b"TABLE ", b"UPDATE ", b"TRUNCATE "];
 
-    for prefix in &["INTO ", "FROM ", "TABLE ", "UPDATE ", "TRUNCATE "] {
-        if let Some(pos) = upper.find(prefix) {
-            let rest = &upper[pos + prefix.len()..];
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '.')
-                .collect();
-            if let Some(dot) = name.find('.') {
-                if dot > 0 && dot + 1 < name.len() && name[dot + 1..].find('.').is_none() {
-                    let schema = &name[..dot];
-                    if !SQL_SCHEMAS.iter().any(|s| *s == schema) {
-                        return true;
+    let bytes = upper.as_bytes();
+    let len = bytes.len();
+    let mut depth: usize = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut found_ks_table = false;
+
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < len && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        if depth == 0 {
+            let at_word_start = i == 0 || bytes[i - 1].is_ascii_whitespace();
+            if at_word_start {
+                if i + 5 <= len && &bytes[i..i + 5] == b"JOIN " {
+                    return false;
+                }
+                for pfx in PREFIXES {
+                    if i + pfx.len() <= len && &bytes[i..i + pfx.len()] == *pfx {
+                        let mut j = i + pfx.len();
+                        while j < len && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let start = j;
+                        while j < len
+                            && (bytes[j].is_ascii_alphanumeric()
+                                || bytes[j] == b'_'
+                                || bytes[j] == b'.')
+                        {
+                            j += 1;
+                        }
+                        let name = &upper[start..j];
+                        if let Some(dot) = name.find('.') {
+                            if dot > 0
+                                && dot + 1 < name.len()
+                                && name[dot + 1..].find('.').is_none()
+                            {
+                                let schema = &name[..dot];
+                                if !SQL_SCHEMAS.contains(&schema) {
+                                    found_ks_table = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+        i += 1;
     }
-    false
+
+    found_ks_table
 }
 
 #[cfg(test)]

@@ -1349,6 +1349,14 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.verify_snapshot",
             "Cryptographically verify BLAKE3 4 KiB chunk integrity and optional dual-branch deterministic replay equivalence of a Wasm snapshot",
         ),
+        (
+            "world.fanout_snapshot",
+            "Speculatively fan out a content-addressed Wasm snapshot across K isolated CoW child worlds in parallel and optionally 4-sort merge winners",
+        ),
+        (
+            "world.prune_snapshots",
+            "Reclaim older content-addressed Wasm 4 KiB snapshot pages while retaining the newest K snapshots per world",
+        ),
     ] {
         tools.push(plain_tool(
             name,

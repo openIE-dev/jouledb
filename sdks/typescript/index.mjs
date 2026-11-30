@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.25.0
+ * @openie/jouledb v0.26.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.25.0";
+export const VERSION = "0.26.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -212,6 +212,32 @@ export class JouleDBClient {
         entrypoint: options.entrypoint ?? null,
       }
     );
+  }
+
+  /** Speculatively fan out a Wasm snapshot across K isolated CoW child worlds in parallel and optionally merge winners. */
+  async fanoutWorldSnapshot(snapshotId, options = {}) {
+    return this._request(
+      "POST",
+      `/api/v1/worlds/snapshots/${encodeURIComponent(snapshotId)}/fanout`,
+      {
+        count: options.count ?? 4,
+        branch_args: options.branchArgs ?? null,
+        base_world: options.baseWorld ?? null,
+        branch_prefix: options.branchPrefix ?? null,
+        entrypoint: options.entrypoint ?? null,
+        merge_into: options.mergeInto ?? null,
+        cleanup_branches: options.cleanupBranches ?? true,
+        timeout_ms: options.timeoutMs ?? 15000,
+      }
+    );
+  }
+
+  /** Reclaim older content-addressed Wasm snapshot pages while retaining keepLatest newest snapshots. */
+  async pruneWorldSnapshots(options = {}) {
+    return this._request("POST", "/api/v1/worlds/snapshots/prune", {
+      world: options.world ?? null,
+      keep_latest: options.keepLatest ?? 8,
+    });
   }
 }
 

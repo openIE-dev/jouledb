@@ -7,7 +7,13 @@ updates:
     open-pull-requests-limit: 5
 
   - package-ecosystem: "cargo"
-    directory: "/stubs"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+
+  - package-ecosystem: "cargo"
+    directory: "/stubs/jouledb"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 3

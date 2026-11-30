@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.25.0 client query, world snapshots, diff/verify & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.25.0");
+test("@openie/jouledb v0.26.0 client query, world snapshots, diff/verify/fanout/prune & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.26.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -29,6 +29,10 @@ test("@openie/jouledb v0.25.0 client query, world snapshots, diff/verify & power
       res.end(JSON.stringify({ ok: true, diff: { changed_bytes: 4, modified_chunks: [2] } }));
     } else if (req.url === "/api/v1/worlds/snapshots/snap-abc123/verify") {
       res.end(JSON.stringify({ ok: true, verification: { blake3_valid: true, replay_deterministic: true } }));
+    } else if (req.url === "/api/v1/worlds/snapshots/snap-abc123/fanout") {
+      res.end(JSON.stringify({ ok: true, fanout: { branch_count: 8, succeeded_count: 8, merged_count: 8 } }));
+    } else if (req.url === "/api/v1/worlds/snapshots/prune") {
+      res.end(JSON.stringify({ ok: true, prune: { pruned_count: 2, retained_count: 4 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -50,6 +54,11 @@ test("@openie/jouledb v0.25.0 client query, world snapshots, diff/verify & power
     const vf = await db.verifyWorldSnapshot("snap-abc123", { replay: true });
     assert.equal(vf.verification.blake3_valid, true);
     assert.equal(vf.verification.replay_deterministic, true);
+    const fo = await db.fanoutWorldSnapshot("snap-abc123", { count: 8, mergeInto: "main" });
+    assert.equal(fo.fanout.branch_count, 8);
+    assert.equal(fo.fanout.merged_count, 8);
+    const pr = await db.pruneWorldSnapshots({ keepLatest: 4 });
+    assert.equal(pr.prune.pruned_count, 2);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

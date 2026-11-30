@@ -336,6 +336,48 @@ pub struct WorldSnapshotVerifyReceipt {
     pub replay_attestation_blake3: Option<String>,
 }
 
+/// Per-branch execution & optional algebraic merge receipt from `WORLD FANOUT SNAPSHOT`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotFanoutBranchResult {
+    pub branch_index: usize,
+    pub branch_world: String,
+    pub args: Vec<String>,
+    pub ok: bool,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub new_vfs_root: Option<String>,
+    pub next_snapshot_id: Option<String>,
+    pub merged: bool,
+    pub error: Option<String>,
+}
+
+/// Speculative multi-branch Wasm snapshot fan-out & optional commutative `MERGE WORLD` report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotFanoutReport {
+    pub snapshot_id: String,
+    pub base_world: String,
+    pub branch_count: usize,
+    pub succeeded_count: usize,
+    pub merged_count: usize,
+    pub merge_target: Option<String>,
+    pub branches_cleaned_up: bool,
+    pub elapsed_us: u64,
+    pub fanout_attestation_blake3: String,
+    pub branches: Vec<WorldSnapshotFanoutBranchResult>,
+}
+
+/// Receipt from `WORLD PRUNE SNAPSHOTS` retention sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldSnapshotPruneReport {
+    pub world_filter: Option<String>,
+    pub keep_latest: usize,
+    pub pruned_count: usize,
+    pub retained_count: usize,
+    pub bytes_reclaimed: usize,
+    pub pruned_ids: Vec<String>,
+}
+
 /// Canonical runtime unifying `JouleAgentFs` + `CapsuleEngine` + `JouleSpaceEngine` +
 /// `SqlBranchSandboxManager` + `FinancialLedger` + `DurableWorkflowCheckpointStore` + `KineticOutbox`.
 pub struct WorldRuntime {
@@ -796,6 +838,277 @@ impl WorldRuntime {
             replay_new_vfs_root: Some(rec_a.new_vfs_root),
             replay_attestation_blake3: Some(attestation),
         })
+    }
+
+    /// Speculatively fan out a content-addressed Wasm snapshot across `K` (`1..=64`) isolated CoW
+    /// child worlds in parallel, passing distinct `args` per branch, and optionally 4-sort
+    /// algebraically merging all `exit_code == 0` branches into `merge_into`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fanout_wasm_snapshot(
+        &self,
+        executor: Option<&dyn crate::query::QueryExecutor>,
+        snapshot_id: &str,
+        base_world_override: Option<String>,
+        branch_prefix: Option<String>,
+        branch_args: Vec<Vec<String>>,
+        entrypoint: Option<String>,
+        merge_into: Option<String>,
+        cleanup_branches: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<WorldSnapshotFanoutReport, QueryErrorResponse> {
+        static FANOUT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let t0 = Instant::now();
+        let snap = self.get_wasm_snapshot(snapshot_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!(
+                "Wasm snapshot '{snapshot_id}' not found"
+            ))
+        })?;
+        let exec = executor.ok_or_else(|| {
+            QueryErrorResponse::execution_error(
+                "WORLD FANOUT SNAPSHOT requires an active QueryExecutor",
+            )
+        })?;
+        if branch_args.is_empty() || branch_args.len() > 64 {
+            return Err(QueryErrorResponse::execution_error(
+                "WORLD FANOUT SNAPSHOT branch count must be in 1..=64",
+            ));
+        }
+
+        let base_world = match base_world_override {
+            Some(bw) => bw,
+            None if self.has_world(&snap.world) => snap.world.clone(),
+            None => "main".to_string(),
+        };
+        let seq = FANOUT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pfx = branch_prefix.unwrap_or_else(|| format!("__jdb_fanout_{seq}"));
+        let k = branch_args.len();
+        let mut branch_worlds: Vec<String> = Vec::with_capacity(k);
+        for i in 0..k {
+            let wn = format!("{pfx}_{i}");
+            exec.execute(&crate::query::QueryRequest {
+                sql: format!(
+                    "FORK WORLD '{}' FROM '{}'",
+                    wn.replace('\'', "''"),
+                    base_world.replace('\'', "''")
+                ),
+                ..Default::default()
+            })?;
+            branch_worlds.push(wn);
+        }
+
+        // Resume all `K` isolated CoW branches concurrently across scoped worker threads!
+        let raw_results: Vec<(usize, Result<crate::world_mount::WorldExecReceipt, QueryErrorResponse>)> =
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(k);
+                for (i, (wn, bargs)) in branch_worlds.iter().zip(branch_args.iter()).enumerate() {
+                    let ep = entrypoint.clone();
+                    let args_cl = bargs.clone();
+                    let tag = Some(format!("fanout-{seq}-{i}"));
+                    handles.push(s.spawn(move || {
+                        let r = crate::world_mount::resume_snapshot_in_world(
+                            self,
+                            Some(exec),
+                            wn,
+                            snapshot_id,
+                            ep,
+                            tag,
+                            args_cl,
+                            timeout_ms,
+                        );
+                        (i, r)
+                    }));
+                }
+                let mut out = Vec::with_capacity(k);
+                for h in handles {
+                    match h.join() {
+                        Ok(pair) => out.push(pair),
+                        Err(_) => out.push((
+                            0,
+                            Err(QueryErrorResponse::execution_error(
+                                "Wasm fanout worker thread panicked",
+                            )),
+                        )),
+                    }
+                }
+                out
+            });
+
+        let mut branches_out: Vec<WorldSnapshotFanoutBranchResult> = Vec::with_capacity(k);
+        let mut succeeded_count = 0usize;
+        let mut merged_count = 0usize;
+        for (idx, (_, res)) in raw_results.into_iter().enumerate() {
+            let wn = branch_worlds[idx].clone();
+            let args_vec = branch_args[idx].clone();
+            match res {
+                Ok(rec) => {
+                    let branch_ok = rec.exit_code == 0;
+                    if branch_ok {
+                        succeeded_count += 1;
+                    }
+                    let mut did_merge = false;
+                    let mut merge_err = None;
+                    if branch_ok
+                        && let Some(ref tgt) = merge_into
+                    {
+                        match exec.execute(&crate::query::QueryRequest {
+                            sql: format!(
+                                "MERGE WORLD '{}' INTO '{}' STRICT",
+                                wn.replace('\'', "''"),
+                                tgt.replace('\'', "''")
+                            ),
+                            ..Default::default()
+                        }) {
+                            Ok(_) => {
+                                did_merge = true;
+                                merged_count += 1;
+                            }
+                            Err(me) => {
+                                merge_err = Some(format!("{}: {}", me.code, me.message));
+                            }
+                        }
+                    }
+                    branches_out.push(WorldSnapshotFanoutBranchResult {
+                        branch_index: idx,
+                        branch_world: wn,
+                        args: args_vec,
+                        ok: branch_ok,
+                        exit_code: Some(rec.exit_code),
+                        stdout: rec.stdout,
+                        stderr: rec.stderr,
+                        new_vfs_root: Some(rec.new_vfs_root),
+                        next_snapshot_id: rec.snapshot_id,
+                        merged: did_merge,
+                        error: merge_err,
+                    });
+                }
+                Err(e) => {
+                    branches_out.push(WorldSnapshotFanoutBranchResult {
+                        branch_index: idx,
+                        branch_world: wn,
+                        args: args_vec,
+                        ok: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        new_vfs_root: None,
+                        next_snapshot_id: None,
+                        merged: false,
+                        error: Some(format!("{}: {}", e.code, e.message)),
+                    });
+                }
+            }
+        }
+
+        if cleanup_branches {
+            for wn in &branch_worlds {
+                let _ = exec.execute(&crate::query::QueryRequest {
+                    sql: format!("ABORT WORLD '{}'", wn.replace('\'', "''")),
+                    ..Default::default()
+                });
+                let removed_head = self
+                    .worlds
+                    .write()
+                    .ok()
+                    .and_then(|mut wm| wm.remove(wn).map(|d| d.head_commit_id));
+                if let Some(cid) = removed_head {
+                    if let Ok(mut cm) = self.commits.write() {
+                        cm.remove(&cid);
+                    }
+                    if let Ok(mut co) = self.commit_order.write() {
+                        co.retain(|x| x != &cid);
+                    }
+                }
+            }
+        }
+
+        let mut att_hasher = blake3::Hasher::new();
+        att_hasher.update(b"jdb-wasm-fanout-v1:");
+        att_hasher.update(snap.snapshot_id.as_bytes());
+        att_hasher.update(&(k as u64).to_le_bytes());
+        for br in &branches_out {
+            att_hasher.update(&(br.branch_index as u64).to_le_bytes());
+            att_hasher.update(&[u8::from(br.ok), u8::from(br.merged)]);
+            att_hasher.update(&br.exit_code.unwrap_or(-1).to_le_bytes());
+            if let Some(ref vr) = br.new_vfs_root {
+                att_hasher.update(vr.as_bytes());
+            }
+            att_hasher.update(br.stdout.as_bytes());
+        }
+        let attestation = att_hasher.finalize().to_hex().to_string();
+
+        Ok(WorldSnapshotFanoutReport {
+            snapshot_id: snap.snapshot_id.clone(),
+            base_world,
+            branch_count: k,
+            succeeded_count,
+            merged_count,
+            merge_target: merge_into,
+            branches_cleaned_up: cleanup_branches,
+            elapsed_us: t0.elapsed().as_micros() as u64,
+            fanout_attestation_blake3: attestation,
+            branches: branches_out,
+        })
+    }
+
+    /// Reclaim older content-addressed Wasm snapshots while retaining the `keep_latest` newest
+    /// matching snapshots (`None` or `"all"` applies across all worlds).
+    pub fn prune_wasm_snapshots(
+        &self,
+        world_filter: Option<&str>,
+        keep_latest: usize,
+    ) -> WorldSnapshotPruneReport {
+        let filter_norm = world_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+            .map(str::to_string);
+        let (Ok(mut ord), Ok(mut map)) =
+            (self.wasm_snapshot_order.write(), self.wasm_snapshots.write())
+        else {
+            return WorldSnapshotPruneReport {
+                world_filter: filter_norm,
+                keep_latest,
+                pruned_count: 0,
+                retained_count: 0,
+                bytes_reclaimed: 0,
+                pruned_ids: Vec::new(),
+            };
+        };
+
+        let matching_ids: Vec<String> = ord
+            .iter()
+            .filter(|id| {
+                map.get(*id)
+                    .is_some_and(|r| filter_norm.as_deref().is_none_or(|wf| r.world == wf))
+            })
+            .cloned()
+            .collect();
+
+        let prune_n = matching_ids.len().saturating_sub(keep_latest);
+        let to_prune: HashSet<String> = matching_ids.into_iter().take(prune_n).collect();
+        let mut pruned_ids = Vec::with_capacity(to_prune.len());
+        let mut bytes_reclaimed = 0usize;
+        for pid in &to_prune {
+            if let Some(removed) = map.remove(pid) {
+                bytes_reclaimed += removed
+                    .chunks_4k
+                    .values()
+                    .map(|c| c.len())
+                    .sum::<usize>();
+                pruned_ids.push(pid.clone());
+            }
+        }
+        if !to_prune.is_empty() {
+            ord.retain(|id| !to_prune.contains(id));
+        }
+        let retained_count = map.len();
+        WorldSnapshotPruneReport {
+            world_filter: filter_norm,
+            keep_latest,
+            pruned_count: pruned_ids.len(),
+            retained_count,
+            bytes_reclaimed,
+            pruned_ids,
+        }
     }
 
     pub fn virtual_table_snapshots(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
@@ -3634,6 +3947,190 @@ fn execute_world_subcommand(
                 None,
                 start,
                 "world-wasm-snapshot-verify",
+            ))
+        }
+        ("FANOUT", "SNAPSHOT") => {
+            // WORLD FANOUT SNAPSHOT '<snap_id>' [COUNT <k>] [FROM '<base_world>'] [PREFIX '<pfx>']
+            //   [ENTRYPOINT '<fn>'] [ARGS_JSON '[["0"],["1"]]'] [MERGE [INTO] '<target>'] [KEEP | CLEANUP] [TIMEOUT_MS <ms>]
+            let snap_id = toks.get(3).cloned().unwrap_or_default();
+            if snap_id.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "WORLD FANOUT SNAPSHOT requires '<snapshot_id>'",
+                    1,
+                    1,
+                ));
+            }
+            let mut count_opt: Option<usize> = None;
+            let mut base_world: Option<String> = None;
+            let mut prefix: Option<String> = None;
+            let mut entrypoint: Option<String> = None;
+            let mut args_matrix: Option<Vec<Vec<String>>> = None;
+            let mut merge_into: Option<String> = None;
+            let mut cleanup_opt: Option<bool> = None;
+            let mut timeout_ms: Option<u64> = None;
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "COUNT" | "BRANCHES" => {
+                        i += 1;
+                        count_opt = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    "FROM" => {
+                        i += 1;
+                        base_world = toks.get(i).cloned();
+                    }
+                    "PREFIX" => {
+                        i += 1;
+                        prefix = toks.get(i).cloned();
+                    }
+                    "ENTRYPOINT" | "FUNC" => {
+                        i += 1;
+                        entrypoint = toks.get(i).cloned();
+                    }
+                    "ARGS_JSON" | "BRANCH_ARGS" => {
+                        i += 1;
+                        if let Some(raw_j) = toks.get(i) {
+                            let parsed = serde_json::from_str::<Vec<Vec<String>>>(raw_j).map_err(
+                                |e| {
+                                    QueryErrorResponse::syntax_error(
+                                        &format!("invalid ARGS_JSON matrix: {e}"),
+                                        1,
+                                        1,
+                                    )
+                                },
+                            )?;
+                            args_matrix = Some(parsed);
+                        }
+                    }
+                    "MERGE" => {
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("INTO"))
+                        {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                        merge_into = toks.get(i).cloned();
+                    }
+                    "KEEP" => {
+                        cleanup_opt = Some(false);
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("BRANCHES"))
+                        {
+                            i += 1;
+                        }
+                    }
+                    "CLEANUP" | "EPHEMERAL" => cleanup_opt = Some(true),
+                    "TIMEOUT_MS" => {
+                        i += 1;
+                        timeout_ms = toks.get(i).and_then(|s| s.parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let final_args = match args_matrix {
+                Some(m) => m,
+                None => {
+                    let k = count_opt.unwrap_or(4);
+                    if k == 0 || k > 64 {
+                        return Err(QueryErrorResponse::execution_error(
+                            "WORLD FANOUT SNAPSHOT COUNT must be in 1..=64",
+                        ));
+                    }
+                    (0..k).map(|bi| vec![bi.to_string()]).collect()
+                }
+            };
+            let cleanup_branches = cleanup_opt.unwrap_or(true);
+            let rep = world_rt.fanout_wasm_snapshot(
+                Some(main_executor),
+                &snap_id,
+                base_world,
+                prefix,
+                final_args,
+                entrypoint,
+                merge_into,
+                cleanup_branches,
+                timeout_ms,
+            )?;
+            let att = rep.fanout_attestation_blake3.clone();
+            let rows: Vec<Vec<serde_json::Value>> = rep
+                .branches
+                .into_iter()
+                .map(|b| {
+                    vec![
+                        serde_json::json!(b.branch_index as i64),
+                        serde_json::json!(b.branch_world),
+                        serde_json::json!(b.args),
+                        serde_json::json!(b.ok),
+                        serde_json::json!(b.exit_code),
+                        serde_json::json!(b.stdout),
+                        serde_json::json!(b.new_vfs_root),
+                        serde_json::json!(b.next_snapshot_id),
+                        serde_json::json!(b.merged),
+                        serde_json::json!(att),
+                    ]
+                })
+                .collect();
+            Ok(world_rows_resp(
+                vec![
+                    "branch_index".into(),
+                    "branch_world".into(),
+                    "args".into(),
+                    "ok".into(),
+                    "exit_code".into(),
+                    "stdout".into(),
+                    "new_vfs_root".into(),
+                    "next_snapshot_id".into(),
+                    "merged".into(),
+                    "fanout_attestation_blake3".into(),
+                ],
+                rows,
+                Some(rep.merged_count),
+                start,
+                "world-wasm-snapshot-fanout",
+            ))
+        }
+        ("PRUNE", "SNAPSHOT" | "SNAPSHOTS") => {
+            // WORLD PRUNE SNAPSHOTS [FOR|IN '<world>'] [KEEP <n>]
+            let mut world_filter: Option<String> = None;
+            let mut keep_latest: usize = 8;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "FOR" | "IN" | "WORLD" => {
+                        i += 1;
+                        world_filter = toks.get(i).cloned();
+                    }
+                    "KEEP" | "RETAIN" => {
+                        i += 1;
+                        if let Some(n) = toks.get(i).and_then(|s| s.parse().ok()) {
+                            keep_latest = n;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rep = world_rt.prune_wasm_snapshots(world_filter.as_deref(), keep_latest);
+            Ok(world_rows_resp(
+                vec![
+                    "pruned_count".into(),
+                    "retained_count".into(),
+                    "bytes_reclaimed".into(),
+                    "pruned_ids".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rep.pruned_count as i64),
+                    serde_json::json!(rep.retained_count as i64),
+                    serde_json::json!(rep.bytes_reclaimed as i64),
+                    serde_json::json!(rep.pruned_ids),
+                ]],
+                Some(rep.pruned_count),
+                start,
+                "world-wasm-snapshot-prune",
             ))
         }
         _ => Err(QueryErrorResponse::syntax_error(

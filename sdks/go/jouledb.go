@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.25.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.26.0.
 package jouledb
 
 import (
@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-const Version = "0.25.0"
+const Version = "0.26.0"
 
-// Client connects to a JouleDB v0.25.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.26.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string

@@ -7877,6 +7877,237 @@ pub fn execute_segmented(
         }
     }
 
+    // Worker-Folded Unboxed Medium-Domain Integer `GROUP BY` (`4,097..=524,288` span — e.g. `l_suppkey`
+    // `1..=10,000` at `SF=1` & `1..=100,000` at `SF=10` in `TPC-H Q15`!):
+    // Single-pass Rayon worker fold with zero hash probes and zero inner `Vec<Acc>` heap allocations.
+    if matches!(gkey_shape, GKeyShape::I1)
+        && nagg <= 4
+        && agg_defs.iter().all(|(_, k, _, _, is_txt)| {
+            !*is_txt
+                && matches!(
+                    k,
+                    AggKind::CountStar | AggKind::Count | AggKind::Sum | AggKind::Avg
+                )
+        })
+        && let Some(kcol_name) = column(key_exprs[0])
+        && let Some((_, _, Some(lo_i), Some(hi_i), _, _)) = dt.global_col_summary(kcol_name)
+        && hi_i >= lo_i
+        && (hi_i as i128 - lo_i as i128) <= 524_288
+    {
+        #[derive(Clone, Copy)]
+        struct FlatMedSlot {
+            ord: u64,
+            cnt: u64,
+            fsum: [f64; 4],
+            fcomp: [f64; 4],
+            isum: [i128; 4],
+            acnt: [u64; 4],
+        }
+        impl Default for FlatMedSlot {
+            fn default() -> Self {
+                Self {
+                    ord: u64::MAX,
+                    cnt: 0,
+                    fsum: [0.0; 4],
+                    fcomp: [0.0; 4],
+                    isum: [0; 4],
+                    acnt: [0; 4],
+                }
+            }
+        }
+
+        let span = (hi_i - lo_i + 1) as usize;
+        let nslots = span + 1; // last slot = NULL
+        let max_workers = if nslots > 16_384 { 4 } else { 8 };
+        let n_workers = rayon::current_num_threads()
+            .min(max_workers)
+            .min(active_segs.len())
+            .max(1);
+        let chunk_len = active_segs.len().div_ceil(n_workers).max(1);
+        let med_err = std::sync::atomic::AtomicBool::new(false);
+        let worker_slots: Vec<Vec<FlatMedSlot>> = active_segs
+            .par_chunks(chunk_len)
+            .map(|seg_chunk| {
+                let mut slots: Vec<FlatMedSlot> = Vec::new();
+                for &(si, verdict) in seg_chunk {
+                    if med_err.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some((mut seg_tc, sel)) = load_and_eval_where_seg(si, verdict) else {
+                        med_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    if let Some(ref v) = sel
+                        && v.is_empty()
+                    {
+                        continue;
+                    }
+                    if !rest_cols.is_empty()
+                        && dt
+                            .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                            .is_err()
+                    {
+                        med_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(kvc) = build_vcol(&seg_tc, key_exprs[0]) else {
+                        med_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    let Some(seg_aggs): Option<Vec<(AggKind, Option<VCol>, bool)>> = agg_defs
+                        .iter()
+                        .map(|(ae, _, _, is_int, _)| {
+                            let (k, vc, _, _) = parse_agg_expr(&seg_tc, ae)?;
+                            Some((k, vc, *is_int))
+                        })
+                        .collect()
+                    else {
+                        med_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    if slots.is_empty() {
+                        slots.resize(nslots, FlatMedSlot::default());
+                    }
+                    let seg_base_ord = (si as u64) << 32;
+                    let mut visit = |ri: usize| {
+                        let slot = match kvc.int_at(ri) {
+                            Some(v) => (v - lo_i) as usize,
+                            None => span,
+                        };
+                        let entry = &mut slots[slot];
+                        let ord = seg_base_ord | (ri as u64);
+                        if ord < entry.ord {
+                            entry.ord = ord;
+                        }
+                        entry.cnt += 1;
+                        if !count_star_only {
+                            for (j, &(kind, ref vc_opt, is_int)) in seg_aggs.iter().enumerate() {
+                                match (kind, vc_opt.as_ref()) {
+                                    (AggKind::CountStar, _) => entry.acnt[j] += 1,
+                                    (AggKind::Count, Some(vc)) => {
+                                        if !vc.is_null_at(ri) {
+                                            entry.acnt[j] += 1;
+                                        }
+                                    }
+                                    (AggKind::Sum | AggKind::Avg, Some(vc)) if is_int => {
+                                        if let Some(x) = vc.int_at(ri) {
+                                            entry.acnt[j] += 1;
+                                            entry.isum[j] += x as i128;
+                                        }
+                                    }
+                                    (AggKind::Sum | AggKind::Avg, Some(vc)) => {
+                                        if let Some(x) = vc.float_at(ri) {
+                                            entry.acnt[j] += 1;
+                                            neumaier(&mut entry.fsum[j], &mut entry.fcomp[j], x);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    };
+                    match &sel {
+                        None => {
+                            for ri in 0..seg_tc.len {
+                                visit(ri);
+                            }
+                        }
+                        Some(rows) => {
+                            for &r in rows {
+                                visit(r as usize);
+                            }
+                        }
+                    }
+                }
+                slots
+            })
+            .collect();
+
+        if !med_err.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut merged: Vec<FlatMedSlot> = Vec::new();
+            for ws in worker_slots {
+                if ws.is_empty() {
+                    continue;
+                }
+                if merged.is_empty() {
+                    merged = ws;
+                    continue;
+                }
+                for (slot, src) in ws.into_iter().enumerate() {
+                    if src.ord == u64::MAX {
+                        continue;
+                    }
+                    let dst = &mut merged[slot];
+                    dst.ord = dst.ord.min(src.ord);
+                    dst.cnt += src.cnt;
+                    if !count_star_only {
+                        for j in 0..nagg {
+                            dst.acnt[j] += src.acnt[j];
+                            dst.isum[j] += src.isum[j];
+                            if src.fsum[j] != 0.0 || src.fcomp[j] != 0.0 {
+                                neumaier(&mut dst.fsum[j], &mut dst.fcomp[j], src.fsum[j]);
+                                neumaier(&mut dst.fsum[j], &mut dst.fcomp[j], src.fcomp[j]);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut cands: Vec<(Vec<Sv>, u64)> = Vec::new();
+            let mut stack_accs: [Acc; 4] = std::array::from_fn(|_| Acc::default());
+            for (slot, m) in merged.into_iter().enumerate() {
+                if m.ord == u64::MAX {
+                    continue;
+                }
+                if !count_star_only {
+                    for j in 0..nagg {
+                        stack_accs[j] = Acc {
+                            count: m.acnt[j],
+                            isum: m.isum[j],
+                            fsum: m.fsum[j],
+                            fcomp: m.fcomp[j],
+                            ..Acc::default()
+                        };
+                    }
+                }
+                let gk = if slot == span {
+                    GKey::I1(0, true)
+                } else {
+                    GKey::I1(lo_i + slot as i64, false)
+                };
+                let acc_slice = if count_star_only {
+                    &[][..]
+                } else {
+                    &stack_accs[..nagg]
+                };
+                if let Some(svs) = eval_and_render_group(&gk, m.cnt, acc_slice) {
+                    cands.push((svs, m.ord));
+                }
+            }
+            if !order.is_empty() {
+                if let Some(k) = take {
+                    if k == 0 {
+                        cands.clear();
+                    } else if k < cands.len() {
+                        cands.select_nth_unstable_by(k - 1, &cmp_rendered);
+                        cands.truncate(k);
+                    }
+                }
+                cands.sort_unstable_by(&cmp_rendered);
+            } else {
+                cands.sort_unstable_by_key(|(_, ord)| *ord);
+            }
+            let end = take.unwrap_or(usize::MAX).min(cands.len());
+            let rows = cands[off.min(end)..end]
+                .iter()
+                .map(|(svs, _)| svs[..visible_no].iter().map(Sv::json).collect())
+                .collect();
+            return Some(VecResult {
+                columns: names,
+                rows,
+            });
+        }
+    }
+
     // Probe first non-empty segment to gauge cardinality
     let mut probe_seg_idx = 0usize;
     let mut seg0_groups = 0usize;
@@ -8448,6 +8679,875 @@ pub fn execute_segmented(
         columns: names,
         rows,
     })
+}
+
+/// Zero-JSON direct `.jcol -> TableColumns` grouped view/subquery materializer (`TPC-H Q15` `revenue0`):
+/// Folds bounded single-integer `GROUP BY` + numeric `SUM`/`AVG`/`COUNT` directly into typed
+/// `Col::Int` / `Col::Float` vectors without allocating intermediate `Sv` or `serde_json::Value` rows.
+pub fn execute_segmented_to_table_columns(
+    query: &SqlQuery,
+    rename_cols: Option<&[String]>,
+    dt: &crate::disk_col_segments::DiskColumnTable,
+) -> Option<TableColumns> {
+    use rayon::prelude::*;
+    if !query.joins.is_empty()
+        || !query.ctes.is_empty()
+        || query.set_op.is_some()
+        || query.distinct
+        || query.as_of_timestamp.is_some()
+        || query.having.is_some()
+        || !query.order_by.is_empty()
+        || query.limit.is_some()
+        || query.offset.is_some()
+        || query.group_by.len() != 1
+        || query.columns.len() < 2
+        || query.columns.len() > 5
+    {
+        return None;
+    }
+
+    let proto_tc = dt.proto_table_columns();
+    let mut raw_preds = Vec::new();
+    if let Some(w) = &query.where_clause {
+        collect_preds(w, &mut raw_preds)?;
+    }
+    let _ = prepare_preds(&proto_tc, &raw_preds)?;
+
+    let grp_expr: &Expression = match &query.group_by[0] {
+        Expression::Literal(AstValue::Int(n))
+            if *n >= 1 && (*n as usize) <= query.columns.len() =>
+        {
+            &query.columns[*n as usize - 1].expr
+        }
+        Expression::Column(alias_c) if !proto_tc.cols.contains_key(alias_c.as_str()) => query
+            .columns
+            .iter()
+            .find(|sc| sc.alias.as_deref() == Some(alias_c.as_str()))
+            .map(|sc| &sc.expr)?,
+        other => other,
+    };
+    let kcol_name = column(grp_expr)?;
+    if !matches!(proto_tc.cols.get(kcol_name), Some(Col::Int(..))) {
+        return None;
+    }
+    let (_, null_total, Some(lo_i), Some(hi_i), _, _) = dt.global_col_summary(kcol_name)? else {
+        return None;
+    };
+    if null_total != 0 || hi_i < lo_i || (hi_i as i128 - lo_i as i128) > 524_288 {
+        return None;
+    }
+
+    let mut outs: Vec<OutCol> = Vec::with_capacity(query.columns.len());
+    let mut names: Vec<String> = Vec::with_capacity(query.columns.len());
+    let mut agg_defs: Vec<(&Expression, AggKind, i64, bool)> = Vec::new();
+    for c in &query.columns {
+        if &c.expr == grp_expr {
+            outs.push(OutCol::Group(0));
+            names.push(c.alias.clone().unwrap_or_else(|| kcol_name.to_string()));
+        } else {
+            let (kind, vc_proto, const_add, default_name) = parse_agg_expr(&proto_tc, &c.expr)?;
+            let is_int = vc_proto.as_ref().is_some_and(VCol::is_int_like);
+            let is_txt = vc_proto.as_ref().is_some_and(VCol::is_text_like);
+            if is_txt
+                || !matches!(
+                    kind,
+                    AggKind::CountStar | AggKind::Count | AggKind::Sum | AggKind::Avg
+                )
+            {
+                return None;
+            }
+            let ai = agg_defs.len();
+            if ai >= 4 {
+                return None;
+            }
+            agg_defs.push((&c.expr, kind, const_add, is_int));
+            outs.push(OutCol::Agg(ai));
+            names.push(c.alias.clone().unwrap_or(default_name));
+        }
+    }
+    if agg_defs.is_empty() {
+        return None;
+    }
+    let final_names: Vec<String> = match rename_cols {
+        Some(rc) if rc.len() == names.len() => rc.to_vec(),
+        _ => names,
+    };
+
+    // Determine WHERE vs payload columns per segment
+    let mut where_set: HashSet<&str> = HashSet::new();
+    for p in &raw_preds {
+        match p {
+            Pred::Cmp { col, .. }
+            | Pred::In { col, .. }
+            | Pred::IsNull { col, .. }
+            | Pred::Like { col, .. } => {
+                where_set.insert(*col);
+            }
+        }
+    }
+    let mut payload_owned: HashSet<String> = HashSet::new();
+    payload_owned.insert(kcol_name.to_string());
+    for &(ae, _, _, _) in &agg_defs {
+        collect_expr_cols(ae, &dt.col_index, &mut payload_owned);
+    }
+    let where_cols: Vec<&str> = where_set.iter().copied().collect();
+    let where_needed_later_vec: Vec<&str> = where_cols
+        .iter()
+        .copied()
+        .filter(|c| payload_owned.contains(*c))
+        .collect();
+    let rest_cols: Vec<&str> = payload_owned
+        .iter()
+        .map(String::as_str)
+        .filter(|c| !where_set.contains(c))
+        .collect();
+
+    let raw_text_cmp_only_cols: HashSet<&str> = where_cols
+        .iter()
+        .copied()
+        .filter(|&wc| {
+            matches!(proto_tc.cols.get(wc), Some(Col::Text(..)))
+                && !payload_owned.contains(wc)
+                && raw_preds.iter().all(|p| match p {
+                    Pred::Cmp {
+                        col,
+                        op:
+                            Operator::Eq
+                            | Operator::Ne
+                            | Operator::Lt
+                            | Operator::Le
+                            | Operator::Gt
+                            | Operator::Ge,
+                        lit: Lit::S(_),
+                    } if *col == wc => true,
+                    Pred::Cmp { col, .. }
+                    | Pred::In { col, .. }
+                    | Pred::IsNull { col, .. }
+                    | Pred::Like { col, .. } => *col != wc,
+                })
+        })
+        .collect();
+    let non_raw_where_cols: Vec<&str> = where_cols
+        .iter()
+        .copied()
+        .filter(|wc| !raw_text_cmp_only_cols.contains(wc))
+        .collect();
+    let non_raw_preds: Vec<Pred> = if raw_text_cmp_only_cols.is_empty() {
+        Vec::new()
+    } else {
+        raw_preds
+            .iter()
+            .filter(|p| match p {
+                Pred::Cmp { col, .. } => !raw_text_cmp_only_cols.contains(*col),
+                _ => true,
+            })
+            .cloned()
+            .collect()
+    };
+
+    let active_segs: Vec<(usize, SegVerdict)> = (0..dt.segments.len())
+        .filter_map(|si| {
+            let v = seg_verdict(dt, &proto_tc, si, &raw_preds);
+            (v != SegVerdict::Skip).then_some((si, v))
+        })
+        .collect();
+
+    let span = (hi_i - lo_i + 1) as usize;
+    let nagg = agg_defs.len();
+    if active_segs.is_empty() {
+        let mut decoded = Vec::with_capacity(outs.len());
+        for (oi, out_spec) in outs.iter().enumerate() {
+            let col = match out_spec {
+                OutCol::Group(_) => Col::Int(Ints::I64(Vec::new()), Vec::new()),
+                OutCol::Agg(ai) => {
+                    let (_, kind, _, is_int) = agg_defs[*ai];
+                    if matches!(kind, AggKind::CountStar | AggKind::Count)
+                        || (kind == AggKind::Sum && is_int)
+                    {
+                        Col::Int(Ints::I64(Vec::new()), Vec::new())
+                    } else {
+                        Col::Float(Vec::new(), Vec::new())
+                    }
+                }
+            };
+            decoded.push((final_names[oi].clone(), col));
+        }
+        let mut tc = TableColumns::empty_with_len(0, final_names);
+        tc.insert_decoded_columns(0, decoded);
+        return Some(tc);
+    }
+
+    let max_workers = if span > 16_384 { 4 } else { 8 };
+    let n_workers = rayon::current_num_threads()
+        .min(max_workers)
+        .min(active_segs.len())
+        .max(1);
+    let chunk_len = active_segs.len().div_ceil(n_workers).max(1);
+
+    // Ultra-compact 24-byte slot fast path for single float `SUM(...)` views (e.g. `TPC-H Q15` `revenue0`
+    // over `100,000` `l_suppkey`s: `4 × 2.4 MB = 9.6 MB` total instead of `229 × 17.6 MB = 4.03 GB`!).
+    if nagg == 1 && matches!(agg_defs[0], (_, AggKind::Sum, 0, false)) {
+        #[derive(Clone, Copy, Default)]
+        struct SingleFloatSumSlot {
+            sum: f64,
+            comp: f64,
+            cnt: u32,
+            seen: bool,
+        }
+        let any_err = std::sync::atomic::AtomicBool::new(false);
+        let worker_vecs: Vec<Vec<SingleFloatSumSlot>> = active_segs
+            .par_chunks(chunk_len)
+            .map(|seg_chunk| {
+                let mut slots: Vec<SingleFloatSumSlot> = Vec::new();
+                for &(si, verdict) in seg_chunk {
+                    if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    let seg_len = dt.segments[si].len as usize;
+                    let empty_tc = || TableColumns {
+                        len: seg_len,
+                        col_order: Vec::new(),
+                        cols: HashMap::new(),
+                        text_index: HashMap::new(),
+                        zones: HashMap::new(),
+                    };
+                    let where_loaded: Option<(TableColumns, Option<Vec<u32>>)> = (|| {
+                        if verdict == SegVerdict::AllMatch || raw_preds.is_empty() {
+                            if where_needed_later_vec.is_empty() {
+                                return Some((empty_tc(), None));
+                            }
+                            let tc = dt
+                                .load_segment_columns(si, &where_needed_later_vec)
+                                .ok()?;
+                            return Some((tc, None));
+                        }
+                        if raw_text_cmp_only_cols.is_empty() {
+                            let seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                            let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+                            return Some((seg_tc, sel));
+                        }
+                        let (seg_tc, mut cur_sel) = if non_raw_where_cols.is_empty() {
+                            (empty_tc(), None)
+                        } else {
+                            let tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
+                            let s = eval_segment_where(&tc, &non_raw_preds)?;
+                            if let Some(ref v) = s
+                                && v.is_empty()
+                            {
+                                return Some((tc, s));
+                            }
+                            (tc, s)
+                        };
+                        for &tcol in &raw_text_cmp_only_cols {
+                            let Some(ts) = dt.read_raw_text_slice(si, tcol).ok()? else {
+                                let fallback_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                                let sel = eval_segment_where(&fallback_tc, &raw_preds)?;
+                                return Some((fallback_tc, sel));
+                            };
+                            if ts.dict_len == 0 {
+                                return Some((seg_tc, Some(Vec::new())));
+                            }
+                            let mut ok = vec![true; ts.dict_len];
+                            for p in &raw_preds {
+                                if let Pred::Cmp {
+                                    col,
+                                    op,
+                                    lit: Lit::S(lit_s),
+                                } = p
+                                    && *col == tcol
+                                {
+                                    let lb = lit_s.as_bytes();
+                                    for (di, slot) in ok.iter_mut().enumerate() {
+                                        if *slot {
+                                            let db = ts.dict_bytes(di);
+                                            *slot = match op {
+                                                Operator::Eq => db == lb,
+                                                Operator::Ne => db != lb,
+                                                Operator::Lt => db < lb,
+                                                Operator::Le => db <= lb,
+                                                Operator::Gt => db > lb,
+                                                Operator::Ge => db >= lb,
+                                                _ => false,
+                                            };
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok.iter().any(|&b| b) {
+                                return Some((seg_tc, Some(Vec::new())));
+                            }
+                            let no_nulls = dt
+                                .col_index
+                                .get(tcol)
+                                .is_some_and(|&ci| dt.segments[si].cols[ci].null_count == 0);
+                            if no_nulls && ok.iter().all(|&b| b) {
+                                continue;
+                            }
+                            let codes_raw = &ts.raw[ts.codes_off..];
+                            let code_ok = |ri: usize| -> bool {
+                                match ts.code_width {
+                                    1 => {
+                                        let b = codes_raw[ri];
+                                        b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
+                                    }
+                                    2 => {
+                                        let u = u16::from_le_bytes([
+                                            codes_raw[ri * 2],
+                                            codes_raw[ri * 2 + 1],
+                                        ]);
+                                        u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
+                                    }
+                                    4 => {
+                                        let base = ri * 4;
+                                        let u = u32::from_le_bytes([
+                                            codes_raw[base],
+                                            codes_raw[base + 1],
+                                            codes_raw[base + 2],
+                                            codes_raw[base + 3],
+                                        ]);
+                                        u != NULL_CODE && (u as usize) < ok.len() && ok[u as usize]
+                                    }
+                                    _ => false,
+                                }
+                            };
+                            cur_sel = match cur_sel {
+                                Some(prev) => {
+                                    let mut next = Vec::with_capacity(prev.len());
+                                    for r in prev {
+                                        if code_ok(r as usize) {
+                                            next.push(r);
+                                        }
+                                    }
+                                    if next.is_empty() {
+                                        return Some((seg_tc, Some(next)));
+                                    }
+                                    Some(next)
+                                }
+                                None => {
+                                    let mut next = Vec::new();
+                                    for ri in 0..ts.seg_len {
+                                        if code_ok(ri) {
+                                            next.push(ri as u32);
+                                        }
+                                    }
+                                    if next.is_empty() {
+                                        return Some((seg_tc, Some(next)));
+                                    }
+                                    Some(next)
+                                }
+                            };
+                        }
+                        Some((seg_tc, cur_sel))
+                    })();
+
+                    let Some((mut seg_tc, sel)) = where_loaded else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    if let Some(ref v) = sel
+                        && v.is_empty()
+                    {
+                        continue;
+                    }
+                    if !rest_cols.is_empty()
+                        && dt
+                            .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                            .is_err()
+                    {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let Some(Col::Int(k_ints, k_nulls)) = seg_tc.cols.get(kcol_name) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    if !k_nulls.is_empty() {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
+                    let Some((_, Some(vc), _, _)) = parse_agg_expr(&seg_tc, agg_defs[0].0) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    };
+                    if slots.is_empty() {
+                        slots.resize(span, SingleFloatSumSlot::default());
+                    }
+                    match &sel {
+                        None => {
+                            for ri in 0..seg_tc.len {
+                                let idx = (k_ints.at(ri) - lo_i) as usize;
+                                let entry = &mut slots[idx];
+                                entry.seen = true;
+                                if let Some(x) = vc.float_at(ri) {
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, x);
+                                }
+                            }
+                        }
+                        Some(rows) => {
+                            for &r in rows {
+                                let ri = r as usize;
+                                let idx = (k_ints.at(ri) - lo_i) as usize;
+                                let entry = &mut slots[idx];
+                                entry.seen = true;
+                                if let Some(x) = vc.float_at(ri) {
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, x);
+                                }
+                            }
+                        }
+                    }
+                }
+                slots
+            })
+            .collect();
+
+        if !any_err.load(std::sync::atomic::Ordering::Relaxed) {
+            let mut merged: Vec<SingleFloatSumSlot> = Vec::new();
+            for ws in worker_vecs {
+                if ws.is_empty() {
+                    continue;
+                }
+                if merged.is_empty() {
+                    merged = ws;
+                    continue;
+                }
+                for (idx, src) in ws.into_iter().enumerate() {
+                    if !src.seen {
+                        continue;
+                    }
+                    let dst = &mut merged[idx];
+                    dst.seen = true;
+                    dst.cnt += src.cnt;
+                    if src.sum != 0.0 || src.comp != 0.0 {
+                        neumaier(&mut dst.sum, &mut dst.comp, src.sum);
+                        neumaier(&mut dst.sum, &mut dst.comp, src.comp);
+                    }
+                }
+            }
+            let n_out = merged.iter().filter(|s| s.seen).count();
+            let mut grp_keys = Vec::with_capacity(n_out);
+            let mut flt_vec = Vec::with_capacity(n_out);
+            let mut flt_nulls: Vec<bool> = Vec::new();
+            let mut any_null = false;
+            for (idx, s) in merged.into_iter().enumerate() {
+                if !s.seen {
+                    continue;
+                }
+                grp_keys.push(lo_i + idx as i64);
+                if s.cnt == 0 {
+                    if !any_null {
+                        flt_nulls.resize(flt_vec.len(), false);
+                        any_null = true;
+                    }
+                    flt_vec.push(0.0);
+                    flt_nulls.push(true);
+                } else {
+                    flt_vec.push(s.sum + s.comp);
+                    if any_null {
+                        flt_nulls.push(false);
+                    }
+                }
+            }
+            let mut decoded: Vec<(String, Col)> = Vec::with_capacity(outs.len());
+            for (oi, out_spec) in outs.iter().enumerate() {
+                let col = match out_spec {
+                    OutCol::Group(_) => Col::Int(Ints::I64(std::mem::take(&mut grp_keys)), Vec::new()),
+                    OutCol::Agg(_) => Col::Float(
+                        std::mem::take(&mut flt_vec),
+                        std::mem::take(&mut flt_nulls),
+                    ),
+                };
+                decoded.push((final_names[oi].clone(), col));
+            }
+            let mut tc = TableColumns::empty_with_len(n_out, final_names);
+            tc.insert_decoded_columns(n_out, decoded);
+            return Some(tc);
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct DirectViewSlot {
+        seen: bool,
+        cnt: u64,
+        fsum: [f64; 4],
+        fcomp: [f64; 4],
+        isum: [i128; 4],
+        acnt: [u64; 4],
+    }
+
+    let any_err = std::sync::atomic::AtomicBool::new(false);
+    let worker_vecs: Vec<Vec<DirectViewSlot>> = active_segs
+        .par_chunks(chunk_len)
+        .map(|seg_chunk| {
+            let mut slots: Vec<DirectViewSlot> = Vec::new();
+            for &(si, verdict) in seg_chunk {
+                if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let seg_len = dt.segments[si].len as usize;
+                let empty_tc = || TableColumns {
+                    len: seg_len,
+                    col_order: Vec::new(),
+                    cols: HashMap::new(),
+                    text_index: HashMap::new(),
+                    zones: HashMap::new(),
+                };
+                let where_loaded: Option<(TableColumns, Option<Vec<u32>>)> = (|| {
+                    if verdict == SegVerdict::AllMatch || raw_preds.is_empty() {
+                        if where_needed_later_vec.is_empty() {
+                            return Some((empty_tc(), None));
+                        }
+                        let tc = dt
+                            .load_segment_columns(si, &where_needed_later_vec)
+                            .ok()?;
+                        return Some((tc, None));
+                    }
+                    if raw_text_cmp_only_cols.is_empty() {
+                        let seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                        let sel = eval_segment_where(&seg_tc, &raw_preds)?;
+                        return Some((seg_tc, sel));
+                    }
+                    let (seg_tc, mut cur_sel) = if non_raw_where_cols.is_empty() {
+                        (empty_tc(), None)
+                    } else {
+                        let tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
+                        let s = eval_segment_where(&tc, &non_raw_preds)?;
+                        if let Some(ref v) = s
+                            && v.is_empty()
+                        {
+                            return Some((tc, s));
+                        }
+                        (tc, s)
+                    };
+                    for &tcol in &raw_text_cmp_only_cols {
+                        let Some(ts) = dt.read_raw_text_slice(si, tcol).ok()? else {
+                            let fallback_tc = dt.load_segment_columns(si, &where_cols).ok()?;
+                            let sel = eval_segment_where(&fallback_tc, &raw_preds)?;
+                            return Some((fallback_tc, sel));
+                        };
+                        if ts.dict_len == 0 {
+                            return Some((seg_tc, Some(Vec::new())));
+                        }
+                        let mut ok = vec![true; ts.dict_len];
+                        for p in &raw_preds {
+                            if let Pred::Cmp {
+                                col,
+                                op,
+                                lit: Lit::S(lit_s),
+                            } = p
+                                && *col == tcol
+                            {
+                                let lb = lit_s.as_bytes();
+                                for (di, slot) in ok.iter_mut().enumerate() {
+                                    if *slot {
+                                        let db = ts.dict_bytes(di);
+                                        *slot = match op {
+                                            Operator::Eq => db == lb,
+                                            Operator::Ne => db != lb,
+                                            Operator::Lt => db < lb,
+                                            Operator::Le => db <= lb,
+                                            Operator::Gt => db > lb,
+                                            Operator::Ge => db >= lb,
+                                            _ => false,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                        if !ok.iter().any(|&b| b) {
+                            return Some((seg_tc, Some(Vec::new())));
+                        }
+                        let no_nulls = dt
+                            .col_index
+                            .get(tcol)
+                            .is_some_and(|&ci| dt.segments[si].cols[ci].null_count == 0);
+                        if no_nulls && ok.iter().all(|&b| b) {
+                            continue;
+                        }
+                        let codes_raw = &ts.raw[ts.codes_off..];
+                        let code_ok = |ri: usize| -> bool {
+                            match ts.code_width {
+                                1 => {
+                                    let b = codes_raw[ri];
+                                    b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
+                                }
+                                2 => {
+                                    let u = u16::from_le_bytes([
+                                        codes_raw[ri * 2],
+                                        codes_raw[ri * 2 + 1],
+                                    ]);
+                                    u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
+                                }
+                                4 => {
+                                    let base = ri * 4;
+                                    let u = u32::from_le_bytes([
+                                        codes_raw[base],
+                                        codes_raw[base + 1],
+                                        codes_raw[base + 2],
+                                        codes_raw[base + 3],
+                                    ]);
+                                    u != NULL_CODE && (u as usize) < ok.len() && ok[u as usize]
+                                }
+                                _ => false,
+                            }
+                        };
+                        cur_sel = match cur_sel {
+                            Some(prev) => {
+                                let mut next = Vec::with_capacity(prev.len());
+                                for r in prev {
+                                    if code_ok(r as usize) {
+                                        next.push(r);
+                                    }
+                                }
+                                if next.is_empty() {
+                                    return Some((seg_tc, Some(next)));
+                                }
+                                Some(next)
+                            }
+                            None => {
+                                let mut next = Vec::new();
+                                for ri in 0..ts.seg_len {
+                                    if code_ok(ri) {
+                                        next.push(ri as u32);
+                                    }
+                                }
+                                if next.is_empty() {
+                                    return Some((seg_tc, Some(next)));
+                                }
+                                Some(next)
+                            }
+                        };
+                    }
+                    Some((seg_tc, cur_sel))
+                })();
+
+                let Some((mut seg_tc, sel)) = where_loaded else {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                };
+                if let Some(ref v) = sel
+                    && v.is_empty()
+                {
+                    continue;
+                }
+                if !rest_cols.is_empty()
+                    && dt
+                        .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                        .is_err()
+                {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                let Some(Col::Int(k_ints, k_nulls)) = seg_tc.cols.get(kcol_name) else {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                };
+                if !k_nulls.is_empty() {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                }
+                let Some(seg_aggs): Option<Vec<(AggKind, Option<VCol>, bool)>> = agg_defs
+                    .iter()
+                    .map(|(ae, _, _, is_int)| {
+                        let (k, vc, _, _) = parse_agg_expr(&seg_tc, ae)?;
+                        Some((k, vc, *is_int))
+                    })
+                    .collect()
+                else {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    break;
+                };
+                if slots.is_empty() {
+                    slots.resize(span, DirectViewSlot::default());
+                }
+                let mut visit = |ri: usize| {
+                    let idx = (k_ints.at(ri) - lo_i) as usize;
+                    let entry = &mut slots[idx];
+                    entry.seen = true;
+                    entry.cnt += 1;
+                    for (j, &(kind, ref vc_opt, is_int)) in seg_aggs.iter().enumerate() {
+                        match (kind, vc_opt.as_ref()) {
+                            (AggKind::CountStar, _) => entry.acnt[j] += 1,
+                            (AggKind::Count, Some(vc)) => {
+                                if !vc.is_null_at(ri) {
+                                    entry.acnt[j] += 1;
+                                }
+                            }
+                            (AggKind::Sum | AggKind::Avg, Some(vc)) if is_int => {
+                                if let Some(x) = vc.int_at(ri) {
+                                    entry.acnt[j] += 1;
+                                    entry.isum[j] += x as i128;
+                                }
+                            }
+                            (AggKind::Sum | AggKind::Avg, Some(vc)) => {
+                                if let Some(x) = vc.float_at(ri) {
+                                    entry.acnt[j] += 1;
+                                    neumaier(&mut entry.fsum[j], &mut entry.fcomp[j], x);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                match &sel {
+                    None => {
+                        for ri in 0..seg_tc.len {
+                            visit(ri);
+                        }
+                    }
+                    Some(rows) => {
+                        for &r in rows {
+                            visit(r as usize);
+                        }
+                    }
+                }
+            }
+            slots
+        })
+        .collect();
+
+    if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+
+    let mut merged: Vec<DirectViewSlot> = Vec::new();
+    for ws in worker_vecs {
+        if ws.is_empty() {
+            continue;
+        }
+        if merged.is_empty() {
+            merged = ws;
+            continue;
+        }
+        for (idx, src) in ws.into_iter().enumerate() {
+            if !src.seen {
+                continue;
+            }
+            let dst = &mut merged[idx];
+            dst.seen = true;
+            dst.cnt += src.cnt;
+            for j in 0..nagg {
+                dst.acnt[j] += src.acnt[j];
+                dst.isum[j] += src.isum[j];
+                if src.fsum[j] != 0.0 || src.fcomp[j] != 0.0 {
+                    neumaier(&mut dst.fsum[j], &mut dst.fcomp[j], src.fsum[j]);
+                    neumaier(&mut dst.fsum[j], &mut dst.fcomp[j], src.fcomp[j]);
+                }
+            }
+        }
+    }
+
+    let n_out = merged.iter().filter(|s| s.seen).count();
+    let mut grp_keys = Vec::with_capacity(n_out);
+    let mut agg_int_vecs: Vec<Vec<i64>> = (0..nagg).map(|_| Vec::new()).collect();
+    let mut agg_int_nulls: Vec<Vec<bool>> = (0..nagg).map(|_| Vec::new()).collect();
+    let mut agg_int_any_null = [false; 4];
+    let mut agg_flt_vecs: Vec<Vec<f64>> = (0..nagg).map(|_| Vec::new()).collect();
+    let mut agg_flt_nulls: Vec<Vec<bool>> = (0..nagg).map(|_| Vec::new()).collect();
+    let mut agg_flt_any_null = [false; 4];
+    let mut agg_is_int_col = [false; 4];
+    for j in 0..nagg {
+        let (_, kind, _, is_int) = agg_defs[j];
+        if matches!(kind, AggKind::CountStar | AggKind::Count) || (kind == AggKind::Sum && is_int) {
+            agg_is_int_col[j] = true;
+            agg_int_vecs[j].reserve(n_out);
+        } else {
+            agg_flt_vecs[j].reserve(n_out);
+        }
+    }
+
+    for (idx, slot) in merged.iter().enumerate() {
+        if !slot.seen {
+            continue;
+        }
+        grp_keys.push(lo_i + idx as i64);
+        for j in 0..nagg {
+            let (_, kind, const_add, is_int) = agg_defs[j];
+            match kind {
+                AggKind::CountStar => agg_int_vecs[j].push(slot.cnt as i64),
+                AggKind::Count => agg_int_vecs[j].push(slot.acnt[j] as i64),
+                AggKind::Sum if is_int => {
+                    if slot.acnt[j] == 0 {
+                        if !agg_int_any_null[j] {
+                            agg_int_nulls[j].resize(agg_int_vecs[j].len(), false);
+                            agg_int_any_null[j] = true;
+                        }
+                        agg_int_vecs[j].push(0);
+                        agg_int_nulls[j].push(true);
+                    } else {
+                        let sum = slot.isum[j] + (const_add as i128) * (slot.acnt[j] as i128);
+                        let Ok(iv) = i64::try_from(sum) else {
+                            return None;
+                        };
+                        agg_int_vecs[j].push(iv);
+                        if agg_int_any_null[j] {
+                            agg_int_nulls[j].push(false);
+                        }
+                    }
+                }
+                AggKind::Sum => {
+                    if slot.acnt[j] == 0 {
+                        if !agg_flt_any_null[j] {
+                            agg_flt_nulls[j].resize(agg_flt_vecs[j].len(), false);
+                            agg_flt_any_null[j] = true;
+                        }
+                        agg_flt_vecs[j].push(0.0);
+                        agg_flt_nulls[j].push(true);
+                    } else {
+                        let f = (slot.fsum[j] + slot.fcomp[j])
+                            + (const_add as f64) * (slot.acnt[j] as f64);
+                        agg_flt_vecs[j].push(f);
+                        if agg_flt_any_null[j] {
+                            agg_flt_nulls[j].push(false);
+                        }
+                    }
+                }
+                AggKind::Avg => {
+                    if slot.acnt[j] == 0 {
+                        if !agg_flt_any_null[j] {
+                            agg_flt_nulls[j].resize(agg_flt_vecs[j].len(), false);
+                            agg_flt_any_null[j] = true;
+                        }
+                        agg_flt_vecs[j].push(0.0);
+                        agg_flt_nulls[j].push(true);
+                    } else {
+                        let base = if is_int {
+                            (slot.isum[j] as f64) / (slot.acnt[j] as f64)
+                        } else {
+                            (slot.fsum[j] + slot.fcomp[j]) / (slot.acnt[j] as f64)
+                        };
+                        agg_flt_vecs[j].push(base + (const_add as f64));
+                        if agg_flt_any_null[j] {
+                            agg_flt_nulls[j].push(false);
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    let mut decoded: Vec<(String, Col)> = Vec::with_capacity(outs.len());
+    for (oi, out_spec) in outs.iter().enumerate() {
+        let col = match out_spec {
+            OutCol::Group(_) => Col::Int(Ints::I64(grp_keys.clone()), Vec::new()),
+            OutCol::Agg(ai) => {
+                if agg_is_int_col[*ai] {
+                    Col::Int(
+                        Ints::I64(agg_int_vecs[*ai].clone()),
+                        agg_int_nulls[*ai].clone(),
+                    )
+                } else {
+                    Col::Float(agg_flt_vecs[*ai].clone(), agg_flt_nulls[*ai].clone())
+                }
+            }
+        };
+        decoded.push((final_names[oi].clone(), col));
+    }
+    let mut tc = TableColumns::empty_with_len(n_out, final_names);
+    tc.insert_decoded_columns(n_out, decoded);
+    Some(tc)
 }
 
 #[cfg(test)]

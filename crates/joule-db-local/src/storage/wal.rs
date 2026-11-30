@@ -447,21 +447,12 @@ impl GroupSync {
         self.committed.load(Ordering::Acquire)
     }
 
-    fn wake_waiters(&self, done_lsn: u64, is_failed: bool) {
-        let mut to_wake = Vec::new();
-        {
+    fn wake_all_waiters(&self) {
+        let to_wake: Vec<(u64, std::task::Waker)> = {
             let mut ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
-            let mut i = 0;
-            while i < ws.len() {
-                if is_failed || ws[i].0 <= done_lsn {
-                    let (_, w) = ws.swap_remove(i);
-                    to_wake.push(w);
-                } else {
-                    i += 1;
-                }
-            }
-        }
-        for w in to_wake {
+            std::mem::take(&mut *ws)
+        };
+        for (_, w) in to_wake {
             w.wake();
         }
     }
@@ -471,61 +462,60 @@ impl GroupSync {
         mut synced: std::sync::MutexGuard<'_, u64>,
         min_lsn: u64,
     ) -> Result<(), StorageError> {
-        loop {
-            if self.failed.load(Ordering::Acquire) {
-                self.wake_waiters(0, true);
-                return Err(StorageError::Backend("WAL fsync failed earlier".into()));
-            }
-            let max_waiter = {
-                let ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
-                ws.iter().map(|&(l, _)| l).max().unwrap_or(0)
-            };
-            let needed = min_lsn.max(max_waiter);
-            if *synced >= needed {
-                let all_satisfied = {
-                    let ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
-                    ws.iter().all(|&(l, _)| l <= *synced)
-                };
-                if all_satisfied {
-                    self.wake_waiters(*synced, false);
-                    return Ok(());
-                }
-                continue;
-            }
-            // Flush buffered WAL frames for the entire waiting wave in one `write()` syscall
-            // and drop `WalManager` mutex BEFORE `sync_file` so new txns append concurrently!
-            let target = if let Some(ref wf) = self.wal_flusher {
-                let mut wg = wf.lock().unwrap_or_else(|p| p.into_inner());
-                if let Err(e) = wg.flush_buffer() {
-                    drop(wg);
-                    self.failed.store(true, Ordering::Release);
-                    self.wake_waiters(0, true);
-                    return Err(e);
-                }
-                let t = self.committed.load(Ordering::Acquire).max(needed);
+        if self.failed.load(Ordering::Acquire) {
+            drop(synced);
+            self.wake_all_waiters();
+            return Err(StorageError::Backend("WAL fsync failed earlier".into()));
+        }
+        if *synced >= min_lsn {
+            drop(synced);
+            self.wake_all_waiters();
+            return Ok(());
+        }
+        let max_waiter = {
+            let ws = self.async_waiters.lock().unwrap_or_else(|p| p.into_inner());
+            ws.iter().map(|&(l, _)| l).max().unwrap_or(0)
+        };
+        let needed = min_lsn.max(max_waiter);
+        // Flush buffered WAL frames for the entire waiting wave in one `write()` syscall
+        // and drop `WalManager` mutex BEFORE `sync_file` so new txns append concurrently!
+        let target = if let Some(ref wf) = self.wal_flusher {
+            let mut wg = wf.lock().unwrap_or_else(|p| p.into_inner());
+            if let Err(e) = wg.flush_buffer() {
                 drop(wg);
-                t
-            } else {
-                self.committed.load(Ordering::Acquire).max(needed)
-            };
-            let r = sync_file(&self.file);
-            let r = if self.inject.swap(false, Ordering::AcqRel) {
-                Err(std::io::Error::other("injected fsync failure"))
-            } else {
-                r
-            };
-            self.fsyncs.fetch_add(1, Ordering::Relaxed);
-            match r {
-                Ok(()) => {
-                    *synced = target;
-                    self.synced_atomic.store(target, Ordering::Release);
-                    self.wake_waiters(target, false);
-                }
-                Err(e) => {
-                    self.failed.store(true, Ordering::Release);
-                    self.wake_waiters(0, true);
-                    return Err(StorageError::Backend(format!("WAL fsync error: {e}")));
-                }
+                self.failed.store(true, Ordering::Release);
+                drop(synced);
+                self.wake_all_waiters();
+                return Err(e);
+            }
+            let t = self.committed.load(Ordering::Acquire).max(needed);
+            drop(wg);
+            t
+        } else {
+            self.committed.load(Ordering::Acquire).max(needed)
+        };
+        let r = sync_file(&self.file);
+        let r = if self.inject.swap(false, Ordering::AcqRel) {
+            Err(std::io::Error::other("injected fsync failure"))
+        } else {
+            r
+        };
+        self.fsyncs.fetch_add(1, Ordering::Relaxed);
+        match r {
+            Ok(()) => {
+                *synced = target;
+                self.synced_atomic.store(target, Ordering::Release);
+                // Drop `synced` BEFORE waking waiters so the first follower whose `lsn > target`
+                // claims `try_claim_leader()` immediately while this wave's leader returns at once!
+                drop(synced);
+                self.wake_all_waiters();
+                Ok(())
+            }
+            Err(e) => {
+                self.failed.store(true, Ordering::Release);
+                drop(synced);
+                self.wake_all_waiters();
+                Err(StorageError::Backend(format!("WAL fsync error: {e}")))
             }
         }
     }

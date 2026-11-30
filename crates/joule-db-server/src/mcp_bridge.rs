@@ -799,6 +799,8 @@ impl DatabaseToolHandler {
             "world.resume_snapshot" => self.handle_world_resume_snapshot(&request),
             "world.diff_snapshots" => self.handle_world_diff_snapshots(&request),
             "world.verify_snapshot" => self.handle_world_verify_snapshot(&request),
+            "world.fanout_snapshot" => self.handle_world_fanout_snapshot(&request),
+            "world.prune_snapshots" => self.handle_world_prune_snapshots(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2027,6 +2029,69 @@ impl DatabaseToolHandler {
         }
         if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
             sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_fanout_snapshot(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(snapshot_id) = request
+            .arguments
+            .get("snapshot_id")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: snapshot_id");
+        };
+        let mut sql = format!(
+            "WORLD FANOUT SNAPSHOT '{}'",
+            snapshot_id.replace('\'', "''")
+        );
+        if let Some(cnt) = request.arguments.get("count").and_then(|v| v.as_u64()) {
+            sql.push_str(&format!(" COUNT {cnt}"));
+        }
+        if let Some(bw) = request.arguments.get("base_world").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" FROM '{}'", bw.replace('\'', "''")));
+        }
+        if let Some(pfx) = request
+            .arguments
+            .get("branch_prefix")
+            .and_then(|v| v.as_str())
+        {
+            sql.push_str(&format!(" PREFIX '{}'", pfx.replace('\'', "''")));
+        }
+        if let Some(ep) = request.arguments.get("entrypoint").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" ENTRYPOINT '{}'", ep.replace('\'', "''")));
+        }
+        if let Some(ba) = request.arguments.get("branch_args") {
+            sql.push_str(&format!(
+                " ARGS_JSON '{}'",
+                ba.to_string().replace('\'', "''")
+            ));
+        }
+        if let Some(tgt) = request.arguments.get("merge_into").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" MERGE INTO '{}'", tgt.replace('\'', "''")));
+        }
+        if request
+            .arguments
+            .get("cleanup_branches")
+            .and_then(|v| v.as_bool())
+            == Some(false)
+        {
+            sql.push_str(" KEEP BRANCHES");
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_prune_snapshots(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let mut sql = "WORLD PRUNE SNAPSHOTS".to_string();
+        if let Some(w) = request.arguments.get("world").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" FOR '{}'", w.replace('\'', "''")));
+        }
+        if let Some(keep) = request
+            .arguments
+            .get("keep_latest")
+            .and_then(|v| v.as_u64())
+        {
+            sql.push_str(&format!(" KEEP {keep}"));
         }
         self.query_sql(&request.id, sql)
     }

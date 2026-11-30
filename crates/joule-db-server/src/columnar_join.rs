@@ -1113,6 +1113,12 @@ fn exec_query_to_table_columns(
         && !expr_opt_has_subquery(query.having.as_ref())
     {
         if let Some(rel) = load_rel(tbl, amorphic, cte_rels) {
+            if let ColRel::Disk(dt) = &rel
+                && let Some(tc) =
+                    crate::columnar_exec::execute_segmented_to_table_columns(query, rename_cols, dt)
+            {
+                return Some(tc);
+            }
             let res_opt = match &rel {
                 ColRel::Disk(dt) => crate::columnar_exec::execute_segmented(query, dt),
                 ColRel::Mem(tc) => crate::columnar_exec::execute(query, tc),
@@ -2741,7 +2747,7 @@ impl BuiltBranch {
         let mut proved_duplicate = false;
         if n > 0
             && (0..=128_000_000).contains(&span)
-            && (span as usize) <= n.saturating_mul(12).max(4096)
+            && (span as usize) <= n.saturating_mul(6).max(4096)
         {
             let mut slots = vec![u32::MAX; (span as usize) + 1];
             let mut all_unique = true;
@@ -8461,7 +8467,7 @@ fn exec_bushy_plan(
                         set,
                         negated: false,
                         ..
-                    } => set.estimated_len().saturating_mul(4) <= probe_total.max(1),
+                    } => set.estimated_len().saturating_mul(32) <= probe_total.max(1),
                     _ => false,
                 });
                 if probe_is_selective
@@ -10081,6 +10087,509 @@ fn exec_bushy_plan(
                         }
                     }
                     full_post_res_slots_vec.sort_unstable();
+                }
+
+                // Small-Domain L1/L2 Flat-Array Join `GROUP BY` (`Q04`, `Q05`, `Q07`, `Q08`, `Q09`, `Q12`):
+                // Pre-evaluates branch dictionary/year expressions ONCE (`~2,400` dates instead of `60M` rows!)
+                // and indexes directly into a flat `[CompactNumAgg; 4]` array (`0` `FxMap` probes, `0` string hashes!).
+                if all_branches_unique
+                    && !compiled_groups.is_empty()
+                    && compiled_groups.len() <= 4
+                    && !agg_specs.is_empty()
+                    && agg_specs.len() <= 4
+                    && agg_specs.iter().all(|s| {
+                        matches!(
+                            s.op,
+                            AggOp::CountStar | AggOp::Count | AggOp::Sum | AggOp::Avg
+                        )
+                    })
+                {
+                    enum SmallJoinAxis<'b> {
+                        BranchTextDict {
+                            bi: usize,
+                            codes: &'b [u32],
+                            null_bucket: usize,
+                            domain: Vec<OwnedVal>,
+                        },
+                        BranchDictMapped {
+                            bi: usize,
+                            codes: &'b [u32],
+                            code_to_bucket: Vec<u16>,
+                            null_bucket: usize,
+                            domain: Vec<OwnedVal>,
+                        },
+                        ProbeExtractYear {
+                            pci: usize,
+                            domain: Vec<OwnedVal>,
+                        },
+                        ProbeSmallText {
+                            pci: usize,
+                            val_to_bucket: FxMap<Arc<str>, u16>,
+                            null_bucket: usize,
+                            domain: Vec<OwnedVal>,
+                        },
+                    }
+                    impl SmallJoinAxis<'_> {
+                        #[inline]
+                        fn radix(&self) -> usize {
+                            match self {
+                                Self::BranchTextDict { domain, .. }
+                                | Self::BranchDictMapped { domain, .. }
+                                | Self::ProbeExtractYear { domain, .. }
+                                | Self::ProbeSmallText { domain, .. } => domain.len(),
+                            }
+                        }
+                        #[inline]
+                        fn domain_val(&self, idx: usize) -> OwnedVal {
+                            match self {
+                                Self::BranchTextDict { domain, .. }
+                                | Self::BranchDictMapped { domain, .. }
+                                | Self::ProbeExtractYear { domain, .. }
+                                | Self::ProbeSmallText { domain, .. } => domain[idx].clone(),
+                            }
+                        }
+                    }
+
+                    let mut axes: Vec<SmallJoinAxis<'_>> = Vec::with_capacity(compiled_groups.len());
+                    let mut total_buckets = 1usize;
+                    let mut axes_ok = true;
+                    for ge in &compiled_groups {
+                        let axis_opt: Option<SmallJoinAxis<'_>> = match ge {
+                            JoinExpr::Slot(s) => match slot_srcs[*s] {
+                                SlotSource::Branch(bi, ci) => match &branches[bi].cols[ci].data {
+                                    Col::Text(codes, dict) if dict.len() <= 250 => {
+                                        let mut dom: Vec<OwnedVal> =
+                                            dict.iter().cloned().map(OwnedVal::Str).collect();
+                                        let nb = dom.len();
+                                        dom.push(OwnedVal::Null);
+                                        Some(SmallJoinAxis::BranchTextDict {
+                                            bi,
+                                            codes: codes.as_slice(),
+                                            null_bucket: nb,
+                                            domain: dom,
+                                        })
+                                    }
+                                    _ => None,
+                                },
+                                SlotSource::Probe(pci) if n_probe_segs > 0 => {
+                                    let pcol_ref = [probe_col_vec[pci].as_str()];
+                                    rels[probe_ri].rel.load_segment(0, &pcol_ref).and_then(|seg0| {
+                                        let Col::Text(_, dict0) =
+                                            seg0.tc().cols.get(&probe_col_vec[pci])?
+                                        else {
+                                            return None;
+                                        };
+                                        if dict0.is_empty() || dict0.len() > 64 {
+                                            return None;
+                                        }
+                                        let mut vmap: FxMap<Arc<str>, u16> = FxMap::default();
+                                        let mut dom: Vec<OwnedVal> =
+                                            Vec::with_capacity(dict0.len() + 1);
+                                        for s_arc in dict0 {
+                                            if !vmap.contains_key(s_arc) {
+                                                let id = dom.len() as u16;
+                                                vmap.insert(s_arc.clone(), id);
+                                                dom.push(OwnedVal::Str(s_arc.clone()));
+                                            }
+                                        }
+                                        let nb = dom.len();
+                                        dom.push(OwnedVal::Null);
+                                        Some(SmallJoinAxis::ProbeSmallText {
+                                            pci,
+                                            val_to_bucket: vmap,
+                                            null_bucket: nb,
+                                            domain: dom,
+                                        })
+                                    })
+                                }
+                                _ => None,
+                            },
+                            JoinExpr::ExtractYear(inner)
+                                if matches!(
+                                    inner.as_ref(),
+                                    JoinExpr::Slot(s)
+                                        if matches!(slot_srcs[*s], SlotSource::Probe(_))
+                                ) =>
+                            {
+                                let JoinExpr::Slot(s) = inner.as_ref() else {
+                                    unreachable!()
+                                };
+                                let SlotSource::Probe(pci) = slot_srcs[*s] else {
+                                    unreachable!()
+                                };
+                                // Fixed deterministic year domain `1970..=2035` (66 years + Null = 67 buckets)
+                                let mut dom: Vec<OwnedVal> =
+                                    (1970i64..=2035i64).map(OwnedVal::Int).collect();
+                                dom.push(OwnedVal::Null);
+                                Some(SmallJoinAxis::ProbeExtractYear { pci, domain: dom })
+                            }
+                            other => {
+                                let mut gs = HashSet::new();
+                                other.collect_slots(&mut gs);
+                                if gs.len() == 1
+                                    && let Some(&only_s) = gs.iter().next()
+                                    && let SlotSource::Branch(bi, ci) = slot_srcs[only_s]
+                                    && let Col::Text(codes, dict) = &branches[bi].cols[ci].data
+                                    && dict.len() <= 8192
+                                {
+                                    let mut tmp_tup = vec![BVal::Null; n_slots];
+                                    let mut dom: Vec<OwnedVal> = Vec::new();
+                                    let mut key_to_b: FxMap<GKeyElem, u16> = FxMap::default();
+                                    let mut c2b: Vec<u16> = Vec::with_capacity(dict.len());
+                                    for d_str in dict {
+                                        tmp_tup[only_s] = BVal::Str(d_str.as_ref());
+                                        let ev = other.eval(&tmp_tup);
+                                        let gke = GKeyElem::from_bval(ev);
+                                        let bid = if let Some(&id) = key_to_b.get(&gke) {
+                                            id
+                                        } else {
+                                            let id = dom.len() as u16;
+                                            key_to_b.insert(gke.clone(), id);
+                                            dom.push(gke.to_owned_val());
+                                            id
+                                        };
+                                        c2b.push(bid);
+                                    }
+                                    tmp_tup[only_s] = BVal::Null;
+                                    let null_gke = GKeyElem::from_bval(other.eval(&tmp_tup));
+                                    let nb = if let Some(&id) = key_to_b.get(&null_gke) {
+                                        id as usize
+                                    } else {
+                                        let id = dom.len();
+                                        dom.push(null_gke.to_owned_val());
+                                        id
+                                    };
+                                    (dom.len() <= 250).then_some(SmallJoinAxis::BranchDictMapped {
+                                        bi,
+                                        codes: codes.as_slice(),
+                                        code_to_bucket: c2b,
+                                        null_bucket: nb,
+                                        domain: dom,
+                                    })
+                                } else {
+                                    None
+                                }
+                            }
+                        };
+                        let Some(ax) = axis_opt else {
+                            axes_ok = false;
+                            break;
+                        };
+                        total_buckets = total_buckets.saturating_mul(ax.radix());
+                        if total_buckets == 0 || total_buckets > 65_536 {
+                            axes_ok = false;
+                            break;
+                        }
+                        axes.push(ax);
+                    }
+
+                    if axes_ok {
+                        let mut agg_only_slots_vec: Vec<usize> = Vec::new();
+                        {
+                            let mut rset = HashSet::new();
+                            for rj in &compiled_residuals {
+                                rj.collect_slots(&mut rset);
+                            }
+                            let mut aset = HashSet::new();
+                            for sp in &agg_specs {
+                                if let Some(ref je) = sp.arg {
+                                    je.collect_slots(&mut aset);
+                                }
+                            }
+                            for s in aset {
+                                if !rset.contains(&s) {
+                                    agg_only_slots_vec.push(s);
+                                }
+                            }
+                            agg_only_slots_vec.sort_unstable();
+                        }
+
+                        let any_flat_err = std::sync::atomic::AtomicBool::new(false);
+                        type FlatWorkerPart = (Vec<[CompactNumAgg; 4]>, Vec<bool>);
+                        let flat_parts: Vec<FlatWorkerPart> = (0..n_probe_segs)
+                            .into_par_iter()
+                            .fold(
+                                || (Vec::new(), Vec::new()),
+                                |mut wpart: FlatWorkerPart, si| {
+                                    if any_flat_err.load(std::sync::atomic::Ordering::Relaxed) {
+                                        return wpart;
+                                    }
+                                    let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
+                                        si,
+                                        &probe_col_refs,
+                                        &local_filters[probe_ri],
+                                    ) else {
+                                        any_flat_err
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return wpart;
+                                    };
+                                    let Some((seg, sel)) = loaded else {
+                                        return wpart;
+                                    };
+                                    if sel.is_empty() {
+                                        return wpart;
+                                    }
+                                    let tc = seg.tc();
+                                    let pcols: Vec<&Col> = probe_col_vec
+                                        .iter()
+                                        .filter_map(|c| tc.cols.get(c))
+                                        .collect();
+                                    if pcols.len() != probe_col_vec.len() {
+                                        any_flat_err
+                                            .store(true, std::sync::atomic::Ordering::Relaxed);
+                                        return wpart;
+                                    }
+
+                                    // Build per-segment probe code maps (`~250` dates / `<= 64` dict strings -> `< 2 µs`!)
+                                    let mut seg_probe_maps: [Option<(&[u32], Vec<u16>, usize)>; 4] =
+                                        [None, None, None, None];
+                                    for (ai_ax, ax) in axes.iter().enumerate() {
+                                        match ax {
+                                            SmallJoinAxis::ProbeExtractYear { pci, .. } => {
+                                                let Col::Text(codes, dict) = pcols[*pci] else {
+                                                    any_flat_err.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    return wpart;
+                                                };
+                                                let mut map_v = Vec::with_capacity(dict.len());
+                                                for ds in dict {
+                                                    let Some((yr, _, _)) =
+                                                        parse_iso_ymd_fast(ds.as_ref())
+                                                    else {
+                                                        any_flat_err.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                        return wpart;
+                                                    };
+                                                    if !(1970..=2035).contains(&yr) {
+                                                        any_flat_err.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                        return wpart;
+                                                    }
+                                                    map_v.push((yr - 1970) as u16);
+                                                }
+                                                seg_probe_maps[ai_ax] =
+                                                    Some((codes.as_slice(), map_v, 66usize));
+                                            }
+                                            SmallJoinAxis::ProbeSmallText {
+                                                pci,
+                                                val_to_bucket,
+                                                null_bucket,
+                                                ..
+                                            } => {
+                                                let Col::Text(codes, dict) = pcols[*pci] else {
+                                                    any_flat_err.store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    return wpart;
+                                                };
+                                                let mut map_v = Vec::with_capacity(dict.len());
+                                                for ds in dict {
+                                                    let Some(&bid) = val_to_bucket.get(ds) else {
+                                                        any_flat_err.store(
+                                                            true,
+                                                            std::sync::atomic::Ordering::Relaxed,
+                                                        );
+                                                        return wpart;
+                                                    };
+                                                    map_v.push(bid);
+                                                }
+                                                seg_probe_maps[ai_ax] = Some((
+                                                    codes.as_slice(),
+                                                    map_v,
+                                                    *null_bucket,
+                                                ));
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+
+                                    if wpart.0.is_empty() {
+                                        wpart.0.resize(total_buckets, [CompactNumAgg::default(); 4]);
+                                        wpart.1.resize(total_buckets, false);
+                                    }
+                                    let (ref mut b_accs, ref mut b_used) = wpart;
+                                    let mut chosen_b = vec![0usize; branches.len()];
+                                    let mut tuple = vec![BVal::Null; n_slots];
+                                    let flat_aggs = try_compile_join_flat_aggs(
+                                        &agg_specs, &slot_srcs, &pcols, &branches,
+                                    );
+
+                                    'frow: for &r_u32 in &sel {
+                                        let r_idx = r_u32 as usize;
+                                        if !probe_unique_branches_flat(
+                                            r_idx,
+                                            &pcols,
+                                            &branches,
+                                            &branch_probe_key_idxs,
+                                            &mut chosen_b,
+                                        ) {
+                                            continue;
+                                        }
+                                        if !compiled_residuals.is_empty() {
+                                            for &si_slot in &residual_slots_vec {
+                                                tuple[si_slot] = slot_srcs[si_slot]
+                                                    .read_val(r_idx, &pcols, &branches, &chosen_b);
+                                            }
+                                            for res in &compiled_residuals {
+                                                if !matches!(res.eval(&tuple), BVal::Bool(true)) {
+                                                    continue 'frow;
+                                                }
+                                            }
+                                        }
+
+                                        let mut bucket = 0usize;
+                                        for (ai_ax, ax) in axes.iter().enumerate() {
+                                            let coord = match ax {
+                                                SmallJoinAxis::BranchTextDict {
+                                                    bi,
+                                                    codes,
+                                                    null_bucket,
+                                                    ..
+                                                } => {
+                                                    let c = codes[chosen_b[*bi]];
+                                                    if c == NULL_TEXT_CODE {
+                                                        *null_bucket
+                                                    } else {
+                                                        c as usize
+                                                    }
+                                                }
+                                                SmallJoinAxis::BranchDictMapped {
+                                                    bi,
+                                                    codes,
+                                                    code_to_bucket,
+                                                    null_bucket,
+                                                    ..
+                                                } => {
+                                                    let c = codes[chosen_b[*bi]];
+                                                    if c == NULL_TEXT_CODE {
+                                                        *null_bucket
+                                                    } else {
+                                                        code_to_bucket[c as usize] as usize
+                                                    }
+                                                }
+                                                SmallJoinAxis::ProbeExtractYear { .. }
+                                                | SmallJoinAxis::ProbeSmallText { .. } => {
+                                                    let Some((codes, ref map_v, nb)) =
+                                                        seg_probe_maps[ai_ax]
+                                                    else {
+                                                        unreachable!()
+                                                    };
+                                                    let c = codes[r_idx];
+                                                    if c == NULL_TEXT_CODE {
+                                                        nb
+                                                    } else {
+                                                        map_v[c as usize] as usize
+                                                    }
+                                                }
+                                            };
+                                            bucket = bucket * ax.radix() + coord;
+                                        }
+
+                                        b_used[bucket] = true;
+                                        let dst = &mut b_accs[bucket];
+                                        if let Some(ref fplan) = flat_aggs {
+                                            let pf64 = fplan.pf64.as_slice();
+                                            let pi64 = fplan.pi64.as_slice();
+                                            let bf64 = fplan.bf64.as_slice();
+                                            let bi64 = fplan.bi64.as_slice();
+                                            for (ai, p_opt) in fplan.progs.iter().enumerate() {
+                                                dst[ai].cnt += 1;
+                                                if let Some(p) = p_opt {
+                                                    dst[ai].saw_float = true;
+                                                    dst[ai].add_f64(p.eval_join_row(
+                                                        pf64, pi64, bf64, bi64, r_idx, &chosen_b,
+                                                    ));
+                                                }
+                                            }
+                                        } else {
+                                            for &si_slot in &agg_only_slots_vec {
+                                                tuple[si_slot] = slot_srcs[si_slot]
+                                                    .read_val(r_idx, &pcols, &branches, &chosen_b);
+                                            }
+                                            for (ai, spec) in agg_specs.iter().enumerate() {
+                                                let v = spec
+                                                    .arg
+                                                    .as_ref()
+                                                    .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                                                dst[ai].update(spec.op, v);
+                                            }
+                                        }
+                                    }
+                                    wpart
+                                },
+                            )
+                            .collect();
+
+                        if !any_flat_err.load(std::sync::atomic::Ordering::Relaxed) {
+                            let mut merged_accs = vec![[CompactNumAgg::default(); 4]; total_buckets];
+                            let mut merged_used = vec![false; total_buckets];
+                            for (w_accs, w_used) in flat_parts {
+                                if w_accs.is_empty() {
+                                    continue;
+                                }
+                                for b in 0..total_buckets {
+                                    if !w_used[b] {
+                                        continue;
+                                    }
+                                    merged_used[b] = true;
+                                    for ai in 0..agg_specs.len() {
+                                        merged_accs[b][ai].merge(w_accs[b][ai]);
+                                    }
+                                }
+                            }
+                            let mut out_owned: Vec<Vec<OwnedVal>> = Vec::new();
+                            let mut gvals = vec![OwnedVal::Null; axes.len()];
+                            let mut avals = vec![OwnedVal::Null; agg_specs.len()];
+                            for b in 0..total_buckets {
+                                if !merged_used[b] {
+                                    continue;
+                                }
+                                let mut rem = b;
+                                for ax_i in (0..axes.len()).rev() {
+                                    let rad = axes[ax_i].radix();
+                                    let coord = rem % rad;
+                                    rem /= rad;
+                                    gvals[ax_i] = axes[ax_i].domain_val(coord);
+                                }
+                                for (ai, spec) in agg_specs.iter().enumerate() {
+                                    avals[ai] = merged_accs[b][ai].finalize(spec.op);
+                                }
+                                if let Some(ref hc) = having_compiled
+                                    && !matches!(hc.eval(&gvals, &avals), OwnedVal::Bool(true))
+                                {
+                                    continue;
+                                }
+                                let row: Vec<OwnedVal> = post_selects
+                                    .iter()
+                                    .map(|pe| pe.eval(&gvals, &avals))
+                                    .collect();
+                                out_owned.push(row);
+                            }
+                            sort_and_slice_owned(
+                                &mut out_owned,
+                                &order_specs,
+                                query.offset,
+                                query.limit,
+                            );
+                            let final_rows: Vec<Vec<serde_json::Value>> = out_owned
+                                .into_iter()
+                                .map(|r| {
+                                    r.into_iter()
+                                        .take(visible_cols)
+                                        .map(|v| v.to_json())
+                                        .collect()
+                                })
+                                .collect();
+                            return Some((out_names, final_rows));
+                        }
+                    }
                 }
 
                 type WorkerInternState = (

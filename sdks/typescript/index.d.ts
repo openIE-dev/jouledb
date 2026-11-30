@@ -117,6 +117,23 @@ export declare class JouleDBClient {
     snapshotId: string,
     options?: { replay?: boolean; entrypoint?: string | null }
   ): Promise<Record<string, unknown>>;
+  fanoutWorldSnapshot(
+    snapshotId: string,
+    options?: {
+      count?: number;
+      branchArgs?: string[][] | null;
+      baseWorld?: string | null;
+      branchPrefix?: string | null;
+      entrypoint?: string | null;
+      mergeInto?: string | null;
+      cleanupBranches?: boolean;
+      timeoutMs?: number;
+    }
+  ): Promise<Record<string, unknown>>;
+  pruneWorldSnapshots(options?: {
+    world?: string | null;
+    keepLatest?: number;
+  }): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(
