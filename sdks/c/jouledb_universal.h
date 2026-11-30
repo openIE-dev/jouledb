@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.28.1
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.29.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.28.1"
+#define JOULEDB_SDK_VERSION "0.29.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -101,6 +101,97 @@ static inline int jouledb_http_post_local(
         memmove(out_buf, out_buf + body_off, used - body_off + 1);
     }
     return 0;
+}
+
+/* Sends an HTTP/1.1 GET request to 127.0.0.1:`port` and writes response body into `out_buf`. */
+static inline int jouledb_http_get_local(
+    unsigned short port,
+    const char *path,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!path || !out_buf || out_cap < 16) {
+        return -1;
+    }
+    out_buf[0] = '\0';
+#ifdef _WIN32
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd == INVALID_SOCKET) return -2;
+#else
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -2;
+#endif
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(0x7f000001u);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+        return -3;
+    }
+    char req_hdr[512];
+    int hdr_len = snprintf(
+        req_hdr,
+        sizeof(req_hdr),
+        "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%u\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        path,
+        (unsigned int)port
+    );
+    if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(req_hdr)) {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        close(fd);
+#endif
+        return -4;
+    }
+    (void)send(fd, req_hdr, (size_t)hdr_len, 0);
+    size_t used = 0;
+    while (used + 1 < out_cap) {
+        int n = (int)recv(fd, out_buf + used, out_cap - 1 - used, 0);
+        if (n <= 0) break;
+        used += (size_t)n;
+    }
+    out_buf[used] = '\0';
+#ifdef _WIN32
+    closesocket(fd);
+#else
+    close(fd);
+#endif
+    const char *sep = strstr(out_buf, "\r\n\r\n");
+    if (sep) {
+        size_t body_off = (size_t)(sep + 4 - out_buf);
+        memmove(out_buf, out_buf + body_off, used - body_off + 1);
+    }
+    return 0;
+}
+
+/* Verifies an RFC 9052 COSE_Sign1 (scholar-jouledb-ppd/1) hex receipt against 127.0.0.1:`port`. */
+static inline int jouledb_scholar_verify_cose_local(
+    unsigned short port,
+    const char *cose_sign1_hex,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!cose_sign1_hex) return -1;
+    char body[4096];
+    int n = snprintf(body, sizeof(body), "{\"cose_sign1_hex\":\"%s\"}", cose_sign1_hex);
+    if (n <= 0 || (size_t)n >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/scholar/verify", body, out_buf, out_cap);
+}
+
+/* Fetches the cross-repo scholar-jouledb-ppd/1 golden conformance vector from 127.0.0.1:`port`. */
+static inline int jouledb_scholar_conformance_local(
+    unsigned short port,
+    char *out_buf,
+    size_t out_cap
+) {
+    return jouledb_http_get_local(port, "/api/v1/scholar/conformance", out_buf, out_cap);
 }
 
 #ifdef __cplusplus

@@ -6,12 +6,12 @@
 #   - Multi-node Heterogeneous Energy Fabric (`JOULEDB_FABRIC_NODE_CLASS`, `JOULEDB_GRID_FACTOR`)
 #
 # Build:
-#   docker build -f deploy/jouledb/Dockerfile -t ghcr.io/joulesperbit/jouledb:0.1.0 .
+#   docker build -f deploy/jouledb/Dockerfile -t ghcr.io/openie-dev/jouledb:0.29.0 .
 # Multi-arch buildx:
 #   docker buildx build --platform linux/amd64,linux/arm64 -f deploy/jouledb/Dockerfile \
-#     -t ghcr.io/joulesperbit/jouledb:0.1.0 .
+#     -t ghcr.io/openie-dev/jouledb:0.29.0 .
 
-FROM rust:1.94-bookworm AS builder
+FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

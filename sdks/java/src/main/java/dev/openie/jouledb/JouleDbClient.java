@@ -8,10 +8,10 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.28.1.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.29.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.28.1";
+    public static final String VERSION = "0.29.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -43,6 +43,64 @@ public final class JouleDbClient {
 
     public String powerhouseSuiteRawJson() throws IOException, InterruptedException {
         return postJson("/api/v1/bench/v1_powerhouse", "{}");
+    }
+
+    public String forkWorldRawJson(String name, String parent) throws IOException, InterruptedException {
+        String p = (parent == null || parent.isEmpty()) ? "main" : parent;
+        return postJson("/api/v1/worlds/fork", "{\"name\":\"" + escapeJson(name) + "\",\"parent\":\"" + escapeJson(p) + "\"}");
+    }
+
+    public String listWorldTournamentsRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/worlds/tournaments");
+    }
+
+    public String ingestScholarSeamRawJson(String seam, String rawText) throws IOException, InterruptedException {
+        return postJson("/api/v1/scholar/ingest", "{\"seam\":\"" + escapeJson(seam) + "\",\"raw_text\":\"" + escapeJson(rawText) + "\"}");
+    }
+
+    public String distinguishScholarRawJson(String queryText, int limit) throws IOException, InterruptedException {
+        int k = limit > 0 ? limit : 8;
+        return postJson("/api/v1/scholar/distinguish", "{\"query_text\":\"" + escapeJson(queryText) + "\",\"limit\":" + k + "}");
+    }
+
+    public String verifyDistinctionReceiptRawJson(String coseSign1Hex, String verifyingKeyHex) throws IOException, InterruptedException {
+        if (verifyingKeyHex == null || verifyingKeyHex.isEmpty()) {
+            return postJson("/api/v1/scholar/verify", "{\"cose_sign1_hex\":\"" + escapeJson(coseSign1Hex) + "\"}");
+        }
+        return postJson("/api/v1/scholar/verify", "{\"cose_sign1_hex\":\"" + escapeJson(coseSign1Hex) + "\",\"verifying_key_hex\":\"" + escapeJson(verifyingKeyHex) + "\"}");
+    }
+
+    public String scholarConformanceRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/scholar/conformance");
+    }
+
+    public String listDistinctionReceiptsRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/scholar/receipts");
+    }
+
+    public String listMorphicBasinsRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/scholar/basins");
+    }
+
+    private static String escapeJson(String s) {
+        if (s == null) return "";
+        return s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r");
+    }
+
+    private String getJson(String path) throws IOException, InterruptedException {
+        HttpRequest.Builder b = HttpRequest.newBuilder()
+                .uri(URI.create(this.baseUrl + path))
+                .timeout(Duration.ofSeconds(60))
+                .header("Accept", "application/json")
+                .GET();
+        if (this.bearerToken != null && !this.bearerToken.isEmpty()) {
+            b.header("Authorization", "Bearer " + this.bearerToken);
+        }
+        HttpResponse<String> resp = this.http.send(b.build(), HttpResponse.BodyHandlers.ofString());
+        if (resp.statusCode() >= 400) {
+            throw new IOException("JouleDB HTTP " + resp.statusCode() + ": " + resp.body());
+        }
+        return resp.body();
     }
 
     private String postJson(String path, String jsonBody) throws IOException, InterruptedException {

@@ -1,14 +1,15 @@
-# JouleDB MCP Reference (`v0.6.0` Pre-1.0 — `49` Tools)
+# JouleDB MCP Reference (`v0.29.0` Pre-1.0 — `89` SOTA Tools + 5-Tab MCP App Studio)
 
-**Version 0.6.0 — 2026-11-25**
-**Source:** [`crates/joule-db-server/src/mcp_bridge.rs`](../../crates/joule-db-server/src/mcp_bridge.rs), [`crates/joule-db-server/src/mcp_transport.rs`](../../crates/joule-db-server/src/mcp_transport.rs)
+**Version 0.29.0 — 2026-11-30**
+**Source:** [`crates/joule-db-server/src/mcp_bridge.rs`](../../crates/joule-db-server/src/mcp_bridge.rs), [`crates/joule-db-server/src/mcp_transport.rs`](../../crates/joule-db-server/src/mcp_transport.rs), [`crates/joule-db-server/src/mcp_app_ui.rs`](../../crates/joule-db-server/src/mcp_app_ui.rs)
 
-`joule-db-server` (`v0.6.0`) exposes **`49` Model Context Protocol (`MCP`) tools** over Streamable HTTP (`POST /mcp`, `GET /mcp/sse`, `POST /mcp/messages`) and `stdio`:
-- **`24` Core `db.*` Tools** (`tools/list` default): SQL, KV, DDL, CoW branching (`db.branch_*`), vector search (`db.vector_*`), multi-tenant quotas, bitemporal agent memory (`db.memory_*`), durable workflows, queues, and energy budgets.
-- **`25` Optional Engine & Self-Check Extensions** (`tools/list` with `{"includeAgenticExtensions": true}`):
+`joule-db-server` (`v0.29.0`) exposes **`89` Model Context Protocol (`MCP`) tools** plus the interactive 5-tab MCP App Studio resource (`ui://jouledb/studio.html`, responsive across desktop, laptop, tablet, phone, and XR headsets) over Streamable HTTP (`POST /mcp`, `GET /mcp/sse`, `POST /mcp/messages`) and `stdio`:
+- **`24` Core `db.*` Tools** (`tools/list` default): SQL, KV, DDL, CoW branching (`db.branch_*`), vector search (`db.vector_*`), multi-tenant quotas, bitemporal agent memory (`db.memory_*`), durable workflows, queues, energy budgets, and `db.open_studio` (`ui://jouledb/studio.html`).
+- **`65` Optional Engine, WorldCommit, Scholar × JouleDB, & Self-Check Extensions** (`tools/list` with `{"includeAgenticExtensions": true}`):
+  - **WorldCommit & Scholar × JouleDB Morphic Distinction (`COSE_Sign1`):** `world.commit_sandbox`, `scholar.ingest_seam`, `scholar.distinguish`, `scholar.verify_receipt`, `scholar.list_receipts`, `morphic.distinguish_claims`, `ledger.verify_ppd_receipt` (`scholar-jouledb-ppd/1`, Ed25519 `alg = -8`, `non_arbiter = true`, `"Signed Provenance · Self-Checked"`)
   - **Migration, ABI/PITR, SQL & Raft Smoke Checks:** `migrate.shadow_cutover`, `core.abi_and_pitr`, `query.sql2023_aqe_smoke`, `cluster.raft_simulation_smoke`, `deploy.iac_blueprint`, `bench.engine_smoke_suite`
-  - **Amorphic, Bridges & Security Controls Self-Tests:** `amorphic.unsilo_morph`, `amorphic.morph_rules_and_lens`, `amorphic.stream_corpus_scale`, `morphic.distinguish_claims`, `ledger.verify_ppd_receipt`, `scholar.ingest_seam`, `scholar.distinguish`, `scholar.list_receipts`, `bridge.smoke_check`, `trust.controls_self_test`, `trust.sbom_cyclonedx`
-  - **Neurosymbolic Utilities & Operator Smoke Suites:** `synapse.continual_plasticity`, `graph.temporal_neighbor_smoke`, `crypto.pq_receipt_attest`, `text.multilingual_12script_smoke`, `eval.sql_dialect_repair`, `eval.grid_dsl_synthesize`, `eval.calibrate_abstention`, `eval.context_conflict_check`, `eval.math_sat_solver`, `eval.idempotency_policy_guard`, `eval.stl_safety_filter`, `db.operator_smoke_suite`, `db.agentfs_snapshot`.
+  - **Amorphic, Bridges & Security Controls Self-Tests:** `amorphic.unsilo_morph`, `amorphic.morph_rules_and_lens`, `amorphic.stream_corpus_scale`, `bridge.smoke_check`, `trust.controls_self_test`, `trust.sbom_cyclonedx`
+  - **Neurosymbolic Utilities & Operator Smoke Suites:** `synapse.continual_plasticity`, `graph.temporal_neighbor_smoke`, `crypto.pq_receipt_attest`, `text.multilingual_12script_smoke`, `eval.sql_dialect_repair`, `eval.grid_dsl_synthesize`, `eval.calibrate_abstention`, `eval.context_conflict_check`, `eval.math_sat_solver`, `eval.idempotency_policy_guard`, `eval.stl_safety_filter`, `db.operator_smoke_suite`, `db.agentfs_snapshot`, plus full `v0.19`–`v0.29` engine fast-lane tools.
 
 ---
 

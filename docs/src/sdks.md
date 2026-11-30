@@ -1,28 +1,28 @@
-# Client Libraries, Claude `.mcpb` Bundles & Minimal HTTP Wrappers (`v0.28.1`)
+# Client Libraries, Claude `.mcpb` Bundles & Polyglot SDKs (`v0.29.0`)
 
-JouleDB can be accessed through standard PostgreSQL drivers (`pgwire` on `:8082`), **Claude Apps / MCP Apps (`jouledb mcp` & `/mcp`, `ui://jouledb/studio.html`)**, the Rust client/embedded crates, the Python `PyO3` `cp39-abi3` package, or six lightweight zero-dependency HTTP wrapper libraries under `sdks/`.
+JouleDB can be accessed through standard PostgreSQL drivers (`pgwire` on `:8082`), **Claude Apps / MCP Apps (`jouledb mcp` & `/mcp`, `ui://jouledb/studio.html`, `89` SOTA tools)**, the Rust client/embedded crates, the Python `PyO3` `cp39-abi3` package, or six zero-dependency polyglot SDKs under `sdks/` (`TypeScript`, `Go`, `Java`, `.NET`, `Swift` + `visionOS`, and `C`).
 
-## Honest Maturity & Registry Status Matrix (`v0.28.1`)
+## Honest Maturity & Registry Status Matrix (`v0.29.0`)
 
-| Language / Host | Path in Repo | Size / Scope | Distribution & Public Registry Status (`v0.28.1`) |
+| Language / Host | Path in Repo | Size / Scope | Distribution & Public Registry Status (`v0.29.0`) |
 | :--- | :--- | :--- | :--- |
 | **PostgreSQL Drivers** (`Python`, `Node`, `Java`, `Go`, `C#`, `Ruby`) | Standard `psycopg3` (Simple & Extended Pipeline), `node-pg`, `JDBC`, `pgx`, `Npgsql` against `:8082` | Production client ecosystems speaking PostgreSQL v3 wire (`tests/clients/`) | Upstream registries |
-| **Claude Desktop / Claude Code / Antigravity (`MCP Apps`)** | `deploy/claude-app/`, `deploy/antigravity-plugin/`, `jouledb mcp` | Built-in `SEP-1865` Studio UI (`ui://jouledb/studio.html`) + `75` MCP tools | **`.mcpb` bundles attached to GitHub Release `v0.28.1`** (`manifest_version: "0.3"`) |
-| **Rust** | `crates/joule-db-core`, `joule-db-local`, `joule-db-client` | Full embedded storage engine + async `HttpFabricClient` | Workspace source (`jouledb` `0.28.1` on `crates.io` is the CLI binary-fetcher stub) |
-| **Python (`>= 3.9`, `cp39-abi3`)** | `python/` (`PyO3` + HTTP client) | Native `cp39-abi3` Rust extension + `WorldCommit` + Arrow/Pandas/Polars helpers | **Prebuilt `.whl` wheels (macOS ARM64/x86_64 & `manylinux_2_34_x86_64`) on GitHub Release `v0.28.1`** (**not** yet published on PyPI) |
-| **TypeScript / JS** | `sdks/typescript/` | Minimal zero-dep `fetch` wrapper over HTTP `/api/v1/*` (including `/api/v1/worlds/*`) | **`openie-jouledb-0.28.1.tgz` attached to GitHub Release `v0.28.1` + GitHub Packages npm** (**not** yet published on public npmjs) |
-| **Go** | `sdks/go/jouledb.go` (`163` LOC) | Minimal `net/http` wrapper over HTTP `/api/v1/*` | In-repo Go module (`v0.28.1`) |
-| **C99 / C++** | `crates/joule-db-c` & `sdks/c/jouledb_universal.h` (`110` LOC) | Native `cdylib` FFI + minimal POSIX/Winsock HTTP header | In-repo source (`v0.28.1`) |
-| **Swift** | `sdks/swift/` (`71` LOC) | Minimal `URLSession` `actor` wrapper | In-repo SwiftPM source (`v0.28.1`) |
-| **Java (`17+`)** | `sdks/java/` (`63` LOC) | Minimal `java.net.http.HttpClient` wrapper | In-repo Maven source (`v0.28.1`) |
-| **C# / .NET** | `sdks/dotnet/` (`56` LOC) | Minimal `HttpClient` wrapper | In-repo `.csproj` (`v0.28.1`; **not** published on NuGet) |
+| **Claude Desktop / Claude Code / Antigravity (`MCP Apps`)** | `deploy/claude-app/`, `deploy/antigravity-plugin/`, `jouledb mcp` | Built-in 5-tab `SEP-1865` Studio UI (`ui://jouledb/studio.html` `v0.29.0`, 5-device responsive) + `89` MCP tools | **`.mcpb` bundles attached to GitHub Release `v0.29.0`** (`manifest_version: "0.3"`) |
+| **Rust (`1.100.1`)** | `crates/joule-db-core`, `joule-db-local`, `joule-db-client` | Full embedded storage engine + async `HttpFabricClient` | Workspace source (`jouledb` `0.29.0` on `crates.io` is the CLI binary-fetcher stub) |
+| **Python (`>= 3.9`, `cp39-abi3`)** | `python/` (`PyO3` + HTTP client) | Native `cp39-abi3` Rust extension + `WorldCommit` + `Scholar × JouleDB` `COSE_Sign1` + Arrow/Pandas/Polars helpers | **Prebuilt `.whl` wheels (macOS ARM64/x86_64 & `manylinux_2_34_x86_64`) on GitHub Release `v0.29.0`** (**not** yet published on PyPI) |
+| **TypeScript / JS** | `sdks/typescript/` | Zero-dep `fetch` wrapper + full `.d.ts` types over `/api/v1/*` (`WorldCommit` + `Scholar × JouleDB` `COSE_Sign1`) | **`openie-jouledb-0.29.0.tgz` attached to GitHub Release `v0.29.0` + GitHub Packages npm** (**not** yet published on public npmjs) |
+| **Go** | `sdks/go/jouledb.go` | Zero-dep `net/http` client covering SQL, `WorldCommit`, & `Scholar × JouleDB` `COSE_Sign1` | In-repo Go module (`v0.29.0`) |
+| **C99 / C++20** | `crates/joule-db-c` & `sdks/c/jouledb_universal.h` | Native `cdylib` FFI + single-header POSIX/Winsock HTTP `POST`/`GET` & `COSE_Sign1` verify helpers | In-repo source (`v0.29.0`) |
+| **Swift (`macOS`, `iOS`, `tvOS`, `visionOS`)** | `sdks/swift/` | Async/await `URLSession` `actor` client supporting Apple Vision Pro (`visionOS`), iPad, iPhone, & Mac | In-repo SwiftPM source (`v0.29.0`) |
+| **Java (`17+`)** | `sdks/java/` | Zero-dep `java.net.http.HttpClient` wrapper covering SQL, `WorldCommit`, & `Scholar × JouleDB` | In-repo Maven source (`v0.29.0`) |
+| **C# / .NET (`8.0+`)** | `sdks/dotnet/` | Async `HttpClient` + `JsonDocument` wrapper covering SQL, `WorldCommit`, & `Scholar × JouleDB` | In-repo `.csproj` (`v0.29.0`; **not** published on NuGet) |
 
-### Installing Prebuilt `v0.28.1` Python Wheel or TypeScript Tarball from GitHub Releases
+### Installing Prebuilt `v0.29.0` Python Wheel or TypeScript Tarball from GitHub Releases
 
 ```bash
 # Python (>= 3.9, macOS Apple Silicon/Intel or Linux x86_64 glibc >= 2.34)
-pip install https://github.com/openIE-dev/jouledb/releases/download/v0.28.1/jouledb-0.28.1-cp39-abi3-manylinux_2_34_x86_64.whl
+pip install https://github.com/openIE-dev/jouledb/releases/download/v0.29.0/jouledb-0.29.0-cp39-abi3-manylinux_2_34_x86_64.whl
 
 # Node.js / Bun / Deno
-npm install https://github.com/openIE-dev/jouledb/releases/download/v0.28.1/openie-jouledb-0.28.1.tgz
+npm install https://github.com/openIE-dev/jouledb/releases/download/v0.29.0/openie-jouledb-0.29.0.tgz
 ```

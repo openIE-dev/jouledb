@@ -1,7 +1,7 @@
 [book]
-title = "JouleDB v1.0.0"
+title = "JouleDB v0.29.0 (Pre-1.0 Research Preview)"
 authors = ["David Charlot <david@openie.dev>"]
-description = "JouleDB v1.0.0 — Global Thermodynamic Database, Amorphous Semantic Continuum, .jsyn Living Model Weights, 10-DB/7-AI Bridges, and Maker-to-Defense Sovereign Trust."
+description = "JouleDB v0.29.0 — Energy-Metered Multi-Model Database, Scholar × JouleDB COSE_Sign1 Price-Per-Distinction Receipts, WorldCommit WASI Sandboxes, 87-Tool MCP Studio, and Honest Empirical Benchmarks."
 language = "en"
 src = "src"
 
@@ -11,6 +11,7 @@ preferred-dark-theme = "navy"
 git-repository-url = "https://github.com/openIE-dev/jouledb"
 edit-url-template = "https://github.com/openIE-dev/jouledb/edit/main/docs/{path}"
 site-url = "/jouledb/"
+additional-css = ["theme/responsive-devices.css"]
 
 [output.html.search]
 enable = true

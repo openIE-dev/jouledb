@@ -643,12 +643,12 @@ pub fn all_tool_definitions() -> Vec<McpToolDef> {
         McpToolDef {
             name: "db.studio".to_string(),
             title: Some("JouleDB Studio".to_string()),
-            description: "Open the interactive JouleDB Studio MCP App (SQL workbench, visual charts, schema explorer, O(1) CoW branches, and joule telemetry)".to_string(),
+            description: "Open the interactive JouleDB Studio MCP App (SQL workbench, visual charts, schema explorer, O(1) CoW branches, WorldCommit & Scholar COSE_Sign1 receipts, and joule telemetry)".to_string(),
             input_schema: serde_json::json!({
                 "type": "object",
                 "properties": {
                     "sql": { "type": "string", "description": "Optional initial SQL query to execute in Studio" },
-                    "tab": { "type": "string", "enum": ["sql", "schema", "branches", "energy"], "description": "Optional initial tab" }
+                    "tab": { "type": "string", "enum": ["sql", "schema", "branches", "scholar", "energy"], "description": "Optional initial tab" }
                 }
             }),
             meta: Some(crate::mcp_app_ui::studio_entrypoint_meta()),
@@ -1375,7 +1375,11 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
         ),
         (
             "scholar.list_receipts",
-            "List Merkle-chained PricePerDistinctionReceipt records showing joules vs states distinguished (sys_distinction_receipts)",
+            "List Merkle-chained PricePerDistinctionReceipt records and COSE_Sign1 envelopes showing joules vs states distinguished (sys_distinction_receipts)",
+        ),
+        (
+            "scholar.verify_receipt",
+            "Verify an RFC 9052 COSE_Sign1 (Ed25519, scholar-jouledb-ppd/1) PricePerDistinctionReceipt envelope and enforce non_arbiter = true",
         ),
     ] {
         tools.push(plain_tool(

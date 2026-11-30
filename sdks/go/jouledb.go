@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.28.1.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.29.0.
 package jouledb
 
 import (
@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-const Version = "0.28.1"
+const Version = "0.29.0"
 
-// Client connects to a JouleDB v0.28.1 server over HTTP/JSON.
+// Client connects to a JouleDB v0.29.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -102,5 +102,84 @@ func (c *Client) TrustAudit(ctx context.Context) (map[string]any, error) {
 func (c *Client) PowerhouseSuite(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/bench/v1_powerhouse", map[string]any{}, &out)
+	return out, err
+}
+
+// ForkWorld forks an O(1) Copy-on-Write WorldCommit workspace unifying VFS, SQL, FinancialLedger, and OpLog.
+func (c *Client) ForkWorld(ctx context.Context, name string, parent string) (map[string]any, error) {
+	if parent == "" {
+		parent = "main"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/fork", map[string]any{
+		"name":   name,
+		"parent": parent,
+	}, &out)
+	return out, err
+}
+
+// ListWorldTournaments returns immutable BLAKE3-attested counterfactual WorldCommit snapshot tournament receipts.
+func (c *Client) ListWorldTournaments(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/tournaments", nil, &out)
+	return out, err
+}
+
+// IngestScholarSeam ingests Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT cues, or Bilibili subtitle JSON.
+func (c *Client) IngestScholarSeam(ctx context.Context, seam string, payload any, rawText string) (map[string]any, error) {
+	body := map[string]any{"seam": seam}
+	if payload != nil {
+		body["payload"] = payload
+	}
+	if rawText != "" {
+		body["raw_text"] = rawText
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scholar/ingest", body, &out)
+	return out, err
+}
+
+// DistinguishScholar executes a metered 4-axis Morphic Distinction query and emits an RFC 9052 COSE_Sign1 envelope.
+func (c *Client) DistinguishScholar(ctx context.Context, queryText string, limit int) (map[string]any, error) {
+	if limit <= 0 {
+		limit = 8
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scholar/distinguish", map[string]any{
+		"query_text": queryText,
+		"limit":      limit,
+	}, &out)
+	return out, err
+}
+
+// VerifyDistinctionReceipt verifies an RFC 9052 COSE_Sign1 (Ed25519, scholar-jouledb-ppd/1) receipt envelope.
+func (c *Client) VerifyDistinctionReceipt(ctx context.Context, coseSign1Hex string, verifyingKeyHex string) (map[string]any, error) {
+	body := map[string]any{"cose_sign1_hex": coseSign1Hex}
+	if verifyingKeyHex != "" {
+		body["verifying_key_hex"] = verifyingKeyHex
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scholar/verify", body, &out)
+	return out, err
+}
+
+// ScholarConformance fetches and self-verifies the cross-repo scholar-jouledb-ppd/1 golden conformance vector.
+func (c *Client) ScholarConformance(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/conformance", nil, &out)
+	return out, err
+}
+
+// ListDistinctionReceipts lists Merkle-chained PricePerDistinctionReceipts and COSE_Sign1 envelopes.
+func (c *Client) ListDistinctionReceipts(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/receipts", nil, &out)
+	return out, err
+}
+
+// ListMorphicBasins inspects plastic DeformableAttractorStore basins, well depths, and frustration indices.
+func (c *Client) ListMorphicBasins(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/basins", nil, &out)
 	return out, err
 }

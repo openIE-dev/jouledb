@@ -9,6 +9,18 @@ All notable changes to this release surface are documented here. Format follows 
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-11-30
+
+### Added
+- **Live Server/SQL/MCP RFC 9052 `COSE_Sign1` (`scholar-jouledb-ppd/1`) Signing, Verification & Golden Conformance + `89` SOTA MCP Tools (`crates/joule-db-server/src/{scholar_morphic_routes.rs, mcp_transport.rs, mcp_bridge.rs}`, `crates/joule-db-server/tests/v028_scholar_morphic_distinction_e2e.rs`)**:
+  - Wires `joule_db_ledger::distinction_receipt` (`PricePerDistinctionReceipt`, Ed25519 `alg = -8`, RFC 8949 §4.2.1 canonical CBOR, `"Signed Provenance · Self-Checked"`, `non_arbiter = true`) directly into `ScholarMorphicRuntime`:
+    - `POST /api/v1/scholar/distinguish` and `sys_distinction_receipts` now emit signed `SignedDistinctionEnvelope`s (`ppd_receipt_tag`, `provenance_posture`, `kid`, `verifying_key_hex`, `claim_root_hex`, `core_blake3_hex`, `cose_blake3_hex`, `cose_sign1_hex`, segregated `measured_pj ⊥ reported_pj ⊥ est_pj`).
+    - Adds `POST /api/v1/scholar/verify`, `GET /api/v1/scholar/conformance` (`579`-byte cross-repo golden vector `b362d29a...`), native SQL `MORPHIC VERIFY '<cose_sign1_hex>' [KEY '<vk_hex>']` & `SHOW SCHOLAR CONFORMANCE`, and MCP tool `scholar.verify_receipt` (`88 -> 89` SOTA MCP tools alongside `morphic.distinguish_claims` & `ledger.verify_ppd_receipt`).
+- **5-Tab Multi-Device `ui://jouledb/studio.html` (`v0.29.0`), 7-SDK Parity (`visionOS` + `WorldCommit` + `Scholar × JouleDB`), & 5-Device Responsive Docs/Website (`crates/joule-db-server/src/mcp_app_ui.rs`, `sdks/{typescript,go,java,dotnet,swift,c}`, `python/`, `docs/{book.toml,theme/responsive-devices.css}`)**:
+  - Upgrades `ui://jouledb/studio.html` to `v0.29.0` with a 5th `World & Scholar` tab (`MORPHIC DISTINGUISH`, `COSE Receipts`, `Golden Vector`, `World Tournaments`), `viewport-fit=cover` safe-area insets, horizontal-scroll tablist, narrow-viewport stacking, `>= 44px` `@media (pointer: coarse)` hit targets for Phone/Tablet/Headset (`Meta Quest Browser` & `Apple visionOS Safari`), and `prefers-reduced-motion` support.
+  - Brings all 7 official SDKs (`Python`, `TypeScript` [`index.mjs` + `index.d.ts`], `Go`, `Java 17+`, `.NET 8+`, `Swift` [adding `.visionOS(.v1)` & `.tvOS(.v16)`], and `C99`) to `v0.29.0` parity (`WorldCommit` + `Scholar × JouleDB` `distinguish`, `verify`, `conformance`, `receipts`, `basins`, plus `distinguishMorphicClaims` & `verifyPpdReceipt`).
+  - Fixes `docs/book.toml` (`title = "JouleDB v0.29.0 (Pre-1.0 Research Preview)"`), wires `docs/theme/responsive-devices.css` for 5-device mdBook presentation, upgrades `deploy/jouledb/Dockerfile` to `rust:1.100-bookworm`, and updates `zstd` to `0.14.5`.
+
 ## [0.28.1] - 2026-11-30
 
 ### Added

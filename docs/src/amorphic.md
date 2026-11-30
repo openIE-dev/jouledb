@@ -2,7 +2,7 @@
 
 Un-siloing the digital world requires **maintaining exact semantic meaning while ditching arbitrary rigid structure**.
 
-Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.28.1` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
+Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.29.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
 
 ---
 
@@ -54,14 +54,13 @@ The same underlying continuum morphs instantaneously into **8 visual lenses** wi
 7. `ParetoScatter` (`CustomLensCompiler` 2D multi-objective Pareto frontier)
 8. `SankeyLineage` (Source-format $\to$ Canonical-concept dissolution flow).
 
-
 ---
 
-## 5. `Scholar × JouleDB` 5-Axis Morphic Basins, `COSE_Sign1` Receipts & Deterministic Automation (`v0.28.1`)
+## 5. `Scholar × JouleDB` 5-Axis Morphic Basins, `COSE_Sign1` Receipts & Deterministic Automation (`v0.29.0`)
 
-`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`) binds five role-orthogonal axes — `Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance` — into a single `1,280`-byte (`10,240`-bit) `FiveAxisHologram` routed across 37 locally deformable `AttractorKind` basins (`MorphicAddress = "attractor:<Kind>#<subbasin>:blake3:<16hex>"`):
+`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`) and `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms routed across locally deformable attractor basins (`MorphicAddress = "attractor:<Kind>#<subbasin>:blake3:<16hex>"`):
 
 - **Three-Tier `MorphicFootprint`:** Reports `hologram_bytes` (`1,280 × subbasins`), `codebook_bytes`, and `materialized_leaf_bytes` (dereferenced only for winning sub-basins).
-- **Non-Arbiter Epistemic Discipline (`non_arbiter = true`):** Opposing claims split or surface side-by-side in `contradictions_surfaced` without overwriting or adjudicating truth, and `truth.lock` retractions increment `retracted_count` without silent erasure.
-- **Cross-Repo `scholar-jouledb-ppd/1` `COSE_Sign1` Verification (`POST /api/v1/ledger/ppd/verify`, MCP `ledger.verify_ppd_receipt`):** Verifies Ed25519 RFC 9052 `COSE_Sign1` receipts against `verifying_key_hex`, returning orthogonal joule channels (`measured_j ⊥ reported_j ⊥ est_j ⊥ unmetered`) and `provenance_label: "Signed Provenance · Self-Checked"`.
-- **Pairing Content-Addressed Morphic Memory with Deterministic Software Automation:** Content-addressed `MorphicAddress` claims and `COSE_Sign1` receipts compose directly with `WorldCommit` `BLAKE3` CoW forks, Wasm snapshots, and counterfactual `WORLD TOURNAMENT SNAPSHOT` sandboxes so automated CI/CD gates, reproducible build/test pipelines, and multi-agent verification workflows operate over immutable hashes, replayable evidence, and explicit energy telemetry.
+- **Non-Arbiter Epistemic Discipline (`non_arbiter = true`):** Opposing claims split or surface side-by-side (`ContradictionDipole` / `contradictions_surfaced`) without overwriting or adjudicating truth, and `truth.lock` retractions increment `retracted_count` without silent erasure.
+- **Cross-Repo `scholar-jouledb-ppd/1` `COSE_Sign1` Signing, Verification & Golden Conformance (`POST /api/v1/scholar/{distinguish,verify}`, `GET /api/v1/scholar/conformance`, `POST /api/v1/ledger/ppd/verify`, SQL `MORPHIC VERIFY` & `SHOW SCHOLAR CONFORMANCE`, MCP `scholar.verify_receipt` & `ledger.verify_ppd_receipt`):** Signs and statelessly verifies Ed25519 RFC 9052 `COSE_Sign1` receipts against `verifying_key_hex`, returning strictly segregated joule channels (`measured_j ⊥ reported_j ⊥ est_j ⊥ unmetered`) and `"Signed Provenance · Self-Checked"`.
+- **Pairing Content-Addressed Morphic Memory with Deterministic Software Automation:** Content-addressed `MorphicAddress` claims (`morphic.distinguish_claims`, `POST /api/v1/morphic/distinguish`) and `COSE_Sign1` receipts compose directly with `WorldCommit` `BLAKE3` CoW forks, Wasm snapshots, and counterfactual `WORLD TOURNAMENT SNAPSHOT` sandboxes so automated CI/CD gates, reproducible build/test pipelines, and multi-agent verification workflows operate over immutable hashes, replayable evidence, and explicit energy telemetry.

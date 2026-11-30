@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.28.1
+ * @openie/jouledb v0.29.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.28.1";
+export const VERSION = "0.29.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -297,9 +297,22 @@ export class JouleDBClient {
     });
   }
 
-  /** List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts (reported_j vs est_j). */
+  /** List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts and RFC 9052 COSE_Sign1 envelopes. */
   async listDistinctionReceipts() {
     return this._request("GET", "/api/v1/scholar/receipts");
+  }
+
+  /** Verify an RFC 9052 COSE_Sign1 (Ed25519, scholar-jouledb-ppd/1) PricePerDistinctionReceipt envelope. */
+  async verifyDistinctionReceipt(coseSign1Hex, verifyingKeyHex = null) {
+    return this._request("POST", "/api/v1/scholar/verify", {
+      cose_sign1_hex: coseSign1Hex,
+      verifying_key_hex: verifyingKeyHex,
+    });
+  }
+
+  /** Fetch and self-verify the canonical cross-repo scholar-jouledb-ppd/1 golden conformance vector. */
+  async scholarConformance() {
+    return this._request("GET", "/api/v1/scholar/conformance");
   }
 
   /** Inspect plastic DeformableAttractorStore basins, well depths, and spin-glass frustration indices. */

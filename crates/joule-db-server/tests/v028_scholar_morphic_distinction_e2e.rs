@@ -73,10 +73,17 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, JsonValue) {
 #[tokio::test]
 async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_rest_and_mcp() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 88);
+    assert_eq!(tools.len(), 89);
     assert!(tools.iter().any(|t| t.name == "scholar.ingest_seam"));
     assert!(tools.iter().any(|t| t.name == "scholar.distinguish"));
     assert!(tools.iter().any(|t| t.name == "scholar.list_receipts"));
+    assert!(tools.iter().any(|t| t.name == "scholar.verify_receipt"));
+
+    let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
+    assert!(studio_html.contains("v0.29.0"));
+    assert!(studio_html.contains("viewport-fit=cover"));
+    assert!(studio_html.contains("data-tab=\"scholar\""));
+    assert!(studio_html.contains("scholar-jouledb-ppd/1"));
 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(SimpleQueryExecutor::open(dir.path()));
@@ -476,6 +483,11 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
     assert_eq!(st_rec_http, StatusCode::OK);
     assert_eq!(rec_http["count"], 4);
     assert_eq!(rec_http["total_states_in_store"], 1530);
+    assert_eq!(rec_http["ppd_receipt_tag"], "scholar-jouledb-ppd/1");
+    assert_eq!(
+        rec_http["provenance_posture"],
+        "Signed Provenance · Self-Checked"
+    );
 
     // 8. Verify v0.28.1 `morphic.distinguish_claims` (5-axis MorphicClaimStore) & `ledger.verify_ppd_receipt` + HTTP routes
     assert!(tools.iter().any(|t| t.name == "morphic.distinguish_claims"));
@@ -596,4 +608,67 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
     assert_eq!(st_ppd_http, StatusCode::OK);
     assert_eq!(ppd_http["verified"], true);
     assert_eq!(ppd_http["provenance_label"], "Signed Provenance · Self-Checked");
+
+    // 9. Verify v0.29.0 live RFC 9052 COSE_Sign1 (`scholar-jouledb-ppd/1`) signing, HTTP `/verify`,
+    //    `/conformance`, SQL `MORPHIC VERIFY` + `SHOW SCHOLAR CONFORMANCE`, and MCP `scholar.verify_receipt`
+    let live_cose_hex = dist_out["cose_envelope"]["cose_sign1_hex"]
+        .as_str()
+        .expect("cose_sign1_hex on distinguish response");
+    assert_eq!(
+        dist_out["cose_envelope"]["ppd_receipt_tag"],
+        "scholar-jouledb-ppd/1"
+    );
+    assert_eq!(
+        dist_out["cose_envelope"]["provenance_posture"],
+        "Signed Provenance · Self-Checked"
+    );
+
+    let (st_ver, ver_out) = post_json(
+        &app,
+        "/api/v1/scholar/verify",
+        json!({ "cose_sign1_hex": live_cose_hex }),
+    )
+    .await;
+    assert_eq!(st_ver, StatusCode::OK);
+    assert_eq!(ver_out["valid"], true);
+    assert_eq!(ver_out["non_arbiter"], true);
+    assert_eq!(
+        ver_out["provenance_posture"],
+        "Signed Provenance · Self-Checked"
+    );
+
+    // Tampered signature byte must fail verification (`400 Bad Request`, `valid = false`)
+    let mut bad_hex = live_cose_hex.to_string();
+    let last_ch = if bad_hex.ends_with('0') { '1' } else { '0' };
+    bad_hex.pop();
+    bad_hex.push(last_ch);
+    let (st_bad, bad_out) = post_json(
+        &app,
+        "/api/v1/scholar/verify",
+        json!({ "cose_sign1_hex": bad_hex }),
+    )
+    .await;
+    assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_out["valid"], false);
+
+    // Cross-repo golden conformance vector (`/api/v1/scholar/conformance` & `SHOW SCHOLAR CONFORMANCE`)
+    let (st_conf, conf_out) = get_json(&app, "/api/v1/scholar/conformance").await;
+    assert_eq!(st_conf, StatusCode::OK);
+    assert_eq!(conf_out["self_verified"], true);
+    assert_eq!(conf_out["cose_byte_len"], 579);
+    assert_eq!(
+        conf_out["cose_blake3_hex"],
+        "b362d29ac9b0a57f88f3b6e8dd49304e8d46feb6e0dc662a898ea12a2851f5c3"
+    );
+
+    let sql_conf = exec_sql(&db, "SHOW SCHOLAR CONFORMANCE");
+    assert_eq!(sql_conf.rows.len(), 1);
+    assert_eq!(sql_conf.rows[0][7], json!(true));
+
+    let mcp_ver = mcp.call_tool(ToolCallRequest {
+        id: "mcp-6".into(),
+        tool: "scholar.verify_receipt".into(),
+        arguments: HashMap::from([("cose_sign1_hex".into(), json!(live_cose_hex))]),
+    });
+    assert!(mcp_ver.error.is_none(), "mcp verify err: {:?}", mcp_ver.error);
 }

@@ -154,13 +154,36 @@ export declare class JouleDBClient {
   listWorldTournaments(): Promise<Record<string, unknown>>;
   ingestScholarSeam(
     seam: string,
-    options?: Record<string, unknown>
+    options?: {
+      payload?: unknown;
+      rawText?: string | null;
+      mediaId?: string | null;
+      baseUri?: string | null;
+      channelOwner?: string | null;
+      mediaDurationMs?: number | null;
+      claims?: unknown[];
+    }
   ): Promise<Record<string, unknown>>;
   distinguishScholar(
     queryText?: string,
-    options?: Record<string, unknown>
+    options?: {
+      limit?: number;
+      modalityFilter?: string | null;
+      timeWindowMs?: [number, number] | null;
+      spectralProbe?: number[];
+      visualProbe?: number[];
+      sensorProbe?: number[];
+      spatialProbe?: [number, number, number] | null;
+      maxBasinsToProbe?: number | null;
+      calibrateIters?: number;
+    }
   ): Promise<Record<string, unknown>>;
   listDistinctionReceipts(): Promise<Record<string, unknown>>;
+  verifyDistinctionReceipt(
+    coseSign1Hex: string,
+    verifyingKeyHex?: string | null
+  ): Promise<Record<string, unknown>>;
+  scholarConformance(): Promise<Record<string, unknown>>;
   listMorphicBasins(): Promise<Record<string, unknown>>;
   distinguishMorphicClaims(
     query?: string,

@@ -50,9 +50,9 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
-<title>JouleDB Studio — MCP App</title>
+<title>JouleDB Studio — MCP App (v0.29.0)</title>
 <style>
   :root {
     --bg-primary: var(--color-background-primary, #0d1117);
@@ -81,19 +81,24 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     --danger: var(--color-text-danger, #dc2626);
   }
   * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    max-width: 100%;
+    overflow-x: hidden;
+  }
   body {
     background: var(--bg-primary);
     color: var(--text-primary);
     font-family: var(--font-ui);
     font-size: 13px;
     line-height: 1.45;
-    padding: 12px;
+    padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
   }
   .shell {
     border: 1px solid var(--border-primary);
     border-radius: 10px;
     background: var(--bg-secondary);
     overflow: hidden;
+    max-width: 100%;
   }
   .topbar {
     display: flex;
@@ -138,12 +143,22 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   .badge.est { color: var(--amber); border-color: var(--amber); }
   .tabs {
     display: flex;
+    flex-wrap: nowrap;
     gap: 2px;
     padding: 6px 10px 0;
     border-bottom: 1px solid var(--border-primary);
     background: var(--bg-secondary);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
   }
+  .tabs::-webkit-scrollbar { display: none; }
   .tab {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     padding: 6px 11px;
     font-size: 12px;
     font-weight: 600;
@@ -153,6 +168,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     border-bottom: none;
     border-radius: 6px 6px 0 0;
     cursor: pointer;
+    white-space: nowrap;
   }
   .tab.active {
     color: var(--accent);
@@ -207,13 +223,15 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     margin-bottom: 8px;
   }
   .filter-input {
-    padding: 4px 8px;
+    padding: 5px 8px;
     border-radius: 6px;
     border: 1px solid var(--border-primary);
     background: var(--bg-secondary);
     color: var(--text-primary);
     font-size: 12px;
-    width: 190px;
+    width: min(190px, 100%);
+    max-width: 100%;
+    min-width: 0;
   }
   .table-wrap {
     overflow-x: auto;
@@ -262,7 +280,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   }
   .bar-row {
     display: grid;
-    grid-template-columns: 120px 1fr 78px;
+    grid-template-columns: minmax(72px, 120px) minmax(0, 1fr) minmax(56px, 78px);
     align-items: center;
     gap: 8px;
     margin: 4px 0;
@@ -275,7 +293,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   .bar-val { text-align: right; color: var(--emerald); }
   .grid-cards {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
     gap: 8px;
     margin-bottom: 10px;
   }
@@ -284,20 +302,25 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     border: 1px solid var(--border-primary);
     border-radius: 7px;
     background: var(--bg-secondary);
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
   .card-k { font-family: var(--font-mono); font-size: 10.5px; color: var(--text-secondary); text-transform: uppercase; }
-  .card-v { font-family: var(--font-mono); font-size: 16px; font-weight: 700; margin-top: 3px; color: var(--text-primary); }
+  .card-v { font-family: var(--font-mono); font-size: 15.5px; font-weight: 700; margin-top: 3px; color: var(--text-primary); overflow-wrap: anywhere; }
   .status-msg {
     margin-top: 8px;
     font-family: var(--font-mono);
     font-size: 11px;
     color: var(--text-secondary);
+    overflow-wrap: anywhere;
   }
   .status-msg.err { color: var(--danger); }
   .list-item {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
+    gap: 6px;
     padding: 7px 10px;
     border: 1px solid var(--border-primary);
     border-radius: 6px;
@@ -305,6 +328,29 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     background: var(--bg-secondary);
     font-family: var(--font-mono);
     font-size: 12px;
+    min-width: 0;
+  }
+  @media (max-width: 520px) {
+    .sql-bar { flex-direction: column; }
+    .btn-col { flex-direction: row; flex-wrap: wrap; }
+    .btn-col button.btn { flex: 1 1 120px; text-align: center; }
+    .filter-input { width: 100%; flex: 1 1 140px; }
+  }
+  @media (pointer: coarse) {
+    body { font-size: 14px; }
+    .tab, button.btn, .filter-input {
+      min-height: 44px;
+      min-width: 44px;
+      font-size: 13px;
+    }
+    textarea#sql-input { font-size: 14px; min-height: 64px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+      scroll-behavior: auto !important;
+    }
   }
 </style>
 </head>
@@ -314,7 +360,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <div class="brand">
       <span class="brand-dot"></span>
       <span>JouleDB Studio</span>
-      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.10.0</span>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.29.0</span>
     </div>
     <div class="badges">
       <span class="badge" id="badge-rows">0 rows</span>
@@ -327,6 +373,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <button class="tab active" data-tab="sql" role="tab">SQL &amp; Chart</button>
     <button class="tab" data-tab="schema" role="tab">Tables &amp; Schema</button>
     <button class="tab" data-tab="branches" role="tab">CoW Branches</button>
+    <button class="tab" data-tab="scholar" role="tab">World &amp; Scholar</button>
     <button class="tab" data-tab="energy" role="tab">Joule Telemetry</button>
   </div>
 
@@ -368,11 +415,39 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   <div class="panel" id="panel-branches">
     <div style="display:flex;gap:8px;margin-bottom:10px;flex-wrap:wrap">
       <input class="filter-input" id="branch-name" type="text" placeholder="new-experiment-branch" />
-      <input class="filter-input" id="branch-budget" type="number" placeholder="Budget uJ (optional)" style="width:155px" />
+      <input class="filter-input" id="branch-budget" type="number" placeholder="Budget uJ (optional)" />
       <button class="btn primary" id="btn-create-branch">Fork O(1) Branch</button>
       <button class="btn" id="btn-refresh-branches">Refresh</button>
     </div>
     <div id="branches-list"></div>
+  </div>
+
+  <!-- TAB 4: WORLDCOMMIT & SCHOLAR DISTINCTION -->
+  <div class="panel" id="panel-scholar">
+    <div class="grid-cards">
+      <div class="card">
+        <div class="card-k">Receipt Tag</div>
+        <div class="card-v" style="font-size:13px;color:var(--accent)">scholar-jouledb-ppd/1</div>
+      </div>
+      <div class="card">
+        <div class="card-k">Provenance Posture</div>
+        <div class="card-v" style="font-size:12.5px;color:var(--emerald)">Signed Provenance &middot; Self-Checked</div>
+      </div>
+      <div class="card">
+        <div class="card-k">Non-Arbiter Contract</div>
+        <div class="card-v" style="font-size:13px">non_arbiter = true</div>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+      <input class="filter-input" id="scholar-query" type="text" value="ambient superconductivity flux pinning" placeholder="Morphic distinction query..." style="flex:1 1 200px;width:auto" />
+      <button class="btn primary" id="btn-scholar-distinguish">Distinguish</button>
+      <button class="btn" id="btn-scholar-receipts">COSE Receipts</button>
+      <button class="btn" id="btn-scholar-conformance">Golden Vector</button>
+      <button class="btn" id="btn-world-tournaments">World Tournaments</button>
+    </div>
+    <div style="font-size:11.5px;color:var(--text-secondary)">
+      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Opposing stances surface side-by-side in <code>ContradictionDipole</code>s without suppression.
+    </div>
   </div>
 
   <!-- TAB 4: ENERGY -->
@@ -770,6 +845,31 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   });
   document.getElementById("btn-refresh-schema").addEventListener("click", refreshSchema);
   document.getElementById("btn-refresh-branches").addEventListener("click", refreshBranches);
+  document.getElementById("btn-scholar-distinguish").addEventListener("click", function() {
+    var q = (document.getElementById("scholar-query").value || "").replace(/'/g, "''");
+    var sql = "MORPHIC DISTINGUISH '" + q + "' LIMIT 8";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
+  document.getElementById("btn-scholar-receipts").addEventListener("click", function() {
+    var sql = "SHOW DISTINCTION RECEIPTS";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
+  document.getElementById("btn-scholar-conformance").addEventListener("click", function() {
+    var sql = "SHOW SCHOLAR CONFORMANCE";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
+  document.getElementById("btn-world-tournaments").addEventListener("click", function() {
+    var sql = "SELECT * FROM sys_world_tournaments";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
   document.getElementById("btn-create-branch").addEventListener("click", function() {
     var name = (document.getElementById("branch-name").value || "").trim();
     if (!name) { setStatus("Enter a branch name first.", true); return; }
@@ -862,7 +962,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   // Perform `ui/initialize` handshake
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "JouleDB Studio", version: "0.10.0" },
+    appInfo: { name: "JouleDB Studio", version: "0.29.0" },
     appCapabilities: {}
   }).then(function(initRes) {
     if (initRes) {

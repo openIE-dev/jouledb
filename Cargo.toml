@@ -45,7 +45,7 @@ members = [
 ]
 
 [workspace.package]
-version      = "0.28.1"
+version      = "0.29.0"
 edition      = "2024"
 rust-version = "1.100"
 authors      = ["David Charlot <david@joulesperbit.com>"]
@@ -177,7 +177,7 @@ fs2     = "0.4"
 # ── Distributed cache ─────────────────────────────────────
 
 # ── Compression ───────────────────────────────────────────
-zstd     = "0.13"
+zstd     = "0.14.5"
 lz4_flex = "0.14"
 flate2   = "1"
 snap     = "1"

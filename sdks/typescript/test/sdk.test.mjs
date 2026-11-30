@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.28.1 client query, world snapshots, scholar morphic distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.28.1");
+test("@openie/jouledb v0.29.0 client query, world snapshots, scholar COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.29.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -51,7 +51,11 @@ test("@openie/jouledb v0.28.1 client query, world snapshots, scholar morphic dis
         },
       }));
     } else if (req.url === "/api/v1/scholar/receipts") {
-      res.end(JSON.stringify({ ok: true, count: 1, receipts: [{ receipt_id: "ppd-1" }] }));
+      res.end(JSON.stringify({ ok: true, count: 1, ppd_receipt_tag: "scholar-jouledb-ppd/1", provenance_posture: "Signed Provenance · Self-Checked", receipts: [{ receipt_id: "ppd-1" }] }));
+    } else if (req.url === "/api/v1/scholar/verify") {
+      res.end(JSON.stringify({ ok: true, valid: true, ppd_receipt_tag: "scholar-jouledb-ppd/1", provenance_posture: "Signed Provenance · Self-Checked", non_arbiter: true }));
+    } else if (req.url === "/api/v1/scholar/conformance") {
+      res.end(JSON.stringify({ ok: true, self_verified: true, ppd_receipt_tag: "scholar-jouledb-ppd/1", cose_byte_len: 579 }));
     } else if (req.url === "/api/v1/scholar/basins") {
       res.end(JSON.stringify({ ok: true, active_basins: 2, basins: [{ basin_id: 7, frustration_index: 0.5 }] }));
     } else if (req.url === "/api/v1/morphic/distinguish") {
@@ -114,6 +118,11 @@ test("@openie/jouledb v0.28.1 client query, world snapshots, scholar morphic dis
     assert.equal(sd.receipt.contradiction_dipoles[0].resolution_stance, "non_arbiter_preserved");
     const sr = await db.listDistinctionReceipts();
     assert.equal(sr.count, 1);
+    const sv = await db.verifyDistinctionReceipt("d28443a10127");
+    assert.equal(sv.valid, true);
+    assert.equal(sv.non_arbiter, true);
+    const sc = await db.scholarConformance();
+    assert.equal(sc.self_verified, true);
     const sb = await db.listMorphicBasins();
     assert.equal(sb.active_basins, 2);
     const mc = await db.distinguishMorphicClaims("flux pinning", { topK: 4 });

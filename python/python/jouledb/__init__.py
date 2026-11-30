@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.28.1"
+__version__ = "0.29.0"
 
 
 class JouleDBError(RuntimeError):
@@ -565,7 +565,7 @@ class Connection:
         return self._json_request("POST", "/api/v1/migrate/certify", {})
 
     def v1_abi_pitr(self) -> Dict[str, Any]:
-        """Certify v1.0.0 wire/storage ABI stability, CRC-32 bit-rot protection & microsecond PITR."""
+        """Certify wire/storage ABI stability, CRC-32 bit-rot protection & microsecond PITR."""
         return self._json_request("POST", "/api/v1/certify/v1_abi_pitr", {})
 
     def sql2023_powerhouse(self) -> Dict[str, Any]:
@@ -577,7 +577,7 @@ class Connection:
         return self._json_request("POST", "/api/v1/certify/geo_raft_jepsen", {})
 
     def v1_powerhouse_suite(self) -> Dict[str, Any]:
-        """Execute the Master JouleDB v1.0.0 36-Pillar Global Database Powerhouse suite."""
+        """Execute the 36-Pillar Global Database Powerhouse smoke suite."""
         return self._json_request("POST", "/api/v1/bench/v1_powerhouse", {})
 
     # ── v0.18.0: JouleRoute, Harness Super-Adapters, Kinetic Ontology, EARS & SQL LSP ──
@@ -1045,62 +1045,31 @@ class Connection:
         )
 
     def list_distinction_receipts(self) -> Dict[str, Any]:
-        """List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts (reported_j vs est_j)."""
+        """List immutable BLAKE3 Merkle-chained PricePerDistinctionReceipts and RFC 9052 COSE_Sign1 envelopes."""
         return self._json_request("GET", "/api/v1/scholar/receipts")
 
-    def list_morphic_basins(self) -> Dict[str, Any]:
-        """Inspect plastic DeformableAttractorStore basins, well depths, and non-arbiter frustration indices."""
-        return self._json_request("GET", "/api/v1/scholar/basins")
-
-    def verify_ppd_receipt(
+    def verify_distinction_receipt(
         self,
         cose_sign1_hex: str,
-        verifying_key_hex: str,
+        verifying_key_hex: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Verify any scholar-jouledb-ppd/1 COSE_Sign1 hex envelope against an Ed25519 verifying_key_hex."""
+        """Verify an RFC 9052 COSE_Sign1 (Ed25519, scholar-jouledb-ppd/1) PricePerDistinctionReceipt envelope."""
         return self._json_request(
             "POST",
-            "/api/v1/ledger/ppd/verify",
+            "/api/v1/scholar/verify",
             {
                 "cose_sign1_hex": cose_sign1_hex,
                 "verifying_key_hex": verifying_key_hex,
             },
         )
 
-    def distinguish_morphic_claims(
-        self,
-        query: str = "",
-        top_k: int = 8,
-        claims: Optional[List[Dict[str, Any]]] = None,
-        media_url: Optional[str] = None,
-        time_window_ms: Optional[List[int]] = None,
-        frequency_band_hz: Optional[List[int]] = None,
-        saliency_hint: Optional[float] = None,
-        spatial: Optional[Dict[str, Any]] = None,
-        stance_polarity: Optional[str] = None,
-        speaker: Optional[str] = None,
-        bilibili_seam: Optional[Dict[str, Any]] = None,
-        podcast_seam: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
-        """Ingest and distinguish claims in MorphicClaimStore across 5 orthogonal VSA axes (Semantic, Time, Frequency, Spatial, Stance)."""
-        return self._json_request(
-            "POST",
-            "/api/v1/morphic/distinguish",
-            {
-                "query": query,
-                "top_k": top_k,
-                "claims": claims or [],
-                "media_url": media_url,
-                "time_window_ms": time_window_ms,
-                "frequency_band_hz": frequency_band_hz,
-                "saliency_hint": saliency_hint,
-                "spatial": spatial,
-                "stance_polarity": stance_polarity,
-                "speaker": speaker,
-                "bilibili_seam": bilibili_seam,
-                "podcast_seam": podcast_seam,
-            },
-        )
+    def scholar_conformance(self) -> Dict[str, Any]:
+        """Fetch and self-verify the canonical cross-repo scholar-jouledb-ppd/1 golden conformance vector."""
+        return self._json_request("GET", "/api/v1/scholar/conformance")
+
+    def list_morphic_basins(self) -> Dict[str, Any]:
+        """Inspect plastic DeformableAttractorStore basins, well depths, and non-arbiter frustration indices."""
+        return self._json_request("GET", "/api/v1/scholar/basins")
 
     def distinguish_morphic_claims(
         self,

@@ -219,6 +219,22 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         def log_message(self, *args):
             pass
 
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if self.path == "/api/v1/scholar/conformance":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "self_verified": True,
+                            "ppd_receipt_tag": "scholar-jouledb-ppd/1",
+                            "cose_byte_len": 579,
+                        }
+                    ).encode("utf-8")
+                )
+
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             body = _json.loads(self.rfile.read(length).decode("utf-8"))
@@ -240,6 +256,18 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                             "measured_j": None,
                             "reported_j": 0.00028,
                             "est_j": 7.2e-10,
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/scholar/verify":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "valid": True,
+                            "ppd_receipt_tag": "scholar-jouledb-ppd/1",
+                            "provenance_posture": "Signed Provenance · Self-Checked",
+                            "non_arbiter": True,
                         }
                     ).encode("utf-8")
                 )
@@ -267,11 +295,20 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
+        assert jouledb.__version__ == "0.29.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
         assert v["provenance_label"] == "Signed Provenance · Self-Checked"
         assert v["non_arbiter"] is True
+
+        sv = conn.verify_distinction_receipt("d28443a10127")
+        assert sv["valid"] is True
+        assert sv["non_arbiter"] is True
+
+        sc = conn.scholar_conformance()
+        assert sc["self_verified"] is True
+        assert sc["cose_byte_len"] == 579
 
         m = conn.distinguish_morphic_claims("flux pinning", top_k=4)
         assert m["non_arbiter"] is True

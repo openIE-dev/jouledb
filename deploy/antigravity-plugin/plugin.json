@@ -1,7 +1,7 @@
 {
   "name": "jouledb",
-  "version": "0.28.1",
-  "description": "JouleDB Studio MCP App & energy-metered SQL/CoW-branching database server (ui://jouledb/studio.html).",
+  "version": "0.29.0",
+  "description": "JouleDB v0.29.0 87-tool MCP server, Scholar × JouleDB COSE_Sign1 receipts, WorldCommit sandboxes, & responsive 5-tab Studio MCP App (ui://jouledb/studio.html).",
   "icon": "assets/logo.svg",
   "suggestedPrompts": [
     "Open JouleDB Studio and inspect the current database tables and energy telemetry",

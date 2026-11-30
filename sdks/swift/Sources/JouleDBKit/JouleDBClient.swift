@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.28.1 (macOS, iOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.29.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.28.1"
+    public static let version = "0.29.0"
     private let baseURL: URL
     private let token: String?
 
@@ -32,6 +32,61 @@ public actor JouleDBClient {
 
     public func powerhouseSuite() async throws -> [String: Any] {
         try await postJSON(path: "/api/v1/bench/v1_powerhouse", body: [:])
+    }
+
+    public func forkWorld(name: String, parent: String = "main") async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/worlds/fork", body: ["name": name, "parent": parent])
+    }
+
+    public func listWorldTournaments() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/worlds/tournaments")
+    }
+
+    public func ingestScholarSeam(seam: String, payload: [String: Any]? = nil, rawText: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["seam": seam]
+        if let payload = payload { body["payload"] = payload }
+        if let rawText = rawText { body["raw_text"] = rawText }
+        return try await postJSON(path: "/api/v1/scholar/ingest", body: body)
+    }
+
+    public func distinguishScholar(_ queryText: String, limit: Int = 8) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/scholar/distinguish", body: ["query_text": queryText, "limit": limit])
+    }
+
+    public func verifyDistinctionReceipt(coseSign1Hex: String, verifyingKeyHex: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["cose_sign1_hex": coseSign1Hex]
+        if let verifyingKeyHex = verifyingKeyHex { body["verifying_key_hex"] = verifyingKeyHex }
+        return try await postJSON(path: "/api/v1/scholar/verify", body: body)
+    }
+
+    public func scholarConformance() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/scholar/conformance")
+    }
+
+    public func listDistinctionReceipts() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/scholar/receipts")
+    }
+
+    public func listMorphicBasins() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/scholar/basins")
+    }
+
+    private func getJSON(path: String) async throws -> [String: Any] {
+        guard let endpoint = URL(string: baseURL.absoluteString + path) else {
+            throw URLError(.badURL)
+        }
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "GET"
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let token = token {
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        }
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        if let httpResp = resp as? HTTPURLResponse, httpResp.statusCode >= 400 {
+            throw URLError(.badServerResponse)
+        }
+        let decoded = try JSONSerialization.jsonObject(with: data)
+        return (decoded as? [String: Any]) ?? [:]
     }
 
     private func postJSON(path: String, body: [String: Any]) async throws -> [String: Any] {

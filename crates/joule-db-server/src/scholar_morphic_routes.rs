@@ -25,15 +25,43 @@ use axum::{
     response::IntoResponse,
     routing::{get, post},
 };
+use ed25519_dalek::{SigningKey, VerifyingKey};
 use joule_db_amorphic::morphic_distinction::{
     DeformableAttractorStore, MorphicClaimInput, MorphicDistinctionOutcome,
     MorphicDistinctionQuery, SeamIngestReport,
 };
+use joule_db_ledger::distinction_receipt::{
+    PPD_RECEIPT_TAG, PricePerDistinctionReceipt as CosePpdReceipt, SELF_CHECKED_PROVENANCE_LABEL,
+    golden_conformance_receipt_v1, verify_ppd_cose_sign1_with_kid,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
+
+/// Signed cross-repo RFC 9052 `COSE_Sign1` (`scholar-jouledb-ppd/1`) envelope paired with a distinction receipt.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SignedDistinctionEnvelope {
+    pub receipt_id: String,
+    pub ppd_receipt_tag: String,
+    pub provenance_posture: String,
+    pub kid: String,
+    pub verifying_key_hex: String,
+    pub claim_root_hex: String,
+    pub core_blake3_hex: String,
+    pub cose_blake3_hex: String,
+    pub cose_sign1_hex: String,
+    pub non_arbiter: bool,
+    pub unmetered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub measured_pj: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_pj: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub est_pj: Option<u64>,
+}
 
 /// Pure-Rust Linux `/sys/class/powercap/intel-rapl` package energy reader (`0` `unsafe`).
 #[derive(Debug, Clone)]
@@ -91,6 +119,9 @@ pub struct ScholarMorphicRuntime {
     store: Arc<RwLock<DeformableAttractorStore>>,
     five_axis_claims: Arc<RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>>,
     rapl_channels: Arc<Vec<RaplSysfsChannel>>,
+    signing_key: Arc<SigningKey>,
+    signing_kid: Arc<String>,
+    cose_envelopes: Arc<RwLock<HashMap<String, SignedDistinctionEnvelope>>>,
 }
 
 impl Default for ScholarMorphicRuntime {
@@ -101,12 +132,24 @@ impl Default for ScholarMorphicRuntime {
 
 impl ScholarMorphicRuntime {
     pub fn new() -> Self {
+        let seed_bytes: [u8; 32] = std::env::var("JOULEDB_PPD_SIGNING_SEED_HEX")
+            .ok()
+            .and_then(|s| hex::decode(s.trim()).ok())
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            .unwrap_or_else(|| *blake3::hash(b"jouledb-scholar-ppd-self-checked-node-v1").as_bytes());
+        let kid = std::env::var("JOULEDB_PPD_SIGNING_KID")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "jouledb-scholar-ppd-node-v1".to_string());
         Self {
             store: Arc::new(RwLock::new(DeformableAttractorStore::new())),
             five_axis_claims: Arc::new(RwLock::new(
                 joule_db_amorphic::scholar_morphic::MorphicClaimStore::new(),
             )),
             rapl_channels: Arc::new(RaplSysfsChannel::discover()),
+            signing_key: Arc::new(SigningKey::from_bytes(&seed_bytes)),
+            signing_kid: Arc::new(kid),
+            cose_envelopes: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -115,6 +158,10 @@ impl ScholarMorphicRuntime {
         &self,
     ) -> Arc<RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>> {
         self.five_axis_claims.clone()
+    }
+
+    pub fn verifying_key_hex(&self) -> String {
+        hex::encode(self.signing_key.verifying_key().to_bytes())
     }
 
     fn read_total_rapl_uj(&self) -> Option<Vec<u64>> {
@@ -145,43 +192,202 @@ impl ScholarMorphicRuntime {
 
     /// Execute a morphic distinction query, measuring physical RAPL package joules (`reported_j`)
     /// when readable on bare-metal Linux (optionally averaging across `calibrate_iters` `1..=256`
-    /// passes when a single sub-millisecond pass falls below RAPL's ~`61 µJ` counter quantum).
+    /// passes when a single sub-millisecond pass falls below RAPL's ~`61 µJ` counter quantum),
+    /// and sign an RFC 9052 `COSE_Sign1` (`scholar-jouledb-ppd/1`) receipt envelope.
     pub fn distinguish_metered(
         &self,
         query: &MorphicDistinctionQuery,
         calibrate_iters: usize,
     ) -> Result<MorphicDistinctionOutcome, String> {
-        let iters = calibrate_iters.clamp(1, 256);
-        let mut guard = self
-            .store
-            .write()
-            .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+        let (outcome, _env) = self.distinguish_metered_signed(query, calibrate_iters)?;
+        Ok(outcome)
+    }
 
-        // Measure physical RAPL package energy (`reported_j`) across pure read-only XNOR+POPCNT
-        // attractor resonance passes before committing the single immutable receipt:
-        let rapl_start = self.read_total_rapl_uj();
-        let hw_sample: Option<(f64, &str)> = if let Some(ref b_uj) = rapl_start {
-            let mut acc_bits = 0u64;
-            let reps = iters.max(1);
-            for _ in 0..reps {
-                acc_bits = acc_bits.wrapping_add(guard.dry_probe_resonance(query));
-            }
-            std::hint::black_box(acc_bits);
-            if let Some(a_uj) = self.read_total_rapl_uj() {
-                let delta_j = self.diff_rapl_joules(b_uj, &a_uj) / (reps as f64);
-                if delta_j > 0.0 {
-                    Some((delta_j, "rapl-package"))
+    pub fn distinguish_metered_signed(
+        &self,
+        query: &MorphicDistinctionQuery,
+        calibrate_iters: usize,
+    ) -> Result<(MorphicDistinctionOutcome, SignedDistinctionEnvelope), String> {
+        let iters = calibrate_iters.clamp(1, 256);
+        let outcome = {
+            let mut guard = self
+                .store
+                .write()
+                .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+
+            // Measure physical RAPL package energy (`reported_j`) across pure read-only XNOR+POPCNT
+            // attractor resonance passes before committing the single immutable receipt:
+            let rapl_start = self.read_total_rapl_uj();
+            let hw_sample: Option<(f64, &str)> = if let Some(ref b_uj) = rapl_start {
+                let mut acc_bits = 0u64;
+                let reps = iters.max(1);
+                for _ in 0..reps {
+                    acc_bits = acc_bits.wrapping_add(guard.dry_probe_resonance(query));
+                }
+                std::hint::black_box(acc_bits);
+                if let Some(a_uj) = self.read_total_rapl_uj() {
+                    let delta_j = self.diff_rapl_joules(b_uj, &a_uj) / (reps as f64);
+                    if delta_j > 0.0 {
+                        Some((delta_j, "rapl-package"))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
             } else {
                 None
-            }
-        } else {
-            None
+            };
+
+            guard.distinguish(query, hw_sample)
         };
 
-        Ok(guard.distinguish(query, hw_sample))
+        let envelope = self.sign_outcome_cose(&outcome)?;
+        if let Ok(mut map) = self.cose_envelopes.write() {
+            map.insert(outcome.receipt.receipt_id.clone(), envelope.clone());
+        }
+        Ok((outcome, envelope))
+    }
+
+    fn sign_outcome_cose(
+        &self,
+        outcome: &MorphicDistinctionOutcome,
+    ) -> Result<SignedDistinctionEnvelope, String> {
+        let r = &outcome.receipt;
+        let claim_ids: Vec<String> = outcome.hits.iter().map(|h| h.content_cid.clone()).collect();
+        let basin_id = outcome
+            .hits
+            .first()
+            .map(|h| format!("basin:{}:{}", r.attractor_kind, h.basin_id))
+            .unwrap_or_else(|| format!("basin:{}:empty", r.attractor_kind));
+        let tx_time = chrono::DateTime::from_timestamp_millis(r.created_at_ms as i64)
+            .unwrap_or_else(chrono::Utc::now)
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let ledger_root: [u8; 32] = hex::decode(&r.merkle_root_hex)
+            .ok()
+            .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
+            .unwrap_or_else(|| *blake3::hash(r.merkle_root_hex.as_bytes()).as_bytes());
+        let hologram_bytes = (outcome.hits.len().max(1) as u64) * 1280;
+        let codebook_bytes = 384u64;
+        let retracted_count = outcome
+            .hits
+            .iter()
+            .filter(|h| h.verification_mask.to_ascii_lowercase().contains("retract"))
+            .count() as u64;
+
+        let mut ppd = CosePpdReceipt::new(
+            r.query_text.clone(),
+            basin_id,
+            tx_time,
+            &claim_ids,
+            ledger_root,
+            hologram_bytes,
+            codebook_bytes,
+            r.candidates_evaluated as u64,
+            r.states_distinguished as u64,
+            r.contradiction_dipoles_count as u64,
+            retracted_count,
+        );
+
+        let est_pj_val = ((r.candidates_evaluated.max(1) as u64).saturating_mul(180)).max(1);
+        if r.energy_evidence == "reported_j" {
+            let rep_pj = ((r.energy_joules.max(0.0) * 1e12).round() as u64).max(1);
+            ppd = ppd
+                .with_reported_pj(rep_pj, r.energy_source.clone())
+                .with_est_pj(est_pj_val);
+        } else {
+            let est_from_j = ((r.energy_joules.max(0.0) * 1e12).round() as u64).max(est_pj_val);
+            ppd = ppd.with_est_pj(est_from_j);
+        }
+
+        let core_cbor = ppd.signed_core_cbor().map_err(|e| e.to_string())?;
+        let cose_bytes = ppd
+            .sign_cose(&self.signing_key, &self.signing_kid)
+            .map_err(|e| e.to_string())?;
+        Ok(SignedDistinctionEnvelope {
+            receipt_id: r.receipt_id.clone(),
+            ppd_receipt_tag: PPD_RECEIPT_TAG.to_string(),
+            provenance_posture: SELF_CHECKED_PROVENANCE_LABEL.to_string(),
+            kid: (*self.signing_kid).clone(),
+            verifying_key_hex: self.verifying_key_hex(),
+            claim_root_hex: hex::encode(ppd.claim_root),
+            core_blake3_hex: hex::encode(blake3::hash(&core_cbor).as_bytes()),
+            cose_blake3_hex: hex::encode(blake3::hash(&cose_bytes).as_bytes()),
+            cose_sign1_hex: hex::encode(&cose_bytes),
+            non_arbiter: ppd.non_arbiter,
+            unmetered: ppd.unmetered,
+            measured_pj: ppd.measured_pj,
+            reported_pj: ppd.reported_pj,
+            est_pj: ppd.est_pj,
+        })
+    }
+
+    pub fn verify_cose_hex(
+        &self,
+        cose_sign1_hex: &str,
+        verifying_key_hex: Option<&str>,
+    ) -> Result<JsonValue, String> {
+        let cose_bytes = hex::decode(cose_sign1_hex.trim())
+            .map_err(|e| format!("invalid cose_sign1_hex: {e}"))?;
+        let vk: VerifyingKey = match verifying_key_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(vk_hex) => {
+                let raw = hex::decode(vk_hex)
+                    .map_err(|e| format!("invalid verifying_key_hex: {e}"))?;
+                let arr: [u8; 32] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| "verifying_key_hex must decode to 32 Ed25519 bytes".to_string())?;
+                VerifyingKey::from_bytes(&arr)
+                    .map_err(|e| format!("invalid Ed25519 public key: {e}"))?
+            }
+            None => self.signing_key.verifying_key(),
+        };
+        let (decoded, kid) =
+            verify_ppd_cose_sign1_with_kid(&cose_bytes, &vk).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "valid": true,
+            "ppd_receipt_tag": PPD_RECEIPT_TAG,
+            "provenance_posture": SELF_CHECKED_PROVENANCE_LABEL,
+            "kid": kid,
+            "verifying_key_hex": hex::encode(vk.to_bytes()),
+            "claim_root_hex": hex::encode(decoded.claim_root),
+            "ledger_root_hex": hex::encode(decoded.ledger_root),
+            "non_arbiter": decoded.non_arbiter,
+            "unmetered": decoded.unmetered,
+            "measured_j": decoded.measured_j(),
+            "reported_j": decoded.reported_j(),
+            "est_j": decoded.est_j(),
+            "reported_uj_per_distinction": decoded.reported_uj_per_distinction(),
+            "est_uj_per_distinction": decoded.est_uj_per_distinction(),
+            "decoded_receipt": decoded,
+        }))
+    }
+
+    pub fn conformance_vector_json() -> Result<JsonValue, String> {
+        let sk = SigningKey::from_bytes(&[7u8; 32]);
+        let vk = sk.verifying_key();
+        let kid = "scholar-jouledb-conformance-v1";
+        let receipt = golden_conformance_receipt_v1();
+        let core_cbor = receipt.signed_core_cbor().map_err(|e| e.to_string())?;
+        let cose_bytes = receipt.sign_cose(&sk, kid).map_err(|e| e.to_string())?;
+        let (verified, verified_kid) =
+            verify_ppd_cose_sign1_with_kid(&cose_bytes, &vk).map_err(|e| e.to_string())?;
+        Ok(json!({
+            "ok": true,
+            "ppd_receipt_tag": PPD_RECEIPT_TAG,
+            "provenance_posture": SELF_CHECKED_PROVENANCE_LABEL,
+            "kid": verified_kid,
+            "verifying_key_hex": hex::encode(vk.to_bytes()),
+            "claim_root_hex": hex::encode(receipt.claim_root),
+            "core_blake3_hex": hex::encode(blake3::hash(&core_cbor).as_bytes()),
+            "cose_blake3_hex": hex::encode(blake3::hash(&cose_bytes).as_bytes()),
+            "cose_byte_len": cose_bytes.len(),
+            "cose_sign1_hex": hex::encode(&cose_bytes),
+            "self_verified": verified == receipt,
+            "non_arbiter": receipt.non_arbiter,
+            "receipt": receipt,
+        }))
     }
 
     pub fn ingest_json_dispatch(&self, req: &ScholarIngestHttpRequest) -> Result<SeamIngestReport, String> {
@@ -346,12 +552,22 @@ impl ScholarMorphicRuntime {
             "receipt_blake3".into(),
             "merkle_root_hex".into(),
             "created_at_ms".into(),
+            "ppd_receipt_tag".into(),
+            "provenance_posture".into(),
+            "cose_blake3_hex".into(),
+            "cose_sign1_hex".into(),
         ];
+        let env_map = self
+            .cose_envelopes
+            .read()
+            .map(|m| m.clone())
+            .unwrap_or_default();
         let rows = match self.store.read() {
             Ok(g) => g
                 .receipts()
                 .iter()
                 .map(|r| {
+                    let env = env_map.get(&r.receipt_id);
                     vec![
                         json!(r.receipt_id),
                         json!(r.query_text),
@@ -373,6 +589,10 @@ impl ScholarMorphicRuntime {
                         json!(r.receipt_blake3),
                         json!(r.merkle_root_hex),
                         json!(r.created_at_ms),
+                        json!(PPD_RECEIPT_TAG),
+                        json!(SELF_CHECKED_PROVENANCE_LABEL),
+                        json!(env.map(|e| e.cose_blake3_hex.as_str())),
+                        json!(env.map(|e| e.cose_sign1_hex.as_str())),
                     ]
                 })
                 .collect(),
@@ -423,10 +643,11 @@ impl ScholarMorphicRuntime {
 
 pub fn is_morphic_sql(sql: &str) -> bool {
     let trimmed = sql.trim_start();
-    let up: String = trimmed.chars().take(28).collect::<String>().to_ascii_uppercase();
+    let up: String = trimmed.chars().take(32).collect::<String>().to_ascii_uppercase();
     up.starts_with("MORPHIC ")
         || up.starts_with("SHOW DISTINCTION RECEIPTS")
         || up.starts_with("SHOW MORPHIC BASINS")
+        || up.starts_with("SHOW SCHOLAR CONFORMANCE")
 }
 
 pub fn execute_morphic_sql(
@@ -444,6 +665,82 @@ pub fn execute_morphic_sql(
     if upper.starts_with("SHOW MORPHIC BASINS") {
         let (columns, rows) = rt.virtual_table_basins();
         return Ok(ok_query_resp(columns, rows, None, start.elapsed().as_millis() as u64, None));
+    }
+    if upper.starts_with("SHOW SCHOLAR CONFORMANCE") {
+        let v = ScholarMorphicRuntime::conformance_vector_json()
+            .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+        let cols = vec![
+            "ppd_receipt_tag".into(),
+            "provenance_posture".into(),
+            "verifying_key_hex".into(),
+            "claim_root_hex".into(),
+            "core_blake3_hex".into(),
+            "cose_blake3_hex".into(),
+            "cose_byte_len".into(),
+            "self_verified".into(),
+        ];
+        let rows = vec![vec![
+            v["ppd_receipt_tag"].clone(),
+            v["provenance_posture"].clone(),
+            v["verifying_key_hex"].clone(),
+            v["claim_root_hex"].clone(),
+            v["core_blake3_hex"].clone(),
+            v["cose_blake3_hex"].clone(),
+            v["cose_byte_len"].clone(),
+            v["self_verified"].clone(),
+        ]];
+        return Ok(ok_query_resp(cols, rows, None, start.elapsed().as_millis() as u64, None));
+    }
+
+    if let Some(rest_idx) = find_prefix_ci(trimmed, "MORPHIC VERIFY ") {
+        let rest = trimmed[rest_idx..].trim();
+        let cose_hex = extract_first_single_quoted(rest).ok_or_else(|| {
+            QueryErrorResponse::syntax_error(
+                "MORPHIC VERIFY expects a single-quoted COSE_Sign1 hex string",
+                1,
+                1,
+            )
+        })?;
+        let tail = after_first_single_quoted(rest);
+        let key_opt = if find_prefix_ci(tail.trim_start(), "KEY ").is_some() {
+            extract_first_single_quoted(&tail)
+        } else {
+            None
+        };
+        let verified = rt
+            .verify_cose_hex(&cose_hex, key_opt.as_deref())
+            .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+        let cols = vec![
+            "valid".into(),
+            "ppd_receipt_tag".into(),
+            "provenance_posture".into(),
+            "kid".into(),
+            "verifying_key_hex".into(),
+            "claim_root_hex".into(),
+            "non_arbiter".into(),
+            "unmetered".into(),
+            "reported_j".into(),
+            "est_j".into(),
+        ];
+        let rows = vec![vec![
+            verified["valid"].clone(),
+            verified["ppd_receipt_tag"].clone(),
+            verified["provenance_posture"].clone(),
+            verified["kid"].clone(),
+            verified["verifying_key_hex"].clone(),
+            verified["claim_root_hex"].clone(),
+            verified["non_arbiter"].clone(),
+            verified["unmetered"].clone(),
+            verified["reported_j"].clone(),
+            verified["est_j"].clone(),
+        ]];
+        return Ok(ok_query_resp(
+            cols,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
     }
 
     if let Some(rest_idx) = find_prefix_ci(trimmed, "MORPHIC INGEST ") {
@@ -779,15 +1076,53 @@ async fn handle_scholar_distinguish(
     Json(req): Json<ScholarDistinguishHttpRequest>,
 ) -> impl IntoResponse {
     let cal = req.calibrate_iters.unwrap_or(1);
-    match rt.distinguish_metered(&req.query, cal) {
-        Ok(outcome) => (
+    match rt.distinguish_metered_signed(&req.query, cal) {
+        Ok((outcome, cose_envelope)) => (
             StatusCode::OK,
             Json(json!({
                 "ok": true,
                 "hits": outcome.hits,
                 "receipt": outcome.receipt,
+                "cose_envelope": cose_envelope,
             })),
         ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "ok": false,
+                "error": err,
+            })),
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScholarVerifyHttpRequest {
+    pub cose_sign1_hex: String,
+    #[serde(default)]
+    pub verifying_key_hex: Option<String>,
+}
+
+async fn handle_scholar_verify(
+    State(rt): State<Arc<ScholarMorphicRuntime>>,
+    Json(req): Json<ScholarVerifyHttpRequest>,
+) -> impl IntoResponse {
+    match rt.verify_cose_hex(&req.cose_sign1_hex, req.verifying_key_hex.as_deref()) {
+        Ok(val) => (StatusCode::OK, Json(val)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "valid": false,
+                "error": err,
+            })),
+        ),
+    }
+}
+
+async fn handle_scholar_conformance() -> impl IntoResponse {
+    match ScholarMorphicRuntime::conformance_vector_json() {
+        Ok(val) => (StatusCode::OK, Json(val)),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -801,17 +1136,30 @@ async fn handle_scholar_distinguish(
 async fn handle_scholar_list_receipts(
     State(rt): State<Arc<ScholarMorphicRuntime>>,
 ) -> impl IntoResponse {
+    let env_map = rt
+        .cose_envelopes
+        .read()
+        .map(|m| m.clone())
+        .unwrap_or_default();
     match rt.store.read() {
-        Ok(g) => (
-            StatusCode::OK,
-            Json(json!({
-                "ok": true,
-                "count": g.receipts().len(),
-                "total_states_in_store": g.state_count(),
-                "active_basins": g.active_basin_count(),
-                "receipts": g.receipts(),
-            })),
-        ),
+        Ok(g) => {
+            let mut cose_list: Vec<SignedDistinctionEnvelope> = env_map.into_values().collect();
+            cose_list.sort_by(|a, b| a.receipt_id.cmp(&b.receipt_id));
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "ppd_receipt_tag": PPD_RECEIPT_TAG,
+                    "provenance_posture": SELF_CHECKED_PROVENANCE_LABEL,
+                    "verifying_key_hex": rt.verifying_key_hex(),
+                    "count": g.receipts().len(),
+                    "total_states_in_store": g.state_count(),
+                    "active_basins": g.active_basin_count(),
+                    "receipts": g.receipts(),
+                    "cose_envelopes": cose_list,
+                })),
+            )
+        }
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "ok": false, "error": "lock poisoned" })),
@@ -1169,6 +1517,11 @@ pub fn scholar_morphic_router(rt: Arc<ScholarMorphicRuntime>) -> Router {
         .route(
             "/api/v1/scholar/distinguish",
             post(handle_scholar_distinguish),
+        )
+        .route("/api/v1/scholar/verify", post(handle_scholar_verify))
+        .route(
+            "/api/v1/scholar/conformance",
+            get(handle_scholar_conformance),
         )
         .route("/api/v1/scholar/receipts", get(handle_scholar_list_receipts))
         .route("/api/v1/scholar/basins", get(handle_scholar_list_basins))

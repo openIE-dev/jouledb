@@ -820,6 +820,7 @@ impl DatabaseToolHandler {
             "scholar.list_receipts" => self.handle_scholar_list_receipts(&request),
             "morphic.distinguish_claims" => self.handle_morphic_distinguish_claims(&request),
             "ledger.verify_ppd_receipt" => self.handle_ledger_verify_ppd_receipt(&request),
+            "scholar.verify_receipt" => self.handle_scholar_verify_receipt(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2297,6 +2298,27 @@ impl DatabaseToolHandler {
             },
             Err(err) => Self::missing(&request.id, &err.to_string()),
         }
+    }
+
+    fn handle_scholar_verify_receipt(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(cose_hex) = request
+            .arguments
+            .get("cose_sign1_hex")
+            .or_else(|| request.arguments.get("cose_hex"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: cose_sign1_hex");
+        };
+        let mut sql = format!("MORPHIC VERIFY '{}'", cose_hex.replace('\'', "''"));
+        if let Some(vk) = request
+            .arguments
+            .get("verifying_key_hex")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            sql.push_str(&format!(" KEY '{}'", vk.replace('\'', "''")));
+        }
+        self.query_sql(&request.id, sql)
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {
