@@ -273,7 +273,7 @@ pollster = "0.4"
 
 # ── Numeric / DSP (SigQL) ─────────────────────────────────
 nom         = "8"
-nalgebra    = { version = "0.34", default-features = false, features = ["std"] }
+nalgebra    = { version = "0.35", default-features = false, features = ["std"] }
 num-complex = { version = "0.4", default-features = false, features = ["std", "serde"] }
 num-traits  = { version = "0.2", default-features = false, features = ["std"] }
 rustfft     = "6.4"
