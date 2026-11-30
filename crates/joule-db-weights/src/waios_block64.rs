@@ -2569,4 +2569,77 @@ mod tests {
         sec5[48..56].copy_from_slice(&0x1e3c_7fd0_5cb5_38deu64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0xfb4e_55e9);
     }
+
+    #[test]
+    fn weightdb_slot_i_ethosu_vela_2stage_pipeline_j28_l2_quorum_h57_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        // 1. 6-Way Vela-Pipeline-Distilled JOUARENA Slot I Quorum (dist_i = 832 < 1856 < 3828 < 7990 < 16029 < 32080, WAIOSWCP)!
+        let crc_d = 0x6391_7259u32;
+        let dig_d = 0xfef7_8cac_002e_30b3u64;
+        let crc_i = 0xe29b_fa23u32;
+        let dig_i = 0xbe09_523f_3215_0c53u64;
+        let mut wcp = [0u8; 48];
+        wcp[0..8].copy_from_slice(b"WAIOSWCP");
+        wcp[8..12].copy_from_slice(&15u32.to_le_bytes());
+        wcp[12..16].copy_from_slice(&16u32.to_le_bytes());
+        wcp[16..20].copy_from_slice(&6u32.to_le_bytes());
+        wcp[20..24].copy_from_slice(&crc_i.to_le_bytes());
+        wcp[24..32].copy_from_slice(&dig_i.to_le_bytes());
+        wcp[32..40].copy_from_slice(&dig_d.to_le_bytes());
+        wcp[40..48].copy_from_slice(&832u64.to_le_bytes());
+        let wcp_dig = fnv1a(&wcp);
+        assert_eq!(wcp_dig, 0x42ca_c6f9_968a_547a);
+
+        // 2. Twelfth Zero-Write Gate WAIOSPPG (Alif DK-E7 2-Stage Vela Residual Pipeline SRAM0->SRAM1 + J28 L2 0x88C0)!
+        let mut ppg = [0u8; 56];
+        ppg[0..8].copy_from_slice(b"WAIOSPPG");
+        ppg[8..12].copy_from_slice(&0x073Fu32.to_le_bytes());
+        ppg[12..16].copy_from_slice(&0x023E_0802u32.to_le_bytes());
+        ppg[16..20].copy_from_slice(&((5u32 << 16) | 1632u32).to_le_bytes());
+        ppg[20..24].copy_from_slice(&0x7773_dbb2u32.to_le_bytes());
+        ppg[24..32].copy_from_slice(&dig_i.to_le_bytes());
+        ppg[32..40].copy_from_slice(&0xe55a_c308_5847_1809u64.to_le_bytes());
+        ppg[40..48].copy_from_slice(&0x6cf9_d6cc_d997_0547u64.to_le_bytes());
+        ppg[48..56].copy_from_slice(&0x8e10_b250_7cd5_9d8du64.to_le_bytes());
+        assert_eq!(fnv1a(&ppg), 0x4d99_25d7_758d_e909);
+
+        // 3. Cold-Reboot S5 WAIOSRB2 with XMSS Leaf=1 (0x5d54_5186_ee5e_d2e2) -> 0x063c_90a6!
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let mig_dig = 0x0a72_8baa_fa23_27c2u64;
+        let rhm6_dig = 0x9656_39e1_7f5b_79ffu64;
+        let rvm1_dig = 0x764f_d96c_5ce9_ea6cu64;
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm6_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0xf7a1_b7c5_670d_bb95);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&dig_d.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&crc_d.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0x5d54_5186_ee5e_d2e2u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0x063c_90a6);
+    }
 }
