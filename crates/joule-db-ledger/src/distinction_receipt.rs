@@ -428,6 +428,96 @@ pub fn verify_ppd_cose_sign1_with_kid(
     Ok((receipt, kid))
 }
 
+/// Verified `scholar-jouledb-ppd/1` `COSE_Sign1` envelope report with orthogonal joule figures.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerifiedPpdReceiptEnvelope {
+    pub ok: bool,
+    pub verified: bool,
+    pub jc_receipt: String,
+    pub kid: Option<String>,
+    pub verifying_key_hex: String,
+    pub provenance_label: String,
+    pub non_arbiter: bool,
+    pub unmetered: bool,
+    pub measured_j: Option<f64>,
+    pub reported_j: Option<f64>,
+    pub est_j: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_pj: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_pj: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_pj: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_uj_per_distinction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_uj_per_distinction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub est_uj_per_distinction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensor: Option<String>,
+    pub claim_root_hex: String,
+    pub ledger_root_hex: String,
+    pub receipt: PricePerDistinctionReceipt,
+}
+
+fn decode_hex_trimmed(raw: &str, field: &str) -> Result<Vec<u8>> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    if stripped.is_empty() {
+        return Err(PpdReceiptError::Format(format!("{field} is empty")));
+    }
+    hex::decode(stripped).map_err(|e| PpdReceiptError::Format(format!("invalid {field} hex: {e}")))
+}
+
+/// Verify a hex-encoded `scholar-jouledb-ppd/1` `COSE_Sign1` envelope against a 32-byte Ed25519
+/// `verifying_key_hex`, returning the verified [`PricePerDistinctionReceipt`], `kid`, orthogonal
+/// joule figures (`measured_j`, `reported_j`, `est_j`, `unmetered`), and
+/// `provenance_label: "Signed Provenance · Self-Checked"`.
+pub fn verify_ppd_cose_sign1_hex(
+    cose_sign1_hex: &str,
+    verifying_key_hex: &str,
+) -> Result<VerifiedPpdReceiptEnvelope> {
+    let vk_vec = decode_hex_trimmed(verifying_key_hex, "verifying_key_hex")?;
+    let vk_bytes: [u8; 32] = vk_vec.try_into().map_err(|v: Vec<u8>| {
+        PpdReceiptError::Format(format!(
+            "verifying_key_hex must decode to 32 bytes, got {}",
+            v.len()
+        ))
+    })?;
+    let vk = VerifyingKey::from_bytes(&vk_bytes)
+        .map_err(|e| PpdReceiptError::Format(format!("invalid Ed25519 verifying key: {e}")))?;
+    let cose_bytes = decode_hex_trimmed(cose_sign1_hex, "cose_sign1_hex")?;
+    let (receipt, kid) = verify_ppd_cose_sign1_with_kid(&cose_bytes, &vk)?;
+
+    Ok(VerifiedPpdReceiptEnvelope {
+        ok: true,
+        verified: true,
+        jc_receipt: PPD_RECEIPT_TAG.to_string(),
+        kid,
+        verifying_key_hex: hex::encode(vk_bytes),
+        provenance_label: SELF_CHECKED_PROVENANCE_LABEL.to_string(),
+        non_arbiter: receipt.non_arbiter,
+        unmetered: receipt.unmetered,
+        measured_j: receipt.measured_j(),
+        reported_j: receipt.reported_j(),
+        est_j: receipt.est_j(),
+        measured_pj: receipt.measured_pj,
+        reported_pj: receipt.reported_pj,
+        est_pj: receipt.est_pj,
+        measured_uj_per_distinction: receipt.measured_uj_per_distinction(),
+        reported_uj_per_distinction: receipt.reported_uj_per_distinction(),
+        est_uj_per_distinction: receipt.est_uj_per_distinction(),
+        sensor: receipt.sensor.clone(),
+        claim_root_hex: hex::encode(receipt.claim_root),
+        ledger_root_hex: hex::encode(receipt.ledger_root),
+        receipt,
+    })
+}
+
 /// Canonical v1 cross-repo golden conformance receipt shared between `media-scholar` and `jouledb`.
 #[must_use]
 pub fn golden_conformance_receipt_v1() -> PricePerDistinctionReceipt {
@@ -808,5 +898,24 @@ mod tests {
         let mid = env.len() / 2;
         env[mid] ^= 0x01;
         assert!(verify_ppd_cose_sign1(&env, &vk).is_err());
+    }
+
+    #[test]
+    fn hex_envelope_verifier_returns_orthogonal_joules_and_provenance_label() {
+        let sk = SigningKey::from_bytes(&[11u8; 32]);
+        let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let cose_hex = hex::encode(
+            golden_conformance_receipt_v1()
+                .sign_cose(&sk, "ed25519:scholar-jcr1")
+                .expect("sign"),
+        );
+        let out = verify_ppd_cose_sign1_hex(&cose_hex, &vk_hex).expect("verify hex");
+        assert!(out.ok && out.verified && out.non_arbiter && !out.unmetered);
+        assert_eq!(out.jc_receipt, PPD_RECEIPT_TAG);
+        assert_eq!(out.kid.as_deref(), Some("ed25519:scholar-jcr1"));
+        assert_eq!(out.provenance_label, SELF_CHECKED_PROVENANCE_LABEL);
+        assert_eq!(out.measured_j, None);
+        assert!((out.reported_j.expect("reported_j") - 0.000_280).abs() < 1e-12);
+        assert!((out.est_j.expect("est_j") - 720e-12).abs() < 1e-18);
     }
 }

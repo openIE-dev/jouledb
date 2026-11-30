@@ -89,6 +89,7 @@ impl RaplSysfsChannel {
 #[derive(Clone)]
 pub struct ScholarMorphicRuntime {
     store: Arc<RwLock<DeformableAttractorStore>>,
+    five_axis_claims: Arc<RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>>,
     rapl_channels: Arc<Vec<RaplSysfsChannel>>,
 }
 
@@ -102,8 +103,18 @@ impl ScholarMorphicRuntime {
     pub fn new() -> Self {
         Self {
             store: Arc::new(RwLock::new(DeformableAttractorStore::new())),
+            five_axis_claims: Arc::new(RwLock::new(
+                joule_db_amorphic::scholar_morphic::MorphicClaimStore::new(),
+            )),
             rapl_channels: Arc::new(RaplSysfsChannel::discover()),
         }
+    }
+
+    #[must_use]
+    pub fn five_axis_claims_handle(
+        &self,
+    ) -> Arc<RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>> {
+        self.five_axis_claims.clone()
     }
 
     fn read_total_rapl_uj(&self) -> Option<Vec<u64>> {
@@ -833,6 +844,325 @@ async fn handle_scholar_list_basins(
     }
 }
 
+fn parse_modality_tag(raw: Option<&str>) -> joule_db_amorphic::scholar_morphic::ModalityTag {
+    use joule_db_amorphic::scholar_morphic::ModalityTag;
+    match raw.unwrap_or("document").trim().to_ascii_lowercase().as_str() {
+        "audio" | "spoken" => ModalityTag::Audio,
+        "video" => ModalityTag::Video,
+        "image" => ModalityTag::Image,
+        "sensor3d" | "sensor_3d" | "physical_sensor" => ModalityTag::Sensor3D,
+        "danmaku" | "danmaku_seam" | "bilibili" => ModalityTag::DanmakuSeam,
+        "podcast" | "podcast_seam" | "rss" => ModalityTag::PodcastSeam,
+        _ => ModalityTag::Document,
+    }
+}
+
+fn parse_stance_polarity(raw: Option<&str>) -> joule_db_amorphic::scholar_morphic::StancePolarity {
+    use joule_db_amorphic::scholar_morphic::StancePolarity;
+    match raw
+        .unwrap_or("observation")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "support" | "pro" | "affirm" => StancePolarity::Support,
+        "challenge" | "con" | "dispute" | "oppose" => StancePolarity::Challenge,
+        "synthesis" | "compare" => StancePolarity::Synthesis,
+        "question" | "open_question" => StancePolarity::Question,
+        _ => StancePolarity::Observation,
+    }
+}
+
+fn parse_spatial_locator(val: Option<&JsonValue>) -> joule_db_amorphic::scholar_morphic::SpatialLocator {
+    use joule_db_amorphic::scholar_morphic::SpatialLocator;
+    let Some(v) = val else {
+        return SpatialLocator::None;
+    };
+    if let Ok(loc) = serde_json::from_value::<SpatialLocator>(v.clone()) {
+        if !matches!(loc, SpatialLocator::None) {
+            return loc;
+        }
+    }
+    if let Some(obj) = v.as_object() {
+        if let Some(page) = obj.get("page").and_then(JsonValue::as_u64) {
+            let region = obj
+                .get("region")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("body")
+                .to_string();
+            return SpatialLocator::PageRegion {
+                page: page as u32,
+                region,
+            };
+        }
+        if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (
+            obj.get("x0").and_then(JsonValue::as_f64),
+            obj.get("y0").and_then(JsonValue::as_f64),
+            obj.get("x1").and_then(JsonValue::as_f64),
+            obj.get("y1").and_then(JsonValue::as_f64),
+        ) {
+            return SpatialLocator::Bbox2D {
+                x0: x0 as f32,
+                y0: y0 as f32,
+                x1: x1 as f32,
+                y1: y1 as f32,
+            };
+        }
+        if let (Some(x_mm), Some(y_mm), Some(z_mm)) = (
+            obj.get("x_mm").and_then(JsonValue::as_i64),
+            obj.get("y_mm").and_then(JsonValue::as_i64),
+            obj.get("z_mm").and_then(JsonValue::as_i64),
+        ) {
+            let radius_mm = obj
+                .get("radius_mm")
+                .and_then(JsonValue::as_u64)
+                .unwrap_or(100) as u32;
+            return SpatialLocator::Struct3D {
+                x_mm: x_mm as i32,
+                y_mm: y_mm as i32,
+                z_mm: z_mm as i32,
+                radius_mm,
+            };
+        }
+    }
+    SpatialLocator::None
+}
+
+fn parse_freq_band(val: Option<&JsonValue>) -> Option<(u32, u32)> {
+    let arr = val?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let lo = arr[0].as_u64()? as u32;
+    let hi = arr[1].as_u64()? as u32;
+    Some((lo, hi.max(lo)))
+}
+
+fn parse_time_window(val: Option<&JsonValue>) -> Option<(u64, u64)> {
+    let arr = val?.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let t0 = arr[0].as_u64()?;
+    let t1 = arr[1].as_u64()?;
+    Some((t0, t1.max(t0)))
+}
+
+/// Ingest optional 5-axis claims / Bilibili / Podcasting 2.0 seams and execute a 5-axis
+/// (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) `MorphicClaimStore::distinguish` query.
+pub fn execute_five_axis_distinguish_claims(
+    store: &RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>,
+    args: &JsonValue,
+) -> Result<JsonValue, String> {
+    use joule_db_amorphic::scholar_morphic::{
+        BilibiliSeamPacket, MorphicClaimAtom, MorphicQuery, PodcastWaiSeamPacket, SpatialLocator,
+    };
+
+    let mut ingested_addresses: Vec<String> = Vec::new();
+    let needs_write = args.get("claims").and_then(JsonValue::as_array).is_some_and(|a| !a.is_empty())
+        || args.get("bilibili_seam").is_some_and(|v| !v.is_null())
+        || args.get("podcast_seam").is_some_and(|v| !v.is_null())
+        || args
+            .get("retract_claim_ids")
+            .and_then(JsonValue::as_array)
+            .is_some_and(|a| !a.is_empty());
+
+    if needs_write {
+        let mut guard = store
+            .write()
+            .map_err(|_| "five-axis morphic claim store lock poisoned".to_string())?;
+        if let Some(claims) = args.get("claims").and_then(JsonValue::as_array) {
+            for (idx, item) in claims.iter().enumerate() {
+                let quote = item
+                    .get("quote")
+                    .or_else(|| item.get("statement"))
+                    .or_else(|| item.get("text"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if quote.is_empty() {
+                    continue;
+                }
+                let claim_id = item
+                    .get("claim_id")
+                    .or_else(|| item.get("id"))
+                    .and_then(JsonValue::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("claim:auto:{idx}"));
+                let modality = parse_modality_tag(item.get("modality").and_then(JsonValue::as_str));
+                let media_url = item
+                    .get("media_url")
+                    .or_else(|| item.get("citation"))
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("scholar://inline")
+                    .to_string();
+                let t_start_ms = item.get("t_start_ms").and_then(JsonValue::as_u64).unwrap_or(0);
+                let t_end_ms = item
+                    .get("t_end_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or_else(|| t_start_ms.saturating_add(1_000));
+                let speaker = item
+                    .get("speaker")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                let polarity =
+                    parse_stance_polarity(item.get("stance_polarity").and_then(JsonValue::as_str));
+
+                let mut atom = MorphicClaimAtom::new(
+                    claim_id,
+                    modality,
+                    media_url,
+                    t_start_ms,
+                    t_end_ms,
+                    quote.to_string(),
+                    speaker,
+                    polarity,
+                );
+                let band = parse_freq_band(item.get("frequency_band_hz"));
+                let saliency = item
+                    .get("saliency_score")
+                    .and_then(JsonValue::as_f64)
+                    .unwrap_or(0.5);
+                if band.is_some() || item.get("saliency_score").is_some() {
+                    atom = atom.with_frequency(band, saliency);
+                }
+                let spatial = parse_spatial_locator(item.get("spatial"));
+                if !matches!(spatial, SpatialLocator::None) {
+                    atom = atom.with_spatial(spatial);
+                }
+                if let Some(grp) = item
+                    .get("stance_group")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    atom = atom.with_stance_group(grp);
+                }
+                if let Some(contra) = item.get("contradicts").and_then(JsonValue::as_array) {
+                    let ids: Vec<String> = contra
+                        .iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect();
+                    if !ids.is_empty() {
+                        atom = atom.with_contradicts(ids);
+                    }
+                }
+                if let Some(ret) = item.get("retracted").and_then(JsonValue::as_bool) {
+                    atom = atom.with_retracted(ret);
+                }
+                let addr = guard.ingest_atom(atom);
+                ingested_addresses.push(addr.basin_id());
+            }
+        }
+        if let Some(bili_val) = args.get("bilibili_seam").filter(|v| !v.is_null()) {
+            let pkt: BilibiliSeamPacket = serde_json::from_value(bili_val.clone())
+                .map_err(|e| format!("invalid bilibili_seam packet: {e}"))?;
+            for addr in guard.ingest_bilibili_seam(&pkt) {
+                ingested_addresses.push(addr.basin_id());
+            }
+        }
+        if let Some(pod_val) = args.get("podcast_seam").filter(|v| !v.is_null()) {
+            let pkt: PodcastWaiSeamPacket = serde_json::from_value(pod_val.clone())
+                .map_err(|e| format!("invalid podcast_seam packet: {e}"))?;
+            for addr in guard.ingest_podcast_wai_seam(&pkt) {
+                ingested_addresses.push(addr.basin_id());
+            }
+        }
+        if let Some(ret_ids) = args.get("retract_claim_ids").and_then(JsonValue::as_array) {
+            for cid in ret_ids.iter().filter_map(JsonValue::as_str) {
+                let _ = guard.mark_retracted(cid);
+            }
+        }
+    }
+
+    let query_text = args
+        .get("query")
+        .or_else(|| args.get("query_text"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+    let top_k = args
+        .get("top_k")
+        .or_else(|| args.get("limit"))
+        .and_then(JsonValue::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 128) as usize;
+
+    let mut mq = MorphicQuery::for_text(query_text, top_k);
+    if let Some((t0, t1)) = parse_time_window(args.get("time_window_ms")) {
+        let media = args
+            .get("media_url")
+            .and_then(JsonValue::as_str)
+            .unwrap_or("");
+        mq = mq.with_time(media, t0, t1);
+    }
+    mq.frequency_band_hz = parse_freq_band(args.get("frequency_band_hz"));
+    mq.saliency_hint = args.get("saliency_hint").and_then(JsonValue::as_f64);
+    let q_spatial = parse_spatial_locator(args.get("spatial"));
+    if !matches!(q_spatial, SpatialLocator::None) {
+        mq.spatial = Some(q_spatial);
+    }
+    if let Some(pol_str) = args
+        .get("stance_polarity")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        let pol = parse_stance_polarity(Some(pol_str));
+        let spk = args
+            .get("speaker")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_string);
+        mq = mq.with_stance(pol, spk);
+    }
+
+    let guard = store
+        .read()
+        .map_err(|_| "five-axis morphic claim store lock poisoned".to_string())?;
+    let outcome = guard.distinguish(&mq);
+    let total_bytes = outcome.footprint.total_bytes();
+
+    Ok(json!({
+        "ok": true,
+        "query_text": outcome.query_text,
+        "basin_id": outcome.winning_basin_id,
+        "winning_basin_id": outcome.winning_basin_id,
+        "candidates_probed": outcome.candidates_probed,
+        "states_distinguished": outcome.states_distinguished,
+        "distinguished_claims": outcome.distinguished_claims,
+        "contradictions_surfaced": outcome.contradictions_surfaced,
+        "contradictions_surfaced_count": outcome.contradictions_surfaced.len(),
+        "retracted_count": outcome.retracted_count,
+        "non_arbiter": outcome.non_arbiter,
+        "footprint": {
+            "active_attractors": outcome.footprint.active_attractors,
+            "subbasin_count": outcome.footprint.subbasin_count,
+            "leaf_count": outcome.footprint.leaf_count,
+            "hologram_bytes": outcome.footprint.hologram_bytes,
+            "codebook_bytes": outcome.footprint.codebook_bytes,
+            "materialized_leaf_bytes": outcome.footprint.materialized_leaf_bytes,
+            "total_bytes": total_bytes,
+        },
+        "ingested_addresses": ingested_addresses,
+        "estimated_probe_pj": outcome.estimated_probe_pj,
+        "axes": ["semantic", "time", "frequency", "spatial", "stance"],
+    }))
+}
+
+async fn handle_morphic_distinguish_claims_http(
+    State(rt): State<Arc<ScholarMorphicRuntime>>,
+    Json(body): Json<JsonValue>,
+) -> impl IntoResponse {
+    match execute_five_axis_distinguish_claims(&rt.five_axis_claims, &body) {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
 pub fn scholar_morphic_router(rt: Arc<ScholarMorphicRuntime>) -> Router {
     Router::new()
         .route("/api/v1/scholar/ingest", post(handle_scholar_ingest))
@@ -842,5 +1172,9 @@ pub fn scholar_morphic_router(rt: Arc<ScholarMorphicRuntime>) -> Router {
         )
         .route("/api/v1/scholar/receipts", get(handle_scholar_list_receipts))
         .route("/api/v1/scholar/basins", get(handle_scholar_list_basins))
+        .route(
+            "/api/v1/morphic/distinguish",
+            post(handle_morphic_distinguish_claims_http),
+        )
         .with_state(rt)
 }

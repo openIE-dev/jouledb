@@ -6,7 +6,8 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::{Json, Router, routing::get};
+use axum::{Json, Router, routing::{get, post}};
+use crate::distinction_receipt::verify_ppd_cose_sign1_hex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -269,6 +270,37 @@ async fn ledger_stats(State(state): State<LedgerVerifyState>) -> impl IntoRespon
     })
 }
 
+/// Request body for `POST /api/v1/ledger/ppd/verify`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VerifyPpdHttpRequest {
+    #[serde(default, alias = "envelope_hex", alias = "cose_hex")]
+    pub cose_sign1_hex: String,
+    #[serde(default, alias = "public_key_hex")]
+    pub verifying_key_hex: String,
+}
+
+async fn verify_ppd_receipt_http(Json(req): Json<VerifyPpdHttpRequest>) -> impl IntoResponse {
+    match verify_ppd_cose_sign1_hex(&req.cose_sign1_hex, &req.verifying_key_hex) {
+        Ok(verified) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(verified).unwrap_or_else(|_| serde_json::json!({"ok": true}))),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "verified": false,
+                "error": err.to_string(),
+            })),
+        ),
+    }
+}
+
+/// Stateless router exposing `POST /api/v1/ledger/ppd/verify` even when no batch store is attached.
+pub fn ppd_verify_routes() -> Router {
+    Router::new().route("/api/v1/ledger/ppd/verify", post(verify_ppd_receipt_http))
+}
+
 /// Build the ledger verification router.
 pub fn ledger_routes(state: LedgerVerifyState) -> Router {
     Router::new()
@@ -281,6 +313,7 @@ pub fn ledger_routes(state: LedgerVerifyState) -> Router {
         .route("/api/v1/ledger/batches/{batch_id}", get(get_batch))
         .route("/api/v1/ledger/stats", get(ledger_stats))
         .with_state(state)
+        .merge(ppd_verify_routes())
 }
 
 #[cfg(test)]
@@ -407,5 +440,66 @@ mod tests {
         assert_eq!(stats.by_device.len(), 2);
         assert!((stats.by_device["cpu"] - 1000.0).abs() < 1e-10);
         assert!((stats.by_device["gpu"] - 2000.0).abs() < 1e-10);
+    }
+
+    #[tokio::test]
+    async fn test_verify_ppd_receipt_http_ok_and_tamper_rejected() {
+        use crate::distinction_receipt::{
+            PPD_RECEIPT_TAG, SELF_CHECKED_PROVENANCE_LABEL, golden_conformance_receipt_v1,
+        };
+        use ed25519_dalek::SigningKey;
+
+        let sk = SigningKey::from_bytes(&[19u8; 32]);
+        let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+        let cose_bytes = golden_conformance_receipt_v1()
+            .sign_cose(&sk, "ed25519:http-test")
+            .unwrap();
+        let cose_hex = hex::encode(&cose_bytes);
+
+        let app = ledger_routes(test_state());
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/ledger/ppd/verify")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "cose_sign1_hex": cose_hex,
+                    "verifying_key_hex": vk_hex,
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1_000_000)
+            .await
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(val["verified"], true);
+        assert_eq!(val["jc_receipt"], PPD_RECEIPT_TAG);
+        assert_eq!(val["kid"], "ed25519:http-test");
+        assert_eq!(val["provenance_label"], SELF_CHECKED_PROVENANCE_LABEL);
+        assert_eq!(val["non_arbiter"], true);
+        assert_eq!(val["unmetered"], false);
+        assert!(val["measured_j"].is_null());
+        assert!((val["reported_j"].as_f64().unwrap() - 0.000_280).abs() < 1e-12);
+
+        let mut bad = cose_bytes;
+        let bad_last = bad.len() - 1;
+        bad[bad_last] ^= 0x55;
+        let bad_req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/ledger/ppd/verify")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "cose_sign1_hex": hex::encode(bad),
+                    "verifying_key_hex": vk_hex,
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let bad_resp = app.oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -7,7 +7,7 @@
 - **`24` Core `db.*` Tools** (`tools/list` default): SQL, KV, DDL, CoW branching (`db.branch_*`), vector search (`db.vector_*`), multi-tenant quotas, bitemporal agent memory (`db.memory_*`), durable workflows, queues, and energy budgets.
 - **`25` Optional Engine & Self-Check Extensions** (`tools/list` with `{"includeAgenticExtensions": true}`):
   - **Migration, ABI/PITR, SQL & Raft Smoke Checks:** `migrate.shadow_cutover`, `core.abi_and_pitr`, `query.sql2023_aqe_smoke`, `cluster.raft_simulation_smoke`, `deploy.iac_blueprint`, `bench.engine_smoke_suite`
-  - **Amorphic, Bridges & Security Controls Self-Tests:** `amorphic.unsilo_morph`, `amorphic.morph_rules_and_lens`, `amorphic.stream_corpus_scale`, `bridge.smoke_check`, `trust.controls_self_test`, `trust.sbom_cyclonedx`
+  - **Amorphic, Bridges & Security Controls Self-Tests:** `amorphic.unsilo_morph`, `amorphic.morph_rules_and_lens`, `amorphic.stream_corpus_scale`, `morphic.distinguish_claims`, `ledger.verify_ppd_receipt`, `scholar.ingest_seam`, `scholar.distinguish`, `scholar.list_receipts`, `bridge.smoke_check`, `trust.controls_self_test`, `trust.sbom_cyclonedx`
   - **Neurosymbolic Utilities & Operator Smoke Suites:** `synapse.continual_plasticity`, `graph.temporal_neighbor_smoke`, `crypto.pq_receipt_attest`, `text.multilingual_12script_smoke`, `eval.sql_dialect_repair`, `eval.grid_dsl_synthesize`, `eval.calibrate_abstention`, `eval.context_conflict_check`, `eval.math_sat_solver`, `eval.idempotency_policy_guard`, `eval.stl_safety_filter`, `db.operator_smoke_suite`, `db.agentfs_snapshot`.
 
 ---

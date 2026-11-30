@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.28.0
+ * @openie/jouledb v0.28.1
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.28.0";
+export const VERSION = "0.28.1";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -305,6 +305,43 @@ export class JouleDBClient {
   /** Inspect plastic DeformableAttractorStore basins, well depths, and spin-glass frustration indices. */
   async listMorphicBasins() {
     return this._request("GET", "/api/v1/scholar/basins");
+  }
+
+  /** Ingest/query claims in MorphicClaimStore across 5 axes (Semantic, Time, Frequency, Spatial, Stance) with non-arbiter contradiction surfacing and MorphicFootprint. */
+  async distinguishMorphicClaims(query = "", options = {}) {
+    return this._request("POST", "/api/v1/morphic/distinguish", {
+      query,
+      top_k: options.topK ?? options.top_k ?? 8,
+      claims: options.claims ?? [],
+      media_url: options.mediaUrl ?? options.media_url ?? null,
+      time_window_ms: options.timeWindowMs ?? options.time_window_ms ?? null,
+      frequency_band_hz: options.frequencyBandHz ?? options.frequency_band_hz ?? null,
+      saliency_hint: options.saliencyHint ?? options.saliency_hint ?? null,
+      spatial: options.spatial ?? null,
+      stance_polarity: options.stancePolarity ?? options.stance_polarity ?? null,
+      speaker: options.speaker ?? null,
+      bilibili_seam: options.bilibiliSeam ?? options.bilibili_seam ?? null,
+      podcast_seam: options.podcastSeam ?? options.podcast_seam ?? null,
+      retract_claim_ids: options.retractClaimIds ?? options.retract_claim_ids ?? [],
+    });
+  }
+
+  /** Snake_case alias for distinguishMorphicClaims. */
+  async distinguish_morphic_claims(query = "", options = {}) {
+    return this.distinguishMorphicClaims(query, options);
+  }
+
+  /** Verify a scholar-jouledb-ppd/1 COSE_Sign1 hex envelope against an Ed25519 verifying_key_hex via POST /api/v1/ledger/ppd/verify. */
+  async verifyPpdReceipt(coseSign1Hex, verifyingKeyHex) {
+    return this._request("POST", "/api/v1/ledger/ppd/verify", {
+      cose_sign1_hex: coseSign1Hex,
+      verifying_key_hex: verifyingKeyHex,
+    });
+  }
+
+  /** Snake_case alias for verifyPpdReceipt. */
+  async verify_ppd_receipt(coseSign1Hex, verifyingKeyHex) {
+    return this.verifyPpdReceipt(coseSign1Hex, verifyingKeyHex);
   }
 }
 

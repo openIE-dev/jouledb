@@ -73,7 +73,7 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, JsonValue) {
 #[tokio::test]
 async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_rest_and_mcp() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 86);
+    assert_eq!(tools.len(), 88);
     assert!(tools.iter().any(|t| t.name == "scholar.ingest_seam"));
     assert!(tools.iter().any(|t| t.name == "scholar.distinguish"));
     assert!(tools.iter().any(|t| t.name == "scholar.list_receipts"));
@@ -476,4 +476,124 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
     assert_eq!(st_rec_http, StatusCode::OK);
     assert_eq!(rec_http["count"], 4);
     assert_eq!(rec_http["total_states_in_store"], 1530);
+
+    // 8. Verify v0.28.1 `morphic.distinguish_claims` (5-axis MorphicClaimStore) & `ledger.verify_ppd_receipt` + HTTP routes
+    assert!(tools.iter().any(|t| t.name == "morphic.distinguish_claims"));
+    assert!(tools.iter().any(|t| t.name == "ledger.verify_ppd_receipt"));
+
+    let five_axis_mcp = mcp.call_tool(ToolCallRequest {
+        id: "mcp-4".into(),
+        tool: "morphic.distinguish_claims".into(),
+        arguments: HashMap::from([
+            ("query".into(), json!("room temperature flux pinning superconductivity")),
+            ("top_k".into(), json!(4)),
+            (
+                "claims".into(),
+                json!([
+                    {
+                        "claim_id": "claim:5ax:pro",
+                        "modality": "audio",
+                        "media_url": "https://scholar.askdavidc.ai/watch?v=lk99-a",
+                        "t_start_ms": 12000,
+                        "t_end_ms": 18000,
+                        "quote": "Room temperature flux pinning superconductivity observed in copper-substituted apatite.",
+                        "speaker": "Speaker A",
+                        "frequency_band_hz": [120, 3400],
+                        "saliency_score": 0.91,
+                        "spatial": { "page": 2, "region": "fig-1" },
+                        "stance_polarity": "support",
+                        "stance_group": "lk99-pinning",
+                        "retracted": true
+                    },
+                    {
+                        "claim_id": "claim:5ax:con",
+                        "modality": "document",
+                        "media_url": "https://scholar.askdavidc.ai/watch?v=lk99-b",
+                        "t_start_ms": 45000,
+                        "t_end_ms": 52000,
+                        "quote": "Ferromagnetic Cu2S impurity phases reproduce the apparent levitation without superconductivity.",
+                        "speaker": "Speaker B",
+                        "stance_polarity": "challenge",
+                        "stance_group": "lk99-pinning",
+                        "contradicts": ["claim:5ax:pro"]
+                    }
+                ]),
+            ),
+        ]),
+    });
+    assert!(five_axis_mcp.error.is_none(), "five_axis err: {:?}", five_axis_mcp.error);
+    let fa_res = five_axis_mcp.result.expect("five_axis result");
+    assert_eq!(fa_res["non_arbiter"], true);
+    assert!(fa_res["states_distinguished"].as_u64().unwrap_or(0) >= 1);
+    assert!(fa_res["contradictions_surfaced_count"].as_u64().unwrap_or(0) >= 1);
+    assert_eq!(fa_res["retracted_count"], 1);
+    assert!(fa_res["basin_id"].as_str().unwrap_or("").starts_with("attractor:"));
+    assert!(fa_res["footprint"]["hologram_bytes"].as_u64().unwrap_or(0) >= 1280);
+    assert!(fa_res["footprint"]["codebook_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(fa_res["footprint"]["materialized_leaf_bytes"].as_u64().unwrap_or(0) > 0);
+
+    let (st_fa_http, fa_http) = post_json(
+        &app,
+        "/api/v1/morphic/distinguish",
+        json!({
+            "query": "levitation impurity phases superconductivity",
+            "top_k": 4,
+            "claims": [
+                {
+                    "claim_id": "claim:http:1",
+                    "modality": "video",
+                    "media_url": "https://scholar.askdavidc.ai/watch?v=lk99-c",
+                    "t_start_ms": 5000,
+                    "t_end_ms": 9000,
+                    "quote": "Single-crystal X-ray diffraction isolates Cu2S phase transition near 385 K.",
+                    "stance_polarity": "observation",
+                    "stance_group": "lk99-pinning"
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st_fa_http, StatusCode::OK);
+    assert_eq!(fa_http["non_arbiter"], true);
+    assert!(fa_http["footprint"]["hologram_bytes"].as_u64().unwrap_or(0) >= 1280);
+
+    let sk = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+    let vk_hex = hex::encode(sk.verifying_key().to_bytes());
+    let cose_hex = hex::encode(
+        joule_db_ledger::golden_conformance_receipt_v1()
+            .sign_cose(&sk, "ed25519:e2e-v0281")
+            .expect("sign golden ppd"),
+    );
+
+    let mcp_ppd = mcp.call_tool(ToolCallRequest {
+        id: "mcp-5".into(),
+        tool: "ledger.verify_ppd_receipt".into(),
+        arguments: HashMap::from([
+            ("cose_sign1_hex".into(), json!(cose_hex)),
+            ("verifying_key_hex".into(), json!(vk_hex)),
+        ]),
+    });
+    assert!(mcp_ppd.error.is_none(), "mcp ppd err: {:?}", mcp_ppd.error);
+    let ppd_res = mcp_ppd.result.expect("ppd result");
+    assert_eq!(ppd_res["verified"], true);
+    assert_eq!(ppd_res["kid"], "ed25519:e2e-v0281");
+    assert_eq!(ppd_res["provenance_label"], "Signed Provenance · Self-Checked");
+    assert_eq!(ppd_res["non_arbiter"], true);
+    assert_eq!(ppd_res["unmetered"], false);
+    assert!(ppd_res["measured_j"].is_null());
+    assert!((ppd_res["reported_j"].as_f64().unwrap() - 0.000_280).abs() < 1e-12);
+
+    let ppd_app = joule_db_ledger::http::ppd_verify_routes();
+    let (st_ppd_http, ppd_http) = post_json(
+        &ppd_app,
+        "/api/v1/ledger/ppd/verify",
+        json!({
+            "cose_sign1_hex": cose_hex,
+            "verifying_key_hex": vk_hex,
+        }),
+    )
+    .await;
+    assert_eq!(st_ppd_http, StatusCode::OK);
+    assert_eq!(ppd_http["verified"], true);
+    assert_eq!(ppd_http["provenance_label"], "Signed Provenance · Self-Checked");
 }

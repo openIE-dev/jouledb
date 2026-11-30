@@ -1237,6 +1237,7 @@ impl Server {
         // MCP transport (SSE + JSON-RPC) — dispatches tools/call via DatabaseToolHandler
         let mcp_handler = Arc::new(
             mcp_bridge::DatabaseToolHandler::new(self.query_executor.clone())
+                .with_five_axis_claims(self.scholar_morphic.five_axis_claims_handle())
                 .with_ontology(self.kinetic_ontology_runtime.clone())
                 .with_router(self.joule_route_runtime.clone()),
         );
@@ -1317,14 +1318,14 @@ impl Server {
             .merge(live_migration::live_migration_router())
             .merge(distributed_jepsen_consensus::v1_powerhouse_router());
 
-        // Merge ledger verification routes (if ledger is enabled)
+        // Merge ledger verification routes (stateless PPD COSE_Sign1 verification is always mounted)
         let merged = if let Some(ref store) = self.ledger_store {
             let ledger_state = joule_db_ledger::http::LedgerVerifyState {
                 store: store.clone(),
             };
             merged.merge(joule_db_ledger::http::ledger_routes(ledger_state))
         } else {
-            merged
+            merged.merge(joule_db_ledger::http::ppd_verify_routes())
         };
 
         // Add fallback handler for dynamic API routes (DEFINE API endpoints)

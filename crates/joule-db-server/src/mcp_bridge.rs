@@ -39,6 +39,7 @@ pub struct DatabaseToolHandler {
     edge: Arc<EdgePopManager>,
     activity: Arc<ActivityTracker>,
     kinetic_ontology: Arc<crate::kinetic_ontology::KineticOntologyRuntime>,
+    five_axis_claims: Arc<std::sync::RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>>,
     joule_route: Option<Arc<crate::joule_route::JouleRouteRuntime>>,
     default_power: Option<String>,
     /// Session energy budget in microjoules. Stored and reported; never a gate.
@@ -60,10 +61,21 @@ impl DatabaseToolHandler {
             edge: Arc::new(EdgePopManager::new()),
             activity: Arc::new(ActivityTracker::new()),
             kinetic_ontology,
+            five_axis_claims: Arc::new(std::sync::RwLock::new(
+                joule_db_amorphic::scholar_morphic::MorphicClaimStore::new(),
+            )),
             joule_route: None,
             default_power: None,
             reported_budget_uj: AtomicU64::new(0),
         }
+    }
+
+    pub fn with_five_axis_claims(
+        mut self,
+        claims: Arc<std::sync::RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>>,
+    ) -> Self {
+        self.five_axis_claims = claims;
+        self
     }
 
     pub fn with_ontology(
@@ -806,6 +818,8 @@ impl DatabaseToolHandler {
             "scholar.ingest_seam" => self.handle_scholar_ingest_seam(&request),
             "scholar.distinguish" => self.handle_scholar_distinguish(&request),
             "scholar.list_receipts" => self.handle_scholar_list_receipts(&request),
+            "morphic.distinguish_claims" => self.handle_morphic_distinguish_claims(&request),
+            "ledger.verify_ppd_receipt" => self.handle_ledger_verify_ppd_receipt(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2243,6 +2257,46 @@ impl DatabaseToolHandler {
 
     fn handle_scholar_list_receipts(&self, request: &ToolCallRequest) -> ToolCallResponse {
         self.query_sql(&request.id, "SHOW DISTINCTION RECEIPTS".to_string())
+    }
+
+    fn handle_morphic_distinguish_claims(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let args_val = serde_json::to_value(&request.arguments)
+            .unwrap_or_else(|_| serde_json::json!({}));
+        match crate::scholar_morphic_routes::execute_five_axis_distinguish_claims(
+            &self.five_axis_claims,
+            &args_val,
+        ) {
+            Ok(val) => ToolCallResponse::success(request.id.clone(), val),
+            Err(err) => Self::missing(&request.id, &err),
+        }
+    }
+
+    fn handle_ledger_verify_ppd_receipt(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(cose_hex) = request
+            .arguments
+            .get("cose_sign1_hex")
+            .or_else(|| request.arguments.get("envelope_hex"))
+            .or_else(|| request.arguments.get("cose_hex"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: cose_sign1_hex");
+        };
+        let Some(vk_hex) = request
+            .arguments
+            .get("verifying_key_hex")
+            .or_else(|| request.arguments.get("public_key_hex"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: verifying_key_hex");
+        };
+
+        match joule_db_ledger::verify_ppd_cose_sign1_hex(cose_hex, vk_hex) {
+            Ok(verified) => match serde_json::to_value(verified) {
+                Ok(v) => ToolCallResponse::success(request.id.clone(), v),
+                Err(e) => Self::missing(&request.id, &format!("serialization error: {e}")),
+            },
+            Err(err) => Self::missing(&request.id, &err.to_string()),
+        }
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

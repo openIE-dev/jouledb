@@ -68,8 +68,8 @@ pub use collector::{CollectorMetrics, LedgerConfig, ReceiptCollector};
 pub use committer::{BatchCommitter, CommitterMetrics, ReceiptStore};
 pub use distinction_receipt::{
     PPD_RECEIPT_TAG, PpdReceiptError, PricePerDistinctionReceipt, SELF_CHECKED_PROVENANCE_LABEL,
-    blake3_merkle_root, golden_conformance_receipt_v1, verify_ppd_cose_sign1,
-    verify_ppd_cose_sign1_with_kid,
+    VerifiedPpdReceiptEnvelope, blake3_merkle_root, golden_conformance_receipt_v1,
+    verify_ppd_cose_sign1, verify_ppd_cose_sign1_hex, verify_ppd_cose_sign1_with_kid,
 };
 pub use error::LedgerError;
 pub use kulisch::{

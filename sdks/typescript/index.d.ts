@@ -152,6 +152,46 @@ export declare class JouleDBClient {
     }
   ): Promise<Record<string, unknown>>;
   listWorldTournaments(): Promise<Record<string, unknown>>;
+  ingestScholarSeam(
+    seam: string,
+    options?: Record<string, unknown>
+  ): Promise<Record<string, unknown>>;
+  distinguishScholar(
+    queryText?: string,
+    options?: Record<string, unknown>
+  ): Promise<Record<string, unknown>>;
+  listDistinctionReceipts(): Promise<Record<string, unknown>>;
+  listMorphicBasins(): Promise<Record<string, unknown>>;
+  distinguishMorphicClaims(
+    query?: string,
+    options?: {
+      topK?: number;
+      top_k?: number;
+      claims?: Record<string, unknown>[];
+      mediaUrl?: string | null;
+      timeWindowMs?: [number, number] | null;
+      frequencyBandHz?: [number, number] | null;
+      saliencyHint?: number | null;
+      spatial?: Record<string, unknown> | null;
+      stancePolarity?: string | null;
+      speaker?: string | null;
+      bilibiliSeam?: Record<string, unknown> | null;
+      podcastSeam?: Record<string, unknown> | null;
+      retractClaimIds?: string[];
+    }
+  ): Promise<Record<string, unknown>>;
+  distinguish_morphic_claims(
+    query?: string,
+    options?: Record<string, unknown>
+  ): Promise<Record<string, unknown>>;
+  verifyPpdReceipt(
+    coseSign1Hex: string,
+    verifyingKeyHex: string
+  ): Promise<Record<string, unknown>>;
+  verify_ppd_receipt(
+    coseSign1Hex: string,
+    verifyingKeyHex: string
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

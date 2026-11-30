@@ -1384,6 +1384,39 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             serde_json::json!({ "type": "object", "properties": {} }),
         ));
     }
+    tools.push(plain_tool(
+        "morphic.distinguish_claims",
+        "Ingest and distinguish claims in MorphicClaimStore across 5 orthogonal VSA axes (Semantic, Time, Frequency, Spatial, Stance), returning distinguished states, non-arbiter contradictions_surfaced, retracted_count, basin_id, and MorphicFootprint",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "query": { "type": "string", "description": "Semantic query text" },
+                "top_k": { "type": "integer", "description": "Maximum distinguished states to return (default 8)" },
+                "claims": { "type": "array", "description": "Optional claim atoms to ingest before querying", "items": { "type": "object" } },
+                "media_url": { "type": "string", "description": "Optional media URL for Time-axis binding" },
+                "time_window_ms": { "type": "array", "description": "Optional [t_start_ms, t_end_ms] probe window", "items": { "type": "integer" } },
+                "frequency_band_hz": { "type": "array", "description": "Optional [low_hz, high_hz] spectral probe", "items": { "type": "integer" } },
+                "saliency_hint": { "type": "number", "description": "Optional structural/PBP saliency hint in [0, 1]" },
+                "spatial": { "type": "object", "description": "Optional SpatialLocator (page/region, bbox2d, or 3D mm)" },
+                "stance_polarity": { "type": "string", "description": "Optional stance probe (support|challenge|observation|synthesis|question)" },
+                "speaker": { "type": "string", "description": "Optional speaker filter for Stance-axis probe" },
+                "bilibili_seam": { "type": "object", "description": "Optional Bilibili PBP + XML danmaku packet" },
+                "podcast_seam": { "type": "object", "description": "Optional Podcasting 2.0 / WAI-1 transcript packet" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "ledger.verify_ppd_receipt",
+        "Verify a scholar-jouledb-ppd/1 COSE_Sign1 hex envelope against an Ed25519 verifying_key_hex, returning the verified PricePerDistinctionReceipt, kid, orthogonal joules (measured_j, reported_j, est_j, unmetered), and Signed Provenance · Self-Checked",
+        serde_json::json!({
+            "type": "object",
+            "required": ["cose_sign1_hex", "verifying_key_hex"],
+            "properties": {
+                "cose_sign1_hex": { "type": "string", "description": "Hex-encoded RFC 9052 COSE_Sign1 Tag 18 envelope" },
+                "verifying_key_hex": { "type": "string", "description": "32-byte Ed25519 public verifying key in hex" }
+            }
+        }),
+    ));
     tools
 }
 

@@ -9,6 +9,14 @@ All notable changes to this release surface are documented here. Format follows 
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-11-30
+
+### Added
+- **5-Axis `MorphicClaimStore` MCP Tool (`morphic.distinguish_claims`), `scholar-jouledb-ppd/1` `COSE_Sign1` Verification (`ledger.verify_ppd_receipt` & `POST /api/v1/ledger/ppd/verify`), & Python/TypeScript SDK Sync (`86 -> 88` MCP Tools):**
+  - **`morphic.distinguish_claims` + `POST /api/v1/morphic/distinguish` (`crates/joule-db-server/src/{scholar_morphic_routes.rs,mcp_bridge.rs,mcp_transport.rs}`):** Exposes `joule_db_amorphic::scholar_morphic::MorphicClaimStore` directly to MCP hosts and HTTP clients across all 5 role-orthogonal `10,240`-bit VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`), supporting Bilibili PBP/danmaku and Podcasting 2.0/WAI-1 seam packets and returning distinguished states, side-by-side `contradictions_surfaced` (`non_arbiter = true`), `retracted_count` (`truth.lock` preservation), `basin_id`, and three-tier `MorphicFootprint` (`hologram_bytes`, `codebook_bytes`, `materialized_leaf_bytes`).
+  - **`ledger.verify_ppd_receipt` + `POST /api/v1/ledger/ppd/verify` (`crates/joule-db-ledger/src/{distinction_receipt.rs,http.rs}`):** Statelessly verifies any RFC 9052 `COSE_Sign1` (Tag `18`, `alg = -8` Ed25519, RFC 8949 §4.2.1 canonical CBOR) `scholar-jouledb-ppd/1` receipt envelope against an Ed25519 `verifying_key_hex`, enforcing `non_arbiter = true` and returning the decoded `PricePerDistinctionReceipt`, `kid`, strictly non-mixed joule channels (`measured_j`, `reported_j`, `est_j`, `unmetered`), and `provenance_label: "Signed Provenance · Self-Checked"`.
+  - **Python & TypeScript SDK Parity (`python/python/jouledb/__init__.py`, `sdks/typescript/`):** Adds `distinguish_morphic_claims(...)` / `distinguishMorphicClaims(...)` and `verify_ppd_receipt(...)` / `verifyPpdReceipt(...)` across both official client SDKs, plus documentation on pairing content-addressed morphic memory (`MorphicAddress` + `WorldCommit` CoW snapshots) with deterministic software automation pipelines.
+
 ## [0.28.0] - 2026-11-30
 
 ### Added

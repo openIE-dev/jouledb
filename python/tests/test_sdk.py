@@ -208,3 +208,74 @@ spec:
     assert st["etcd_disintermediated"] is True
     assert st["minted_sandbox_thermocaps"] >= 1
 
+
+
+def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = _json.loads(self.rfile.read(length).decode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            if self.path == "/api/v1/ledger/ppd/verify":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "verified": True,
+                            "jc_receipt": "scholar-jouledb-ppd/1",
+                            "kid": "ed25519:test",
+                            "verifying_key_hex": body["verifying_key_hex"],
+                            "provenance_label": "Signed Provenance · Self-Checked",
+                            "non_arbiter": True,
+                            "unmetered": False,
+                            "measured_j": None,
+                            "reported_j": 0.00028,
+                            "est_j": 7.2e-10,
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/morphic/distinguish":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "query_text": body["query"],
+                            "basin_id": "attractor:CompetitiveComparison#0:blake3:9a4f2c81e7b03d16",
+                            "states_distinguished": 2,
+                            "contradictions_surfaced": [],
+                            "retracted_count": 0,
+                            "non_arbiter": True,
+                            "footprint": {
+                                "hologram_bytes": 1280,
+                                "codebook_bytes": 128,
+                                "materialized_leaf_bytes": 512,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
+
+    srv = HTTPServer(("127.0.0.1", 0), _Handler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
+        v = conn.verify_ppd_receipt("d284", "aa" * 32)
+        assert v["verified"] is True
+        assert v["provenance_label"] == "Signed Provenance · Self-Checked"
+        assert v["non_arbiter"] is True
+
+        m = conn.distinguish_morphic_claims("flux pinning", top_k=4)
+        assert m["non_arbiter"] is True
+        assert m["footprint"]["hologram_bytes"] == 1280
+    finally:
+        srv.shutdown()
+        srv.server_close()

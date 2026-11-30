@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.28.0 client query, world snapshots, scholar morphic distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.28.0");
+test("@openie/jouledb v0.28.1 client query, world snapshots, scholar morphic distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.28.1");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -54,6 +54,29 @@ test("@openie/jouledb v0.28.0 client query, world snapshots, scholar morphic dis
       res.end(JSON.stringify({ ok: true, count: 1, receipts: [{ receipt_id: "ppd-1" }] }));
     } else if (req.url === "/api/v1/scholar/basins") {
       res.end(JSON.stringify({ ok: true, active_basins: 2, basins: [{ basin_id: 7, frustration_index: 0.5 }] }));
+    } else if (req.url === "/api/v1/morphic/distinguish") {
+      res.end(JSON.stringify({
+        ok: true,
+        basin_id: "attractor:CompetitiveComparison#0:blake3:9a4f2c81e7b03d16",
+        states_distinguished: 2,
+        contradictions_surfaced: [],
+        retracted_count: 1,
+        non_arbiter: true,
+        footprint: { hologram_bytes: 1280, codebook_bytes: 256, materialized_leaf_bytes: 640 },
+      }));
+    } else if (req.url === "/api/v1/ledger/ppd/verify") {
+      res.end(JSON.stringify({
+        ok: true,
+        verified: true,
+        jc_receipt: "scholar-jouledb-ppd/1",
+        kid: "ed25519:jcr1-v0281",
+        provenance_label: "Signed Provenance · Self-Checked",
+        non_arbiter: true,
+        unmetered: false,
+        measured_j: null,
+        reported_j: 0.00028,
+        est_j: 7.2e-10,
+      }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -93,6 +116,16 @@ test("@openie/jouledb v0.28.0 client query, world snapshots, scholar morphic dis
     assert.equal(sr.count, 1);
     const sb = await db.listMorphicBasins();
     assert.equal(sb.active_basins, 2);
+    const mc = await db.distinguishMorphicClaims("flux pinning", { topK: 4 });
+    assert.equal(mc.non_arbiter, true);
+    assert.equal(mc.footprint.hologram_bytes, 1280);
+    const mcSnake = await db.distinguish_morphic_claims("flux pinning", { top_k: 4 });
+    assert.equal(mcSnake.retracted_count, 1);
+    const vp = await db.verifyPpdReceipt("d284", "aa".repeat(32));
+    assert.equal(vp.verified, true);
+    assert.equal(vp.provenance_label, "Signed Provenance · Self-Checked");
+    const vpSnake = await db.verify_ppd_receipt("d284", "aa".repeat(32));
+    assert.equal(vpSnake.jc_receipt, "scholar-jouledb-ppd/1");
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

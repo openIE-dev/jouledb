@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.28.0"
+__version__ = "0.28.1"
 
 
 class JouleDBError(RuntimeError):
@@ -1051,6 +1051,108 @@ class Connection:
     def list_morphic_basins(self) -> Dict[str, Any]:
         """Inspect plastic DeformableAttractorStore basins, well depths, and non-arbiter frustration indices."""
         return self._json_request("GET", "/api/v1/scholar/basins")
+
+    def verify_ppd_receipt(
+        self,
+        cose_sign1_hex: str,
+        verifying_key_hex: str,
+    ) -> Dict[str, Any]:
+        """Verify any scholar-jouledb-ppd/1 COSE_Sign1 hex envelope against an Ed25519 verifying_key_hex."""
+        return self._json_request(
+            "POST",
+            "/api/v1/ledger/ppd/verify",
+            {
+                "cose_sign1_hex": cose_sign1_hex,
+                "verifying_key_hex": verifying_key_hex,
+            },
+        )
+
+    def distinguish_morphic_claims(
+        self,
+        query: str = "",
+        top_k: int = 8,
+        claims: Optional[List[Dict[str, Any]]] = None,
+        media_url: Optional[str] = None,
+        time_window_ms: Optional[List[int]] = None,
+        frequency_band_hz: Optional[List[int]] = None,
+        saliency_hint: Optional[float] = None,
+        spatial: Optional[Dict[str, Any]] = None,
+        stance_polarity: Optional[str] = None,
+        speaker: Optional[str] = None,
+        bilibili_seam: Optional[Dict[str, Any]] = None,
+        podcast_seam: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Ingest and distinguish claims in MorphicClaimStore across 5 orthogonal VSA axes (Semantic, Time, Frequency, Spatial, Stance)."""
+        return self._json_request(
+            "POST",
+            "/api/v1/morphic/distinguish",
+            {
+                "query": query,
+                "top_k": top_k,
+                "claims": claims or [],
+                "media_url": media_url,
+                "time_window_ms": time_window_ms,
+                "frequency_band_hz": frequency_band_hz,
+                "saliency_hint": saliency_hint,
+                "spatial": spatial,
+                "stance_polarity": stance_polarity,
+                "speaker": speaker,
+                "bilibili_seam": bilibili_seam,
+                "podcast_seam": podcast_seam,
+            },
+        )
+
+    def distinguish_morphic_claims(
+        self,
+        query: str = "",
+        top_k: int = 8,
+        claims: Optional[List[Dict[str, Any]]] = None,
+        media_url: Optional[str] = None,
+        time_window_ms: Optional[List[int]] = None,
+        frequency_band_hz: Optional[List[int]] = None,
+        saliency_hint: Optional[float] = None,
+        spatial: Optional[Dict[str, Any]] = None,
+        stance_polarity: Optional[str] = None,
+        speaker: Optional[str] = None,
+        bilibili_seam: Optional[Dict[str, Any]] = None,
+        podcast_seam: Optional[Dict[str, Any]] = None,
+        retract_claim_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Ingest/query 5-axis MorphicClaimStore claims (Semantic + Time + Frequency + Spatial + Stance) with non-arbiter contradiction surfacing and MorphicFootprint."""
+        return self._json_request(
+            "POST",
+            "/api/v1/morphic/distinguish",
+            {
+                "query": query,
+                "top_k": top_k,
+                "claims": claims or [],
+                "media_url": media_url,
+                "time_window_ms": time_window_ms,
+                "frequency_band_hz": frequency_band_hz,
+                "saliency_hint": saliency_hint,
+                "spatial": spatial,
+                "stance_polarity": stance_polarity,
+                "speaker": speaker,
+                "bilibili_seam": bilibili_seam,
+                "podcast_seam": podcast_seam,
+                "retract_claim_ids": retract_claim_ids or [],
+            },
+        )
+
+    def verify_ppd_receipt(
+        self,
+        cose_sign1_hex: str,
+        verifying_key_hex: str,
+    ) -> Dict[str, Any]:
+        """Verify a scholar-jouledb-ppd/1 COSE_Sign1 hex envelope against an Ed25519 verifying_key_hex via POST /api/v1/ledger/ppd/verify."""
+        return self._json_request(
+            "POST",
+            "/api/v1/ledger/ppd/verify",
+            {
+                "cose_sign1_hex": cose_sign1_hex,
+                "verifying_key_hex": verifying_key_hex,
+            },
+        )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

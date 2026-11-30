@@ -859,7 +859,7 @@ fn build_tournament_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v027_world_tournament_snapshot_pareto_sql_rest_mcp_and_virtual_table() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 86);
+    assert_eq!(tools.len(), 88);
     assert!(tools.iter().any(|t| t.name == "world.tournament_snapshot"));
     assert!(tools.iter().any(|t| t.name == "world.list_tournaments"));
 
