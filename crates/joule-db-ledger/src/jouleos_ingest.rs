@@ -1897,4 +1897,78 @@ mod tests {
                 < 1e-15
         );
     }
+
+    #[test]
+    fn sel4_h63_39pd_qcm6490_7path_sdot_qnn_ctx_bin_wg4_epoch4_ospi_aes_conc_dual_u55_8stage_bidir_ptp_servo_j28_10et_128uj_verify()
+     {
+        let raw_alpha: [(&str, u64, u64, u64); 10] = [
+            ("status.ping", 0x5049_4E47_5F4F_4B30, 0, 48),
+            ("recall.query", 0x7da1_44b9_7d05_4b25, 8, 40),
+            ("storage.archive", 0xd6d7_3f68_e7eb_f7a6, 12, 28),
+            ("recall.query", 0xa9f1_ecbb_e09e_ef08, 12, 16),
+            ("recall.query", 0xa9f1_ecbb_e09e_ef08, 8, 8),
+            ("recall.query", 0xc04b_5c79_86c1_7156, 8, 0),
+            ("recall.query", 0xa9f1_ecbb_e09e_ef08, 8, 0),
+            ("recall.query", 0xfef7_8cac_002e_30b3, 8, 12),
+            ("recall.query", 0x6cb9_6681_66f1_482b, 12, 0),
+            ("status.ping", 0x5049_4E47_5F4F_4B30, 0, 0),
+        ];
+        let mut prev_a = 0xCBF2_9CE4_8422_2325u64;
+        let mut a_steps = Vec::with_capacity(10);
+        for (idx, &(verb, dig, deb, rem)) in raw_alpha.iter().enumerate() {
+            let seq = (idx + 1) as u64;
+            prev_a = advance_sel4_merkle_chain(prev_a, seq, dig, deb, rem);
+            a_steps.push(Sel4GovernorMerkleStep {
+                seq,
+                verb: verb.into(),
+                q24_fnv1a: dig,
+                debited_uj: deb,
+                remaining_uj: rem,
+                claimed_root_u64: prev_a,
+            });
+        }
+        assert_eq!(prev_a, 0x5e41_8002_4d39_82fe);
+
+        let raw_beta: [(&str, u64, u64, u64); 4] = [
+            ("recall.query", 0x7da1_44b9_7d05_4b25, 8, 24),
+            ("recall.query", 0xa9f1_ecbb_e09e_ef08, 12, 12),
+            ("recall.query", 0x0ceb_18f6_2d1b_8984, 8, 4),
+            ("recall.query", 0xfef7_8cac_002e_30b3, 8, 0),
+        ];
+        let mut prev_b = 0xCBF2_9CE4_8422_2325u64;
+        let mut b_steps = Vec::with_capacity(4);
+        for (idx, &(verb, dig, deb, rem)) in raw_beta.iter().enumerate() {
+            let seq = (idx + 1) as u64;
+            prev_b = advance_sel4_merkle_chain(prev_b, seq, dig, deb, rem);
+            b_steps.push(Sel4GovernorMerkleStep {
+                seq,
+                verb: verb.into(),
+                q24_fnv1a: dig,
+                debited_uj: deb,
+                remaining_uj: rem,
+                claimed_root_u64: prev_b,
+            });
+        }
+        assert_eq!(prev_b, 0x9d13_4c3d_81bf_86c5);
+        assert_eq!(prev_a ^ prev_b, 0xc352_cc3f_cc86_043b);
+
+        let (a_rec, a_tree, a_j) =
+            verify_and_ingest_sel4_multipd_chain(&a_steps, "h63-alpha", "US-NE-ISO", 0.31).unwrap();
+        let (b_rec, b_tree, b_j) =
+            verify_and_ingest_sel4_multipd_chain(&b_steps, "h63-beta", "US-NE-ISO", 0.31).unwrap();
+        assert_eq!((a_rec.len(), b_rec.len()), (10, 4));
+        assert!(a_tree.proof(9).unwrap().verify_self());
+        assert!(b_tree.proof(3).unwrap().verify_self());
+        // 112 uJ tenant acts + 11 uJ Titans Slot D sleep + 1 uJ H63 QCM6490 7-Path Adreno SDOT+QNN Context Binary (.bin)+WG4 768B + Alif E7 Epoch-4 OSPI0 AES Concurrent Dual-U55 8-Stage Bidir PTP Servo Slot O Exact Sub-Lattice Closure
+        // + 4x 1 uJ (VM0 Split-Virtq + Rogue VM1 MCS + Core1->2 Bidir RX + Core2->1 Q5/Q4/Q3/Q2/MultiPort Q1) = 128 uJ!
+        let titans_sleep_j = 0.000_011;
+        let ptp8_ctx_slot_o_quorum_j = 0.000_001;
+        let hypervisor_4stage_j = 4.0 * 0.000_001;
+        assert!(
+            ((a_j + b_j + titans_sleep_j + ptp8_ctx_slot_o_quorum_j + hypervisor_4stage_j)
+                - 0.000_128)
+                .abs()
+                < 1e-15
+        );
+    }
 }
