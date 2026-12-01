@@ -2,7 +2,7 @@
 
 Un-siloing the digital world requires **maintaining exact semantic meaning while ditching arbitrary rigid structure**.
 
-Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.32.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
+Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.33.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
 
 ---
 
@@ -56,9 +56,9 @@ The same underlying continuum morphs instantaneously into **8 visual lenses** wi
 
 ---
 
-## 5. `Scholar × JouleDB` Bit-Sliced Mitotic Attractor Basins, Zero-Tag Binary Media/3D/Safetensors CAS, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.32.0`)
+## 5. `Scholar × JouleDB` Bit-Sliced Mitotic Attractor Basins, Universal `13`-Format Zero-Tag Binary CAS, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.33.0`)
 
-`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`), `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`), and `binary_media_cas` (`crates/joule-db-server/src/binary_media_cas.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms using vertical bit-sliced ripple-carry majority bundling (`SemanticHologram10K::bundle_slices` + thread-local `SymbolHvCache` + Rayon multi-core `ingest_states_batch`: `25,273` states in `247.6 ms` / `25.29 J` `reported_j`, `32.1×` faster & `14.8×` lower RAPL J than `v0.31.0`) routed across locally deformable mitotic attractor basins (`256` coarse roots splitting locally into `4,096` fine sub-basins on `MITOSIS_THRESHOLD = 48`), while indexing binary `WAV`, `PPM`/`BMP`/`PNG`, `GLB`/`OBJ` 3D scenes, and `.safetensors` ML tensors directly into `sys_world_media_spans` with seekable `WebDAV HTTP 206` `#bytes=start-end` citations:
+`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`), `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`), and `binary_media_cas` (`crates/joule-db-server/src/binary_media_cas.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms using vertical bit-sliced ripple-carry majority bundling (`SemanticHologram10K::bundle_slices` + thread-local `SymbolHvCache` + Rayon multi-core `ingest_states_batch`: `25,273` states in `260.4 ms` / `26.65 J` `reported_j`, `30.5×` faster & `14.1×` lower RAPL J than `v0.31.0`) routed across locally deformable mitotic attractor basins (`256` coarse roots splitting locally into `4,096` fine sub-basins on `MITOSIS_THRESHOLD = 48`), while indexing all `13` binary formats (`.gguf`, `.stl`, `.step`, `.mp4`, `.pdf`, `.sqlite`, `WAV`, `PPM`/`BMP`/`PNG`, `GLB`/`OBJ` 3D scenes, and `.safetensors` ML tensors) directly into `sys_world_media_spans` with seekable `WebDAV HTTP 206` `#bytes=start-end` citations:
 
 - **Durable `JMS1\x01` NVMe Snapshots & `OpenIE Research TV` (`WAI-1`) Accessibility Seam:** Atomically persists packed `5 × 160 × u64` holograms and Merkle leaves via `BLAKE3`-verified `save_jms1_file` / `load_jms1_file` (`POST /api/v1/scholar/checkpoint`, `GET /api/v1/scholar/status`, `sys_morphic_status`), and ingests `WCAG 2.2 AA` / `EU Accessibility Act` / `EU AI Act Art. 50` multi-cut video (`15s/45s/90s/3min/9:16`), Audio Description (`AD`), and Braille HTML tracks (`seam = "openie_tv"`, `scholar.ingest_tv_seam`).
 - **Three-Tier `MorphicFootprint`:** Reports `hologram_bytes` (`1,280 × subbasins`), `codebook_bytes`, and `materialized_leaf_bytes` (dereferenced only for winning sub-basins).

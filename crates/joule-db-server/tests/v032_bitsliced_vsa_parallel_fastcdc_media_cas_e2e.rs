@@ -192,7 +192,7 @@ fn build_synthetic_safetensors() -> (Vec<u8>, usize, Vec<u8>) {
 async fn test_v032_bitsliced_vsa_parallel_fastcdc_and_zero_tag_binary_media_cas_end_to_end() {
     // 1. Verify `100` SOTA MCP tools & `v0.32.0 · 100 Tools` Studio UI
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 100);
+    assert_eq!(tools.len(), 104);
     for expected in [
         "world.index_binary_media",
         "world.list_media_spans",
@@ -204,8 +204,8 @@ async fn test_v032_bitsliced_vsa_parallel_fastcdc_and_zero_tag_binary_media_cas_
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.32.0"));
-    assert!(studio_html.contains("100 Tools"));
+    assert!(studio_html.contains("v0.33.0"));
+    assert!(studio_html.contains("104 Tools"));
     assert!(studio_html.contains("btn-world-media-spans"));
 
     // 2. Verify Bit-Sliced VSA + Rayon `ingest_states_batch` matches sequential `ingest_state` 100% bit-for-bit!

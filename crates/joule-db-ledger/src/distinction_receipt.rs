@@ -628,7 +628,7 @@ fn decode_signed_core(bytes: &[u8]) -> Result<PricePerDistinctionReceipt> {
         _ => {
             return Err(PpdReceiptError::Format(
                 "signed core is not a CBOR map".into(),
-            ))
+            ));
         }
     };
 

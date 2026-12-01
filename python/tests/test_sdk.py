@@ -383,7 +383,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.32.0"
+        assert jouledb.__version__ == "0.33.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True

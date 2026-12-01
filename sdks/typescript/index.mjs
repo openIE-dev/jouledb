@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.32.0
+ * @openie/jouledb v0.33.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.32.0";
+export const VERSION = "0.33.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -477,9 +477,34 @@ export class JouleDBClient {
     });
   }
 
-  /** List indexed sub-chunk binary media, 3D mesh, and safetensors byte spans with seekable HTTP 206 URIs. */
+  /** List indexed sub-chunk binary media, 3D/CAD mesh, GGUF/safetensors, MP4, PDF, and SQLite byte spans. */
   async listWorldMediaSpans(world = "main") {
     return this._request("GET", `/api/v1/worlds/${encodeURIComponent(world)}/media/spans`);
+  }
+
+  /** Zero-ETL sparse magic/header/span inspector for any binary file in a WorldCommit branch. */
+  async inspectWorldBinaryHeader(path, world = "main") {
+    return this._request(
+      "GET",
+      `/api/v1/worlds/${encodeURIComponent(world)}/media/inspect?path=${encodeURIComponent(path)}`
+    );
+  }
+
+  /** O(log N + K) lexicographic FlatDirIndex prefix subtree summary. */
+  async statWorldDirectoryTree(world = "main", prefix = "/") {
+    return this._request(
+      "GET",
+      `/api/v1/worlds/${encodeURIComponent(world)}/fs/stat-tree?prefix=${encodeURIComponent(prefix)}`
+    );
+  }
+
+  /** Execute NeurIPS/ICML HippoRAG Personalized PageRank via SQL GRAPH_PPR(...). */
+  async graphPersonalizedPageRank(edgeTable, seedEntity, options = {}) {
+    const alpha = Number(options.alpha ?? 0.85);
+    const topK = Math.trunc(Number(options.topK ?? 16));
+    const safeTbl = String(edgeTable).replace(/'/g, "''");
+    const safeSeed = String(seedEntity).replace(/'/g, "''");
+    return this.query(`SELECT * FROM GRAPH_PPR('${safeTbl}', '${safeSeed}', ${alpha}, ${topK})`);
   }
 }
 

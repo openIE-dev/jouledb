@@ -1,7 +1,7 @@
 {
   "name": "@openie/jouledb",
-  "version": "0.32.0",
-  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.32.0 (pre-1.0 preview) — SQL, 100-Tool Claude/MCP Apps, Bit-Sliced VSA + Zero-Tag Binary Media/3D/Safetensors CAS, Parallel FastCDC + Sparse Hole Binary CAS, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + OpenIE TV + COSE_Sign1 Receipts, and Energy Receipts.",
+  "version": "0.33.0",
+  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.33.0 (pre-1.0 preview) — SQL, 104-Tool Claude/MCP Apps, 13-Format Universal Binary CAS (.gguf, .stl, .step, .mp4, .pdf, .sqlite), FlatDirIndex, ACORN-2 Filtered Vector Search, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + OpenIE TV + COSE_Sign1 Receipts, and Energy Receipts.",
   "license": "Apache-2.0 OR MIT",
   "type": "module",
   "main": "./index.mjs",

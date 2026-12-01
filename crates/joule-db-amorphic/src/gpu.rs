@@ -858,9 +858,9 @@ impl GpuContext {
             .map_err(|_| AmorphicError::QueryError("GPU batch channel closed".to_string()))?
             .map_err(|e| AmorphicError::QueryError(format!("Batch buffer map failed: {:?}", e)))?;
 
-        let data = buffer_slice
-            .get_mapped_range()
-            .map_err(|e| AmorphicError::QueryError(format!("Batch buffer map range failed: {e}")))?;
+        let data = buffer_slice.get_mapped_range().map_err(|e| {
+            AmorphicError::QueryError(format!("Batch buffer map range failed: {e}"))
+        })?;
         let flat: &[u32] = bytemuck::cast_slice(&data);
 
         // Split flat output into per-query result vectors

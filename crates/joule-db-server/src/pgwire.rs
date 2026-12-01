@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Notify, Semaphore};
 
@@ -289,8 +289,8 @@ async fn handle_connection(
 
             let (tls_reader, tls_writer) = tokio::io::split(tls_stream);
             return handle_connection_inner(
-                BufReader::new(tls_reader),
-                BufWriter::new(tls_writer),
+                BufReader::with_capacity(65_536, tls_reader),
+                BufWriter::with_capacity(65_536, tls_writer),
                 executor,
                 config,
                 stats,
@@ -312,8 +312,8 @@ async fn handle_connection(
         // Client will send a new startup message
         let (reader, writer) = stream.into_split();
         return handle_connection_inner(
-            BufReader::new(reader),
-            BufWriter::new(writer),
+            BufReader::with_capacity(65_536, reader),
+            BufWriter::with_capacity(65_536, writer),
             executor,
             config,
             stats,
@@ -341,8 +341,8 @@ async fn handle_connection(
     // Pass the already-read 8 bytes as prefix
     let (reader, writer) = stream.into_split();
     handle_connection_inner(
-        BufReader::new(reader),
-        BufWriter::new(writer),
+        BufReader::with_capacity(65_536, reader),
+        BufWriter::with_capacity(65_536, writer),
         executor,
         config,
         stats,
@@ -393,18 +393,32 @@ where
         if frame_buf.capacity() > 65_536 {
             frame_buf.shrink_to(1024);
         }
-        // Read message type byte (with idle timeout to prevent connection hoarding)
-        let msg_type =
-            match tokio::time::timeout(IDLE_TIMEOUT, AsyncReadExt::read_u8(&mut reader)).await {
-                Ok(Ok(b)) => b,
-                Ok(Err(_)) => break, // Client disconnected
-                Err(_) => break,     // Idle timeout — reclaim connection slot
-            };
-
-        // Read message length (includes self but not type byte)
-        let length = AsyncReadExt::read_i32(&mut reader)
-            .await
-            .map_err(|e| PgWireError::Io(e.to_string()))? as usize;
+        // Zero-timer, zero-async fast path when pipelined messages are already buffered in RAM!
+        // Skips 16+ `tokio::time::timeout` timer-wheel registrations + `clock_gettime` syscalls
+        // per Extended Pipeline transaction (`P`/`B`/`D`/`E`x4 + `S`).
+        let (msg_type, length) = {
+            let rbuf = reader.buffer();
+            if rbuf.len() >= 5 {
+                let mt = rbuf[0];
+                let len = i32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
+                AsyncBufReadExt::consume(&mut reader, 5);
+                (mt, len)
+            } else {
+                let mt =
+                    match tokio::time::timeout(IDLE_TIMEOUT, AsyncReadExt::read_u8(&mut reader))
+                        .await
+                    {
+                        Ok(Ok(b)) => b,
+                        Ok(Err(_)) => break, // Client disconnected
+                        Err(_) => break,     // Idle timeout — reclaim connection slot
+                    };
+                let len = AsyncReadExt::read_i32(&mut reader)
+                    .await
+                    .map_err(|e| PgWireError::Io(e.to_string()))?
+                    as usize;
+                (mt, len)
+            }
+        };
 
         if length < 4 {
             return Err(PgWireError::Protocol("Invalid message length".into()));
@@ -431,11 +445,7 @@ where
 
         if discard_until_sync && matches!(msg_type, b'P' | b'B' | b'D' | b'E' | b'C' | b'H') {
             if body_len > 0 {
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
             }
             stats
                 .bytes_received
@@ -447,11 +457,7 @@ where
             b'Q' => {
                 discard_until_sync = false;
                 // Simple Query
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
@@ -513,100 +519,126 @@ where
             }
 
             b'P' => {
-                // Parse (Extended Query) — extract statement name and SQL
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                // Parse (Extended Query) — zero-alloc fast slot for unnamed statements (`""`)!
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 let body = &frame_buf[..];
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                let (stmt_name, offset) = extract_cstring(&body, 0);
-                let (sql, offset2) = extract_cstring(&body, offset);
+                let (stmt_name_cow, offset) = extract_cstring_cow(body, 0);
+                let (sql_cow, offset2) = extract_cstring_cow(body, offset);
                 let param_count = if offset2 + 2 <= body.len() {
                     i16::from_be_bytes([body[offset2], body[offset2 + 1]]) as usize
                 } else {
                     0
                 };
-                let mut oids = Vec::with_capacity(param_count);
+
+                let mut has_custom_oid = false;
                 for k in 0..param_count {
                     let o = offset2 + 2 + k * 4;
                     if o + 4 > body.len() {
                         break;
                     }
-                    oids.push(i32::from_be_bytes([
-                        body[o],
-                        body[o + 1],
-                        body[o + 2],
-                        body[o + 3],
-                    ]));
-                }
-                let (in_p_oids, in_sel_cols) =
-                    if let Some(cached_desc) = conn_state.describe_cache.get(&sql) {
-                        cached_desc.clone()
-                    } else {
-                        let d = executor
-                            .describe_query(&sql)
-                            .unwrap_or_else(|| (Vec::new(), None));
-                        if conn_state.describe_cache.len() >= 256 {
-                            conn_state.describe_cache.clear();
-                        }
-                        conn_state.describe_cache.insert(sql.clone(), d.clone());
-                        d
-                    };
-                let total_params = param_count
-                    .max(oids.len())
-                    .max(in_p_oids.len())
-                    .max(count_placeholders(&sql));
-                if oids.len() < total_params {
-                    oids.resize(total_params, 0);
-                }
-                for k in 0..total_params {
-                    if oids[k] == 0
-                        && let Some(&inferred) = in_p_oids.get(k)
-                        && inferred != 0
-                    {
-                        oids[k] = inferred;
+                    let declared_oid =
+                        i32::from_be_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]);
+                    if declared_oid != 0 {
+                        has_custom_oid = true;
+                        break;
                     }
                 }
-                let cache_name = if stmt_name.is_empty() {
-                    "".to_string()
+
+                let plan = if let Some(cached) = conn_state.describe_cache.get(sql_cow.as_ref()) {
+                    cached.clone()
                 } else {
-                    stmt_name
+                    let d = executor
+                        .describe_query(sql_cow.as_ref())
+                        .unwrap_or_else(|| (Vec::new(), None));
+                    let built = build_cached_describe_plan(sql_cow.as_ref(), d.0, d.1);
+                    if conn_state.describe_cache.len() >= 256 {
+                        conn_state.describe_cache.clear();
+                    }
+                    conn_state
+                        .describe_cache
+                        .insert(sql_cow.as_ref().to_string(), built.clone());
+                    built
                 };
-                conn_state.param_oids.insert(cache_name.clone(), oids);
-                conn_state
-                    .select_cols
-                    .insert(cache_name.clone(), in_sel_cols);
 
-                // Store in prepared statement cache
-                conn_state
-                    .prepared_statements
-                    .insert(cache_name, sql, total_params);
+                if stmt_name_cow.is_empty() && !has_custom_oid && param_count <= plan.total_params {
+                    conn_state.unnamed_stmt = Some(UnnamedPreparedSlot {
+                        plan,
+                        custom_oids: None,
+                        total_params_override: None,
+                    });
+                } else {
+                    let mut oids = Vec::with_capacity(param_count);
+                    for k in 0..param_count {
+                        let o = offset2 + 2 + k * 4;
+                        if o + 4 > body.len() {
+                            break;
+                        }
+                        oids.push(i32::from_be_bytes([
+                            body[o],
+                            body[o + 1],
+                            body[o + 2],
+                            body[o + 3],
+                        ]));
+                    }
+                    let total_params = param_count.max(oids.len()).max(plan.total_params);
+                    if oids.len() < total_params {
+                        oids.resize(total_params, 0);
+                    }
+                    for k in 0..total_params {
+                        if oids[k] == 0
+                            && let Some(&inferred) = plan.param_oids.get(k)
+                            && inferred != 0
+                        {
+                            oids[k] = inferred;
+                        }
+                    }
+                    if stmt_name_cow.is_empty() {
+                        conn_state.unnamed_stmt = Some(UnnamedPreparedSlot {
+                            plan,
+                            custom_oids: Some(Arc::from(oids)),
+                            total_params_override: Some(total_params),
+                        });
+                    } else {
+                        let cache_name = stmt_name_cow.into_owned();
+                        conn_state.unnamed_stmt = conn_state.unnamed_stmt.take();
+                        conn_state.param_oids.insert(cache_name.clone(), oids);
+                        conn_state.select_cols.insert(
+                            cache_name.clone(),
+                            plan.select_cols.as_ref().map(|a| a.to_vec()),
+                        );
+                        conn_state.prepared_statements.insert(
+                            cache_name,
+                            sql_cow.into_owned(),
+                            total_params,
+                        );
+                    }
+                }
 
-                // Send ParseComplete
-                write_message(&mut writer, b'1', &[]).await?;
+                // Send ParseComplete ('1') in 1 slice write (`0` allocs)
+                writer
+                    .write_all(b"1\x00\x00\x00\x04")
+                    .await
+                    .map_err(|e| PgWireError::Io(e.to_string()))?;
             }
 
             b'B' => {
-                // Bind — extract portal name, statement name, and parameters
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                // Bind — zero-alloc fast slot when binding unnamed portal `""` + unnamed statement `""`!
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 let body = &frame_buf[..];
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                let (portal_name, offset) = extract_cstring(body, 0);
-                let (stmt_name, mut offset) = extract_cstring(body, offset);
+                let (portal_cow, offset) = extract_cstring_cow(body, 0);
+                let (stmt_cow, mut offset) = extract_cstring_cow(body, offset);
 
                 // Parameter format codes (0 text, 1 binary; one code applies to all)
+                let mut fmt_count = 0usize;
+                let mut single_param_fmt: i16 = 0;
                 let mut param_formats: Vec<i16> = Vec::new();
                 if offset + 2 <= body.len() {
                     let n = i16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
@@ -622,7 +654,10 @@ where
                         .await?;
                         continue;
                     }
-                    if n > 0 {
+                    fmt_count = n;
+                    if n == 1 {
+                        single_param_fmt = i16::from_be_bytes([body[offset], body[offset + 1]]);
+                    } else if n > 1 {
                         param_formats.reserve(n);
                         for k in 0..n {
                             param_formats.push(i16::from_be_bytes([
@@ -633,11 +668,25 @@ where
                     }
                     offset += skip;
                 }
-                let stmt_oids_ref = conn_state
-                    .param_oids
-                    .get(&stmt_name)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
+
+                let stmt_oids_ref: &[i32] = if stmt_cow.is_empty() {
+                    conn_state
+                        .unnamed_stmt
+                        .as_ref()
+                        .map(|u| {
+                            u.custom_oids
+                                .as_deref()
+                                .unwrap_or(u.plan.param_oids.as_ref())
+                        })
+                        .or_else(|| conn_state.param_oids.get("").map(Vec::as_slice))
+                        .unwrap_or(&[])
+                } else {
+                    conn_state
+                        .param_oids
+                        .get(stmt_cow.as_ref())
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                };
 
                 // Parse parameter values
                 let num_params = if offset + 2 <= body.len() {
@@ -647,7 +696,11 @@ where
                 } else {
                     0
                 };
-                let mut params = Vec::with_capacity(num_params);
+                let mut params = if num_params > 0 {
+                    Vec::with_capacity(num_params)
+                } else {
+                    Vec::new()
+                };
 
                 for _ in 0..num_params {
                     if offset + 4 > body.len() {
@@ -663,15 +716,14 @@ where
                     if param_len == -1 {
                         params.push(serde_json::Value::Null);
                     } else if param_len < 0 {
-                        // Negative lengths other than -1 (NULL) are invalid per PG protocol
                         break;
                     } else {
                         let param_len = param_len as usize;
                         if offset + param_len <= body.len() {
                             let k = params.len();
-                            let fmt = match param_formats.len() {
+                            let fmt = match fmt_count {
                                 0 => 0,
-                                1 => param_formats[0],
+                                1 => single_param_fmt,
                                 _ => param_formats.get(k).copied().unwrap_or(0),
                             };
                             let oid = stmt_oids_ref.get(k).copied().unwrap_or(0);
@@ -681,32 +733,91 @@ where
                     }
                 }
 
-                // Result-column format codes
+                // Result-column format codes (`0` alloc when all-text `[]` or `[0]`!)
                 let mut result_formats: Vec<i16> = Vec::new();
                 if offset + 2 <= body.len() {
                     let n = i16::from_be_bytes([body[offset], body[offset + 1]]) as usize;
                     offset += 2;
-                    if n > 0 {
-                        result_formats.reserve(n);
+                    if n == 1 && offset + 2 <= body.len() {
+                        let f0 = i16::from_be_bytes([body[offset], body[offset + 1]]);
+                        if f0 != 0 {
+                            result_formats.push(f0);
+                        }
+                    } else if n > 1 {
+                        let mut any_nonzero = false;
                         for k in 0..n {
                             if offset + 2 * k + 2 > body.len() {
                                 break;
                             }
-                            result_formats.push(i16::from_be_bytes([
-                                body[offset + 2 * k],
-                                body[offset + 2 * k + 1],
-                            ]));
+                            if i16::from_be_bytes([body[offset + 2 * k], body[offset + 2 * k + 1]])
+                                != 0
+                            {
+                                any_nonzero = true;
+                                break;
+                            }
+                        }
+                        if any_nonzero {
+                            result_formats.reserve(n);
+                            for k in 0..n {
+                                if offset + 2 * k + 2 > body.len() {
+                                    break;
+                                }
+                                result_formats.push(i16::from_be_bytes([
+                                    body[offset + 2 * k],
+                                    body[offset + 2 * k + 1],
+                                ]));
+                            }
                         }
                     }
                 }
 
-                // Look up the prepared statement and create a portal
-                if let Some(stmt) = conn_state.prepared_statements.get(&stmt_name) {
+                if portal_cow.is_empty() && stmt_cow.is_empty() {
+                    if let Some(ref ustmt) = conn_state.unnamed_stmt {
+                        conn_state.unnamed_portal = Some(UnnamedPortalSlot {
+                            plan: ustmt.plan.clone(),
+                            params,
+                            result_formats,
+                            described: None,
+                            described_oids_override: None,
+                        });
+                        writer
+                            .write_all(b"2\x00\x00\x00\x04")
+                            .await
+                            .map_err(|e| PgWireError::Io(e.to_string()))?;
+                        continue;
+                    }
+                }
+
+                // Fallback: named portal or named prepared statement
+                let stmt_name = stmt_cow.into_owned();
+                let portal_name = portal_cow.into_owned();
+                if stmt_name.is_empty()
+                    && let Some(ref ustmt) = conn_state.unnamed_stmt
+                {
+                    conn_state.portals.insert(
+                        portal_name,
+                        Portal {
+                            statement_name: String::new(),
+                            sql: ustmt.plan.sql_arc.as_ref().to_string(),
+                            params,
+                            result_formats,
+                            described: None,
+                            described_oids: ustmt.plan.col_oids.as_ref().map(|a| a.to_vec()),
+                        },
+                    );
+                    writer
+                        .write_all(b"2\x00\x00\x00\x04")
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                } else if let Some(stmt) = conn_state.prepared_statements.get(&stmt_name) {
                     let sql = stmt.sql.clone();
                     let stmt_oids = conn_state
                         .select_cols
                         .get(&stmt_name)
                         .and_then(|opt| opt.as_ref().map(|v| v.iter().map(|(_, o)| *o).collect()));
+                    if portal_name.is_empty() {
+                        conn_state.unnamed_portal = None;
+                    }
                     conn_state.portals.insert(
                         portal_name,
                         Portal {
@@ -718,7 +829,10 @@ where
                             described_oids: stmt_oids,
                         },
                     );
-                    write_message(&mut writer, b'2', &[]).await?; // BindComplete
+                    writer
+                        .write_all(b"2\x00\x00\x00\x04")
+                        .await
+                        .map_err(|e| PgWireError::Io(e.to_string()))?;
                 } else {
                     discard_until_sync = true;
                     write_error_response(
@@ -732,11 +846,7 @@ where
 
             b'D' => {
                 // Describe
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 let body = &frame_buf[..];
                 stats
                     .bytes_received
@@ -744,9 +854,145 @@ where
 
                 if !body.is_empty() {
                     let describe_type = body[0]; // 'S' = statement, 'P' = portal
-                    let (name, _) = extract_cstring(body, 1);
+                    let (name_cow, _) = extract_cstring_cow(body, 1);
 
+                    if describe_type != b'S'
+                        && name_cow.is_empty()
+                        && conn_state.unnamed_portal.is_some()
+                    {
+                        // Zero-allocation Describe fast path for unnamed portal `""`!
+                        let fast_action = {
+                            if let Some(ref up) = conn_state.unnamed_portal {
+                                if !up.plan.returns_rows {
+                                    Some((None, None, None))
+                                } else if up.result_formats.is_empty()
+                                    && let Some(ref frame) = up.plan.prebuilt_text_row_desc
+                                {
+                                    Some((Some(Arc::clone(frame)), None, None))
+                                } else if let Some(ref typed_cols) = up.plan.select_cols {
+                                    Some((
+                                        None,
+                                        Some((Arc::clone(typed_cols), up.result_formats.clone())),
+                                        None,
+                                    ))
+                                } else {
+                                    let bsql = if up.params.is_empty() {
+                                        up.plan.sql_arc.as_ref().to_string()
+                                    } else {
+                                        substitute_params(&up.plan.sql_arc, &up.params)
+                                    };
+                                    Some((None, None, Some((bsql, up.result_formats.clone()))))
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(act) = fast_action {
+                            match act {
+                                (None, None, None) => {
+                                    writer
+                                        .write_all(b"n\x00\x00\x00\x04")
+                                        .await
+                                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                                }
+                                (Some(frame), None, None) => {
+                                    writer
+                                        .write_all(&frame)
+                                        .await
+                                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                                }
+                                (None, Some((typed_cols, formats)), None) => {
+                                    let cnames: Vec<String> =
+                                        typed_cols.iter().map(|(c, _)| c.clone()).collect();
+                                    let coids: Vec<i32> =
+                                        typed_cols.iter().map(|(_, o)| *o).collect();
+                                    write_row_description_fmt(
+                                        &mut writer,
+                                        &cnames,
+                                        &coids,
+                                        &formats,
+                                    )
+                                    .await?;
+                                    if let Some(ref mut up) = conn_state.unnamed_portal {
+                                        up.described_oids_override = Some(coids);
+                                    }
+                                }
+                                (None, None, Some((bsql, formats))) => {
+                                    let timeout = (config.query_timeout_ms > 0)
+                                        .then_some(config.query_timeout_ms);
+                                    let res =
+                                        run_statement(&bsql, &executor, &mut conn_state, timeout);
+                                    let mut dyn_oids = None;
+                                    match &res {
+                                        Ok(r) => {
+                                            let oids =
+                                                column_oids(&r.rows, r.columns.len(), &formats);
+                                            write_row_description_fmt(
+                                                &mut writer,
+                                                &r.columns,
+                                                &oids,
+                                                &formats,
+                                            )
+                                            .await?;
+                                            dyn_oids = Some(oids);
+                                        }
+                                        Err(_) => write_message(&mut writer, b'n', &[]).await?,
+                                    }
+                                    if let Some(ref mut up) = conn_state.unnamed_portal {
+                                        up.described = Some(res);
+                                        if dyn_oids.is_some() {
+                                            up.described_oids_override = dyn_oids;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            continue;
+                        }
+                    }
+
+                    let name = name_cow.into_owned();
                     if describe_type == b'S' {
+                        if name.is_empty()
+                            && let Some(ref ustmt) = conn_state.unnamed_stmt
+                        {
+                            let param_count = ustmt
+                                .total_params_override
+                                .unwrap_or(ustmt.plan.total_params);
+                            let oids_slice = ustmt
+                                .custom_oids
+                                .as_deref()
+                                .unwrap_or(ustmt.plan.param_oids.as_ref());
+                            let mut pd = Vec::with_capacity(2 + param_count * 4);
+                            pd.extend_from_slice(&(param_count as i16).to_be_bytes());
+                            for k in 0..param_count {
+                                let oid =
+                                    oids_slice.get(k).copied().filter(|o| *o != 0).unwrap_or(25);
+                                pd.extend_from_slice(&oid.to_be_bytes());
+                            }
+                            write_message(&mut writer, b't', &pd).await?;
+                            if let Some(ref frame) = ustmt.plan.prebuilt_text_row_desc {
+                                writer
+                                    .write_all(frame)
+                                    .await
+                                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                            } else if !ustmt.plan.returns_rows {
+                                writer
+                                    .write_all(b"n\x00\x00\x00\x04")
+                                    .await
+                                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                            } else if let Some(columns) =
+                                extract_select_columns(&ustmt.plan.sql_arc)
+                            {
+                                write_row_description(&mut writer, &columns).await?;
+                            } else {
+                                writer
+                                    .write_all(b"n\x00\x00\x00\x04")
+                                    .await
+                                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                            }
+                            continue;
+                        }
                         // Describe Statement — send ParameterDescription + RowDescription
                         let param_count = conn_state
                             .prepared_statements
@@ -758,7 +1004,6 @@ where
                             .get(&name)
                             .cloned()
                             .unwrap_or_default();
-                        // ParameterDescription
                         let mut pd = Vec::new();
                         pd.extend_from_slice(&(param_count as i16).to_be_bytes());
                         for k in 0..param_count {
@@ -766,7 +1011,6 @@ where
                             pd.extend_from_slice(&oid.to_be_bytes());
                         }
                         write_message(&mut writer, b't', &pd).await?;
-                        // Prefer static catalog schema OIDs if inferred during Parse
                         if let Some(Some(typed_cols)) = conn_state.select_cols.get(&name) {
                             let cnames: Vec<String> =
                                 typed_cols.iter().map(|(c, _)| c.clone()).collect();
@@ -780,7 +1024,6 @@ where
                         {
                             write_message(&mut writer, b'n', &[]).await?;
                         } else {
-                            // Fallback: extract column names syntactically from SQL
                             let cols = conn_state
                                 .prepared_statements
                                 .get(&name)
@@ -792,8 +1035,6 @@ where
                             }
                         }
                     } else {
-                        // Describe Portal: short-circuit non-row statements (`BEGIN`/`UPDATE`/`INSERT`/`COMMIT`)
-                        // with zero heap allocations and zero `bound_sql` string substitution!
                         let row_portal = conn_state.portals.get(&name).and_then(|p| {
                             returns_rows(&p.sql).then(|| {
                                 let static_cols = conn_state
@@ -883,17 +1124,13 @@ where
             }
 
             b'E' => {
-                // Execute — look up portal and execute query
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                // Execute — zero-alloc unnamed portal `""` fast path!
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                let (portal_name, max_rows_off) = extract_cstring(&frame_buf, 0);
+                let (portal_cow, max_rows_off) = extract_cstring_cow(&frame_buf, 0);
                 let max_rows = if max_rows_off + 4 <= frame_buf.len() {
                     i32::from_be_bytes([
                         frame_buf[max_rows_off],
@@ -905,7 +1142,83 @@ where
                     0
                 };
 
-                // Zero-clone fast path for the unnamed portal `""` run to completion (`max_rows == 0`)
+                if portal_cow.is_empty() && conn_state.unnamed_portal.is_some() {
+                    let up = if max_rows == 0 {
+                        conn_state.unnamed_portal.take()
+                    } else {
+                        conn_state
+                            .unnamed_portal
+                            .as_mut()
+                            .map(|p| UnnamedPortalSlot {
+                                plan: p.plan.clone(),
+                                params: p.params.clone(),
+                                result_formats: p.result_formats.clone(),
+                                described: p.described.take(),
+                                described_oids_override: p.described_oids_override.clone(),
+                            })
+                    };
+                    if let Some(up) = up {
+                        let timeout =
+                            (config.query_timeout_ms > 0).then_some(config.query_timeout_ms);
+                        let sql_str: &str = up.plan.sql_arc.as_ref();
+                        let is_copy_prefix = sql_str
+                            .trim_start()
+                            .get(..5)
+                            .is_some_and(|p| p.eq_ignore_ascii_case("COPY "));
+                        if is_copy_prefix {
+                            let sql = substitute_params(sql_str, &up.params);
+                            if let Some(copy) = parse_copy(&sql) {
+                                handle_copy(
+                                    copy,
+                                    &mut reader,
+                                    &mut writer,
+                                    &executor,
+                                    &mut conn_state,
+                                    timeout,
+                                )
+                                .await?;
+                                continue;
+                            }
+                        }
+                        stats.queries_executed.fetch_add(1, Ordering::Relaxed);
+                        let res = match up.described {
+                            Some(r) => r,
+                            None if up.params.is_empty() => {
+                                run_statement_async(sql_str, &executor, &mut conn_state, timeout)
+                                    .await
+                            }
+                            None => run_statement_with_args_owned(
+                                sql_str,
+                                up.params,
+                                &executor,
+                                &mut conn_state,
+                                timeout,
+                            ),
+                        };
+                        if res.is_err() {
+                            discard_until_sync = true;
+                        }
+                        let oids_ref: Option<&[i32]> = up
+                            .described_oids_override
+                            .as_deref()
+                            .or_else(|| up.plan.col_oids.as_deref());
+                        write_statement_result(
+                            sql_str,
+                            res,
+                            &mut writer,
+                            stats,
+                            &mut conn_state,
+                            false,
+                            &up.result_formats,
+                            oids_ref,
+                        )
+                        .await?;
+                        continue;
+                    }
+                }
+
+                let portal_name = portal_cow.into_owned();
+                // Named portal or fallback unnamed portal in `conn_state.portals`
                 let taken_or_cloned = if portal_name.is_empty() && max_rows == 0 {
                     conn_state.portals.remove("").map(|p| {
                         (
@@ -1003,19 +1316,12 @@ where
                 // Sync — marks end of extended query protocol message group
                 discard_until_sync = false;
                 if body_len > 0 {
-                    frame_buf.resize(body_len, 0);
-                    reader
-                        .read_exact(&mut frame_buf)
-                        .await
-                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                    read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 }
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
 
-                // Sync in error state: if we were in an explicit transaction (T→E),
-                // stay in error state until ROLLBACK. If error was outside a transaction
-                // (I→E), reset to idle.
                 if conn_state.transaction_status == b'E' && !conn_state.in_explicit_transaction {
                     conn_state.transaction_status = b'I';
                 }
@@ -1037,11 +1343,24 @@ where
 
             b'C' => {
                 // Close — destroy a prepared statement or portal
-                frame_buf.resize(body_len, 0);
-                reader
-                    .read_exact(&mut frame_buf)
-                    .await
-                    .map_err(|e| PgWireError::Io(e.to_string()))?;
+                read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
+                if !frame_buf.is_empty() {
+                    let close_type = frame_buf[0];
+                    let (cname, _) = extract_cstring_cow(&frame_buf, 1);
+                    if close_type == b'S' {
+                        if cname.is_empty() {
+                            conn_state.unnamed_stmt = None;
+                        }
+                        conn_state.prepared_statements.remove(cname.as_ref());
+                        conn_state.param_oids.remove(cname.as_ref());
+                        conn_state.select_cols.remove(cname.as_ref());
+                    } else if close_type == b'P' {
+                        if cname.is_empty() {
+                            conn_state.unnamed_portal = None;
+                        }
+                        conn_state.portals.remove(cname.as_ref());
+                    }
+                }
                 stats
                     .bytes_received
                     .fetch_add(body_len as u64 + 5, Ordering::Relaxed);
@@ -1053,15 +1372,8 @@ where
             }
 
             b'H' => {
-                // Flush — send pending output immediately when no further pipelined
-                // client bytes are buffered; inside `[B][D][E][H]`xN pipelines, coalesce
-                // buffered frames into a single TCP send on drain or `Sync` ('S').
                 if body_len > 0 {
-                    frame_buf.resize(body_len, 0);
-                    reader
-                        .read_exact(&mut frame_buf)
-                        .await
-                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                    read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 }
                 stats
                     .bytes_received
@@ -1082,11 +1394,7 @@ where
             other => {
                 // Skip unknown messages
                 if body_len > 0 {
-                    frame_buf.resize(body_len, 0);
-                    reader
-                        .read_exact(&mut frame_buf)
-                        .await
-                        .map_err(|e| PgWireError::Io(e.to_string()))?;
+                    read_frame_body(&mut reader, &mut frame_buf, body_len).await?;
                 }
                 tracing::debug!("Unknown message type: {}", other as char);
             }
@@ -1811,6 +2119,8 @@ fn run_statement_inner(
             if matches!(first, "CREATE" | "DROP" | "ALTER" | "TRUNCATE") {
                 conn_state.describe_cache.clear();
                 conn_state.select_cols.clear();
+                conn_state.unnamed_stmt = None;
+                conn_state.unnamed_portal = None;
             }
             if first == "DEALLOCATE" || u == "DISCARD ALL" {
                 let name = t
@@ -1824,8 +2134,13 @@ fn run_statement_inner(
                     conn_state.param_oids.clear();
                     conn_state.select_cols.clear();
                     conn_state.describe_cache.clear();
+                    conn_state.unnamed_stmt = None;
+                    conn_state.unnamed_portal = None;
                     conn_state.active_branch = None;
                 } else {
+                    if name.is_empty() {
+                        conn_state.unnamed_stmt = None;
+                    }
                     conn_state.prepared_statements.remove(&name);
                     conn_state.param_oids.remove(&name);
                     conn_state.select_cols.remove(&name);
@@ -1938,17 +2253,31 @@ async fn write_statement_result<W: AsyncWriteExt + Unpin>(
 ) -> Result<(), PgWireError> {
     match result {
         Ok(response) => {
-            let oids = match override_oids {
-                Some(ov) if ov.len() == response.columns.len() => ov.to_vec(),
-                _ => column_oids(&response.rows, response.columns.len(), formats),
+            // Avoid `Vec<i32>` heap allocation when `override_oids` already matches or when
+            // Extended-Protocol text-format (`!describe && formats.is_empty()`) needs no OIDs!
+            let all_text = formats.iter().all(|&f| f == 0);
+            let dyn_oids_slot: Vec<i32>;
+            let oids_slice: &[i32] = match override_oids {
+                Some(ov) if ov.len() == response.columns.len() => ov,
+                _ if !describe && all_text => &[],
+                _ => {
+                    dyn_oids_slot = column_oids(&response.rows, response.columns.len(), formats);
+                    &dyn_oids_slot
+                }
             };
             if describe && (!response.columns.is_empty() || returns_rows(sql)) {
-                write_row_description_fmt(writer, &response.columns, &oids, formats).await?;
+                write_row_description_fmt(writer, &response.columns, oids_slice, formats).await?;
             }
-            for row in &response.rows {
-                write_data_row_fmt(writer, row, &oids, formats).await?;
+            if all_text {
+                for row in &response.rows {
+                    write_data_row(writer, row).await?;
+                }
+            } else {
+                for row in &response.rows {
+                    write_data_row_fmt(writer, row, oids_slice, formats).await?;
+                }
             }
-            write_command_complete(writer, &command_tag(sql, &response)).await?;
+            write_command_complete_fast(writer, sql, &response).await?;
             let bytes_sent = response.rows.len() * response.columns.len() * 8; // estimate
             stats
                 .bytes_sent
@@ -2177,27 +2506,91 @@ fn empty_response() -> QueryResponse {
     }
 }
 
-fn command_tag(sql: &str, response: &QueryResponse) -> String {
-    let u = sql.trim_start().to_ascii_uppercase();
-    let word = u.split_whitespace().next().unwrap_or("");
+#[inline]
+fn first_sql_word_bytes(sql: &str) -> &[u8] {
+    let b = sql
+        .trim_start()
+        .trim_start_matches('(')
+        .trim_start()
+        .as_bytes();
+    let mut end = 0usize;
+    while end < b.len() && (b[end].is_ascii_alphabetic() || b[end] == b'_') {
+        end += 1;
+    }
+    &b[..end]
+}
+
+async fn write_command_complete_fast<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    sql: &str,
+    response: &QueryResponse,
+) -> Result<(), PgWireError> {
+    let w = first_sql_word_bytes(sql);
     let n = response.affected_rows.unwrap_or(0);
-    match word {
-        "INSERT" => format!("INSERT 0 {n}"),
-        "UPDATE" => format!("UPDATE {n}"),
-        "DELETE" => format!("DELETE {n}"),
-        "BEGIN" | "START" => "BEGIN".into(),
-        "COMMIT" | "END" => "COMMIT".into(),
-        "ROLLBACK" | "ABORT" => "ROLLBACK".into(),
-        "CREATE" | "DROP" | "ALTER" => {
-            let obj = u.split_whitespace().nth(1).unwrap_or("TABLE");
-            format!("{word} {obj}")
-        }
-        "SET" => "SET".into(),
-        "SHOW" => "SHOW".into(),
-        "RESET" => "RESET".into(),
-        "DEALLOCATE" => "DEALLOCATE".into(),
-        "DISCARD" => "DISCARD ALL".into(),
-        _ => format!("SELECT {}", response.rows.len()),
+    // Static pre-encoded wire frames `[b'C', len(4), tag...\0]` for 99.9% of OLTP statements (`0` allocs!)
+    let static_frame: Option<&[u8]> =
+        if w.eq_ignore_ascii_case(b"BEGIN") || w.eq_ignore_ascii_case(b"START") {
+            Some(b"C\x00\x00\x00\nBEGIN\0")
+        } else if w.eq_ignore_ascii_case(b"COMMIT") || w.eq_ignore_ascii_case(b"END") {
+            Some(b"C\x00\x00\x00\x0bCOMMIT\0")
+        } else if w.eq_ignore_ascii_case(b"ROLLBACK") || w.eq_ignore_ascii_case(b"ABORT") {
+            Some(b"C\x00\x00\x00\rROLLBACK\0")
+        } else if w.eq_ignore_ascii_case(b"UPDATE") && n == 1 {
+            Some(b"C\x00\x00\x00\rUPDATE 1\0")
+        } else if w.eq_ignore_ascii_case(b"INSERT") && n == 1 {
+            Some(b"C\x00\x00\x00\x0fINSERT 0 1\0")
+        } else if w.eq_ignore_ascii_case(b"SELECT") && response.rows.len() == 1 {
+            Some(b"C\x00\x00\x00\rSELECT 1\0")
+        } else if w.eq_ignore_ascii_case(b"SELECT") && response.rows.is_empty() {
+            Some(b"C\x00\x00\x00\rSELECT 0\0")
+        } else {
+            None
+        };
+    if let Some(frame) = static_frame {
+        return writer
+            .write_all(frame)
+            .await
+            .map_err(|e| PgWireError::Io(e.to_string()));
+    }
+    write_command_complete(writer, &command_tag(sql, response)).await
+}
+
+fn command_tag(sql: &str, response: &QueryResponse) -> String {
+    let w = first_sql_word_bytes(sql);
+    let n = response.affected_rows.unwrap_or(0);
+    if w.eq_ignore_ascii_case(b"INSERT") {
+        format!("INSERT 0 {n}")
+    } else if w.eq_ignore_ascii_case(b"UPDATE") {
+        format!("UPDATE {n}")
+    } else if w.eq_ignore_ascii_case(b"DELETE") {
+        format!("DELETE {n}")
+    } else if w.eq_ignore_ascii_case(b"BEGIN") || w.eq_ignore_ascii_case(b"START") {
+        "BEGIN".into()
+    } else if w.eq_ignore_ascii_case(b"COMMIT") || w.eq_ignore_ascii_case(b"END") {
+        "COMMIT".into()
+    } else if w.eq_ignore_ascii_case(b"ROLLBACK") || w.eq_ignore_ascii_case(b"ABORT") {
+        "ROLLBACK".into()
+    } else if w.eq_ignore_ascii_case(b"CREATE")
+        || w.eq_ignore_ascii_case(b"DROP")
+        || w.eq_ignore_ascii_case(b"ALTER")
+    {
+        let u = sql.trim_start().to_ascii_uppercase();
+        let mut ws = u.split_whitespace();
+        let word = ws.next().unwrap_or("CREATE");
+        let obj = ws.next().unwrap_or("TABLE");
+        format!("{word} {obj}")
+    } else if w.eq_ignore_ascii_case(b"SET") {
+        "SET".into()
+    } else if w.eq_ignore_ascii_case(b"SHOW") {
+        "SHOW".into()
+    } else if w.eq_ignore_ascii_case(b"RESET") {
+        "RESET".into()
+    } else if w.eq_ignore_ascii_case(b"DEALLOCATE") {
+        "DEALLOCATE".into()
+    } else if w.eq_ignore_ascii_case(b"DISCARD") {
+        "DISCARD ALL".into()
+    } else {
+        format!("SELECT {}", response.rows.len())
     }
 }
 
@@ -2980,20 +3373,19 @@ fn count_placeholders(sql: &str) -> usize {
     max
 }
 
-/// Statements whose result has columns, so Describe should report them.
+/// Statements whose result has columns, so Describe should report them (`0` heap allocs!).
 fn returns_rows(sql: &str) -> bool {
-    let u = sql
-        .trim_start()
-        .trim_start_matches('(')
-        .to_ascii_uppercase();
-    let w = u.split_whitespace().next().unwrap_or("");
-    matches!(
-        w,
-        "SELECT" | "WITH" | "VALUES" | "SHOW" | "TABLE" | "EXPLAIN"
-    ) || u.contains(" RETURNING ")
+    let w = first_sql_word_bytes(sql);
+    w.eq_ignore_ascii_case(b"SELECT")
+        || w.eq_ignore_ascii_case(b"WITH")
+        || w.eq_ignore_ascii_case(b"VALUES")
+        || w.eq_ignore_ascii_case(b"SHOW")
+        || w.eq_ignore_ascii_case(b"TABLE")
+        || w.eq_ignore_ascii_case(b"EXPLAIN")
+        || contains_ascii_ci(sql.as_bytes(), b" returning ")
 }
 
-/// Decode one Bind parameter using its format code and declared type OID.
+/// Decode one Bind parameter using its format code and declared type OID (`0` `String` allocs for numeric/bool!).
 fn decode_param(raw: &[u8], fmt: i16, oid: i32) -> serde_json::Value {
     use serde_json::Value;
     if fmt == 1 {
@@ -3020,24 +3412,32 @@ fn decode_param(raw: &[u8], fmt: i16, oid: i32) -> serde_json::Value {
         };
         return v.unwrap_or_else(|| Value::String(String::from_utf8_lossy(raw).into_owned()));
     }
-    let text = String::from_utf8_lossy(raw).into_owned();
-    match oid {
-        20 | 21 | 23 | 26 => text
-            .trim()
-            .parse::<i64>()
-            .map(Value::from)
-            .unwrap_or(Value::String(text)),
-        700 | 701 | 1700 => match text.trim().parse::<f64>() {
-            Ok(f) if f.is_finite() => Value::from(f),
-            _ => Value::String(text),
-        },
-        16 => match text.trim() {
-            "t" | "true" | "TRUE" | "1" | "on" | "yes" => Value::Bool(true),
-            "f" | "false" | "FALSE" | "0" | "off" | "no" => Value::Bool(false),
-            _ => Value::String(text),
-        },
-        _ => Value::String(text),
+    if let Ok(s) = std::str::from_utf8(raw) {
+        let trimmed = s.trim();
+        match oid {
+            20 | 21 | 23 | 26 => {
+                if let Ok(i) = trimmed.parse::<i64>() {
+                    return Value::from(i);
+                }
+            }
+            700 | 701 | 1700 => {
+                if let Ok(f) = trimmed.parse::<f64>()
+                    && f.is_finite()
+                {
+                    return Value::from(f);
+                }
+            }
+            16 => match trimmed {
+                "t" | "true" | "TRUE" | "1" | "on" | "yes" => return Value::Bool(true),
+                "f" | "false" | "FALSE" | "0" | "off" | "no" => return Value::Bool(false),
+                _ => {}
+            },
+            _ => {}
+        }
+        return Value::String(s.to_string());
     }
+    let text = String::from_utf8_lossy(raw).into_owned();
+    Value::String(text)
 }
 
 fn result_format(formats: &[i16], i: usize) -> i16 {
@@ -3271,33 +3671,124 @@ async fn write_row_description_typed<W: AsyncWriteExt + Unpin>(
     write_message(writer, b'T', &body).await
 }
 
+#[inline]
+fn fmt_i64_stack(mut val: i64, buf: &mut [u8; 24]) -> &[u8] {
+    if val == 0 {
+        buf[23] = b'0';
+        return &buf[23..24];
+    }
+    let neg = val < 0;
+    let mut mag: u64 = if neg {
+        (val as i128).unsigned_abs() as u64
+    } else {
+        val as u64
+    };
+    let mut pos = 24usize;
+    while mag > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (mag % 10) as u8;
+        mag /= 10;
+    }
+    if neg {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    &buf[pos..24]
+}
+
 async fn write_data_row<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     row: &[serde_json::Value],
 ) -> Result<(), PgWireError> {
-    let mut body = Vec::new();
-    // Number of columns
-    body.extend_from_slice(&(row.len() as i16).to_be_bytes());
+    // Zero-heap-allocation stack frame `[b'D', len(4), ncols(2), ...]` for `<= 248`-byte OLTP rows!
+    let mut stack_frame = [0u8; 256];
+    stack_frame[0] = b'D';
+    let ncols_be = (row.len() as i16).to_be_bytes();
+    stack_frame[5] = ncols_be[0];
+    stack_frame[6] = ncols_be[1];
+    let mut sp = 7usize;
+    let mut overflow = false;
+    let mut int_buf = [0u8; 24];
 
     for value in row {
         match value {
             serde_json::Value::Null => {
-                // NULL: length = -1
-                body.extend_from_slice(&(-1i32).to_be_bytes());
+                if sp + 4 > stack_frame.len() {
+                    overflow = true;
+                    break;
+                }
+                stack_frame[sp..sp + 4].copy_from_slice(&(-1i32).to_be_bytes());
+                sp += 4;
+            }
+            serde_json::Value::Number(n) if n.as_i64().is_some() => {
+                let i = n.as_i64().unwrap_or(0);
+                let ib = fmt_i64_stack(i, &mut int_buf);
+                if sp + 4 + ib.len() > stack_frame.len() {
+                    overflow = true;
+                    break;
+                }
+                stack_frame[sp..sp + 4].copy_from_slice(&(ib.len() as i32).to_be_bytes());
+                stack_frame[sp + 4..sp + 4 + ib.len()].copy_from_slice(ib);
+                sp += 4 + ib.len();
+            }
+            serde_json::Value::String(s) => {
+                let sb = s.as_bytes();
+                if sp + 4 + sb.len() > stack_frame.len() {
+                    overflow = true;
+                    break;
+                }
+                stack_frame[sp..sp + 4].copy_from_slice(&(sb.len() as i32).to_be_bytes());
+                stack_frame[sp + 4..sp + 4 + sb.len()].copy_from_slice(sb);
+                sp += 4 + sb.len();
+            }
+            serde_json::Value::Bool(b) => {
+                if sp + 5 > stack_frame.len() {
+                    overflow = true;
+                    break;
+                }
+                stack_frame[sp..sp + 4].copy_from_slice(&1i32.to_be_bytes());
+                stack_frame[sp + 4] = if *b { b't' } else { b'f' };
+                sp += 5;
             }
             _ => {
-                let text = match value {
-                    serde_json::Value::String(s) => s.clone(),
-                    serde_json::Value::Number(n) => n.to_string(),
-                    serde_json::Value::Bool(b) => {
-                        if *b {
-                            "t".to_string()
-                        } else {
-                            "f".to_string()
-                        }
-                    }
-                    other => other.to_string(),
-                };
+                overflow = true;
+                break;
+            }
+        }
+    }
+
+    if !overflow {
+        let len_be = ((sp - 1) as i32).to_be_bytes();
+        stack_frame[1..5].copy_from_slice(&len_be);
+        return writer
+            .write_all(&stack_frame[..sp])
+            .await
+            .map_err(|e| PgWireError::Io(e.to_string()));
+    }
+
+    let mut body = Vec::with_capacity(row.len() * 16 + 2);
+    body.extend_from_slice(&ncols_be);
+    for value in row {
+        match value {
+            serde_json::Value::Null => {
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+            }
+            serde_json::Value::Number(n) if n.as_i64().is_some() => {
+                let ib = fmt_i64_stack(n.as_i64().unwrap_or(0), &mut int_buf);
+                body.extend_from_slice(&(ib.len() as i32).to_be_bytes());
+                body.extend_from_slice(ib);
+            }
+            serde_json::Value::String(s) => {
+                let bytes = s.as_bytes();
+                body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
+                body.extend_from_slice(bytes);
+            }
+            serde_json::Value::Bool(b) => {
+                body.extend_from_slice(&1i32.to_be_bytes());
+                body.push(if *b { b't' } else { b'f' });
+            }
+            other => {
+                let text = other.to_string();
                 let bytes = text.as_bytes();
                 body.extend_from_slice(&(bytes.len() as i32).to_be_bytes());
                 body.extend_from_slice(bytes);
@@ -3706,10 +4197,43 @@ impl PreparedStatementCache {
 // Connection State (Extended Query Protocol)
 // ============================================================================
 
+/// Pre-encoded zero-allocation Describe & Parse metadata cached per SQL string.
+#[derive(Debug, Clone)]
+struct CachedDescribePlan {
+    sql_arc: Arc<str>,
+    param_oids: Arc<[i32]>,
+    total_params: usize,
+    returns_rows: bool,
+    select_cols: Option<Arc<[(String, i32)]>>,
+    col_oids: Option<Arc<[i32]>>,
+    /// Complete wire frame `[b'T', len(4), ncols(2), ...]` for default text-format `Describe` (`0` allocs!)
+    prebuilt_text_row_desc: Option<Arc<[u8]>>,
+}
+
+/// Inline zero-hash, zero-String-key slot for the unnamed prepared statement `""`
+#[derive(Debug, Clone)]
+struct UnnamedPreparedSlot {
+    plan: CachedDescribePlan,
+    custom_oids: Option<Arc<[i32]>>,
+    total_params_override: Option<usize>,
+}
+
+/// Inline zero-hash, zero-String-key slot for the unnamed portal `""`
+#[derive(Debug, Clone)]
+struct UnnamedPortalSlot {
+    plan: CachedDescribePlan,
+    params: Vec<serde_json::Value>,
+    result_formats: Vec<i16>,
+    described: Option<Result<QueryResponse, QueryErrorResponse>>,
+    described_oids_override: Option<Vec<i32>>,
+}
+
 /// Per-connection state for the extended query protocol
 struct ConnectionState {
     prepared_statements: PreparedStatementCache,
     portals: HashMap<String, Portal>,
+    unnamed_stmt: Option<UnnamedPreparedSlot>,
+    unnamed_portal: Option<UnnamedPortalSlot>,
     transaction_status: u8, // b'I' = idle, b'T' = in transaction, b'E' = error
     /// Whether the client issued an explicit BEGIN (tracks T→E transitions)
     in_explicit_transaction: bool,
@@ -3723,8 +4247,8 @@ struct ConnectionState {
     param_oids: HashMap<String, Vec<i32>>,
     /// Statically inferred result `(col_name, oid)` metadata cached at Parse time
     select_cols: HashMap<String, Option<Vec<(String, i32)>>>,
-    /// Per-SQL cached `describe_query` output across repeated `Parse` of unnamed statements
-    describe_cache: HashMap<String, (Vec<i32>, Option<Vec<(String, i32)>>)>,
+    /// Per-SQL cached `CachedDescribePlan` across repeated `Parse` of unnamed statements
+    describe_cache: HashMap<String, CachedDescribePlan>,
     /// Active Copy-on-Write SQL branch selected via `USE BRANCH` or `SET jouledb.branch`
     active_branch: Option<String>,
     /// Connection-scoped guardrail key for `SET jouledb.*` agent safety policies
@@ -3892,6 +4416,8 @@ impl ConnectionState {
         Self {
             prepared_statements: PreparedStatementCache::new(256),
             portals: HashMap::new(),
+            unnamed_stmt: None,
+            unnamed_portal: None,
             transaction_status: b'I',
             in_explicit_transaction: false,
             session_id: None,
@@ -3910,6 +4436,8 @@ impl ConnectionState {
         Self {
             prepared_statements: PreparedStatementCache::new(256),
             portals: HashMap::new(),
+            unnamed_stmt: None,
+            unnamed_portal: None,
             transaction_status: b'I',
             in_explicit_transaction: false,
             session_id: None,
@@ -3929,15 +4457,26 @@ impl ConnectionState {
         }
     }
 
+    #[inline]
     fn update_transaction_status(&mut self, sql: &str) {
-        let upper = sql.trim().to_uppercase();
-        if upper.starts_with("BEGIN") || upper.starts_with("START TRANSACTION") {
+        let b = sql.trim_start().as_bytes();
+        let word_boundary = |idx: usize| -> bool {
+            b.get(idx)
+                .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'_')
+        };
+        if (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"BEGIN") && word_boundary(5))
+            || (b.len() >= 17 && b[..17].eq_ignore_ascii_case(b"START TRANSACTION"))
+        {
             self.transaction_status = b'T';
             self.in_explicit_transaction = true;
-        } else if upper.starts_with("COMMIT") || upper.starts_with("END") {
+        } else if (b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"COMMIT") && word_boundary(6))
+            || (b.len() >= 3 && b[..3].eq_ignore_ascii_case(b"END") && word_boundary(3))
+        {
             self.transaction_status = b'I';
             self.in_explicit_transaction = false;
-        } else if upper.starts_with("ROLLBACK") {
+        } else if (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"ROLLBACK") && word_boundary(8))
+            || (b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"ABORT") && word_boundary(5))
+        {
             self.transaction_status = b'I';
             self.in_explicit_transaction = false;
         }
@@ -4082,6 +4621,106 @@ fn extract_cstring(body: &[u8], offset: usize) -> (String, usize) {
     } else {
         // No null terminator found — return end of buffer
         (s, body.len())
+    }
+}
+
+/// Zero-allocation null-terminated UTF-8 string view into `body` (`0` heap allocs when valid UTF-8!).
+#[inline]
+fn extract_cstring_cow(body: &[u8], offset: usize) -> (std::borrow::Cow<'_, str>, usize) {
+    if offset >= body.len() {
+        return (std::borrow::Cow::Borrowed(""), offset);
+    }
+    let slice = &body[offset..];
+    let rel_end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+    let end = offset + rel_end;
+    let next = if end < body.len() {
+        end + 1
+    } else {
+        body.len()
+    };
+    (String::from_utf8_lossy(&body[offset..end]), next)
+}
+
+/// Zero-async fast frame body copy when `reader.buffer()` already contains `body_len` bytes!
+#[inline]
+async fn read_frame_body<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    frame_buf: &mut Vec<u8>,
+    body_len: usize,
+) -> Result<(), PgWireError> {
+    if body_len == 0 {
+        frame_buf.clear();
+        return Ok(());
+    }
+    let rbuf = reader.buffer();
+    if rbuf.len() >= body_len {
+        frame_buf.clear();
+        frame_buf.extend_from_slice(&rbuf[..body_len]);
+        AsyncBufReadExt::consume(reader, body_len);
+        return Ok(());
+    }
+    frame_buf.resize(body_len, 0);
+    reader
+        .read_exact(frame_buf)
+        .await
+        .map(|_| ())
+        .map_err(|e| PgWireError::Io(e.to_string()))
+}
+
+/// Build an immutable `CachedDescribePlan` with pre-encoded `RowDescription` wire frame (`0` allocs per hit!).
+fn build_cached_describe_plan(
+    sql: &str,
+    inferred_param_oids: Vec<i32>,
+    inferred_select_cols: Option<Vec<(String, i32)>>,
+) -> CachedDescribePlan {
+    let total_params = inferred_param_oids.len().max(count_placeholders(sql));
+    let mut poids = inferred_param_oids;
+    if poids.len() < total_params {
+        poids.resize(total_params, 0);
+    }
+    let rows_flag = returns_rows(sql);
+    let (select_cols, col_oids, prebuilt_text_row_desc) = match inferred_select_cols {
+        Some(typed_cols) => {
+            let coids: Vec<i32> = typed_cols.iter().map(|(_, o)| *o).collect();
+            let mut body = Vec::with_capacity(2 + typed_cols.len() * 24);
+            body.extend_from_slice(&(typed_cols.len() as i16).to_be_bytes());
+            for (col, oid) in &typed_cols {
+                body.extend_from_slice(col.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&0i32.to_be_bytes());
+                body.extend_from_slice(&0i16.to_be_bytes());
+                body.extend_from_slice(&oid.to_be_bytes());
+                let size: i16 = match *oid {
+                    16 => 1,
+                    23 => 4,
+                    20 | 701 => 8,
+                    _ => -1,
+                };
+                body.extend_from_slice(&size.to_be_bytes());
+                body.extend_from_slice(&(-1i32).to_be_bytes());
+                body.extend_from_slice(&0i16.to_be_bytes());
+            }
+            let len_be = ((body.len() as i32) + 4).to_be_bytes();
+            let mut frame = Vec::with_capacity(5 + body.len());
+            frame.push(b'T');
+            frame.extend_from_slice(&len_be);
+            frame.extend_from_slice(&body);
+            (
+                Some(Arc::from(typed_cols)),
+                Some(Arc::from(coids)),
+                Some(Arc::from(frame)),
+            )
+        }
+        None => (None, None, None),
+    };
+    CachedDescribePlan {
+        sql_arc: Arc::from(sql),
+        param_oids: Arc::from(poids),
+        total_params,
+        returns_rows: rows_flag,
+        select_cols,
+        col_oids,
+        prebuilt_text_row_desc,
     }
 }
 

@@ -3,7 +3,7 @@ terraform {
 }
 
 variable "cluster_name" {
-  description = "Logical name of the JouleDB v0.32.0 deployment"
+  description = "Logical name of the JouleDB v0.33.0 deployment"
   type        = string
   default     = "jouledb-prod-v1"
 }
@@ -30,7 +30,7 @@ locals {
   pqc_mls       = var.trust_tier == "sovereign-mls"
 
   compliance_manifest = {
-    version                 = "0.32.0"
+    version                 = "0.33.0"
     cluster_name            = var.cluster_name
     trust_tier              = var.trust_tier
     regions                 = var.regions

@@ -290,6 +290,13 @@ export declare class JouleDBClient {
     }
   ): Promise<Record<string, unknown>>;
   listWorldMediaSpans(world?: string): Promise<Record<string, unknown>>;
+  inspectWorldBinaryHeader(path: string, world?: string): Promise<Record<string, unknown>>;
+  statWorldDirectoryTree(world?: string, prefix?: string): Promise<Record<string, unknown>>;
+  graphPersonalizedPageRank(
+    edgeTable: string,
+    seedEntity: string,
+    options?: { alpha?: number; topK?: number }
+  ): Promise<QueryResult>;
 }
 
 export declare function connect(

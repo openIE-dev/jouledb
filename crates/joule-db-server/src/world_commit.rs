@@ -3382,6 +3382,7 @@ impl WorldRuntime {
             "sys_world_links" => Some(self.lore_engine.virtual_table_links()),
             "sys_world_layers" => Some(self.lore_engine.virtual_table_layers()),
             "sys_world_media_spans" => Some(self.lore_engine.virtual_table_media_spans()),
+            "sys_world_dir_stats" => Some(self.lore_engine.virtual_table_dir_stats()),
             _ => None,
         }
     }
@@ -7462,6 +7463,47 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                             "world": world,
                             "count": spans.len(),
                             "spans": spans,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/media/inspect",
+            get(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                 >| async move {
+                    let path = q.get("path").map(String::as_str).unwrap_or("/");
+                    match crate::binary_media_cas::inspect_world_binary_header(
+                        &st.world_rt,
+                        &world,
+                        path,
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/fs/stat-tree",
+            get(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                 >| async move {
+                    let prefix = q.get("prefix").map(String::as_str);
+                    let stat = st.world_rt.lore().stat_directory_tree(&world, prefix);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "stat_tree": stat,
                         })),
                     )
                         .into_response()

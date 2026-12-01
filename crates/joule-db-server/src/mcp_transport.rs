@@ -1415,11 +1415,11 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
         ),
         (
             "world.index_binary_media",
-            "Zero-tag index binary WAV/RIFF PCM audio, PPM/BMP/PNG frames, GLB/OBJ 3D meshes (spatial_xyz centroids), and .safetensors model tensors in a WorldCommit branch into sys_world_media_spans and ScholarMorphicRuntime with seekable WebDAV HTTP 206 citations",
+            "Zero-tag index all 13 binary software/media/CAD/AI/DB formats (.wav, .ppm, .bmp, .png, .glb, .obj, .stl, .step, .safetensors, .gguf, .mp4, .pdf, .sqlite) in a WorldCommit branch into sys_world_media_spans and ScholarMorphicRuntime with seekable WebDAV HTTP 206 citations",
         ),
         (
             "world.list_media_spans",
-            "List indexed sub-chunk binary media, 3D geometry, and safetensors byte spans with seekable HTTP 206 citation URIs (sys_world_media_spans)",
+            "List indexed sub-chunk binary media, 3D/CAD geometry, GGUF/safetensors tensors, MP4 boxes, PDF pages, and SQLite B-tree rootpage spans with seekable HTTP 206 citation URIs (sys_world_media_spans)",
         ),
         (
             "scholar.ingest_batch_fast",
@@ -1432,6 +1432,58 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             serde_json::json!({ "type": "object", "properties": {} }),
         ));
     }
+    tools.push(plain_tool(
+        "world.inspect_binary_header",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch (.gguf, .safetensors, .stl, .step, .glb, .obj, .mp4, .wav, .png, .bmp, .ppm, .pdf, .sqlite), reading only header chunks without full reassembly",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "WorldCommit branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside the world (e.g. '/models/llama.gguf')" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.stat_directory_tree",
+        "O(log N + K) lexicographic FlatDirIndex prefix directory summary (immediate child files/dirs, logical bytes, fragment refs, sparse hole bytes) for cold workspace/mount stat() and sys_world_dir_stats inspection",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "world": { "type": "string", "description": "WorldCommit branch name (default 'main')" },
+                "prefix": { "type": "string", "description": "Directory prefix path (default '/')" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "graph.personalized_pagerank",
+        "Execute NeurIPS/ICML HippoRAG Personalized PageRank (GRAPH_PPR) over any SQL edge table (src, dst [, weight]) from a seed entity for multi-hop associative memory retrieval",
+        serde_json::json!({
+            "type": "object",
+            "required": ["table", "seed"],
+            "properties": {
+                "table": { "type": "string", "description": "SQL edge table with (src, dst [, weight]) columns" },
+                "seed": { "type": "string", "description": "Seed entity node identifier" },
+                "alpha": { "type": "number", "description": "Damping factor in (0, 1) (default 0.85)" },
+                "top_k": { "type": "integer", "description": "Maximum ranked entities to return (default 16)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "vector.acorn_filtered_search",
+        "Execute SIGMOD 2024 ACORN-2 predicate-agnostic 2-hop filtered ANN vector search (SELECT * FROM table WHERE ... ORDER BY column <=> query LIMIT k) preserving high recall under selective SQL predicates",
+        serde_json::json!({
+            "type": "object",
+            "required": ["table", "query"],
+            "properties": {
+                "table": { "type": "string", "description": "SQL table containing the indexed vector column" },
+                "column": { "type": "string", "description": "Vector column name (default 'embedding')" },
+                "query": { "type": "array", "description": "Query embedding vector", "items": { "type": "number" } },
+                "where_clause": { "type": "string", "description": "Optional SQL WHERE predicate pushed into ACORN-2 2-hop graph traversal" },
+                "k": { "type": "integer", "description": "Number of nearest neighbors to return (default 10)" }
+            }
+        }),
+    ));
     tools.push(plain_tool(
         "morphic.distinguish_claims",
         "Ingest and distinguish claims in MorphicClaimStore across 5 orthogonal VSA axes (Semantic, Time, Frequency, Spatial, Stance), returning distinguished states, non-arbiter contradictions_surfaced, retracted_count, basin_id, and MorphicFootprint",

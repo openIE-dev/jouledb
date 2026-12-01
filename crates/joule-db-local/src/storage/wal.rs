@@ -434,10 +434,7 @@ impl GroupSync {
     /// Attach the owning `WalManager` handle so `wait_durable` flushes accumulated
     /// user-space `BufWriter` frames once per fsync group (coalescing `N` `write()` syscalls
     /// into `1` `write()` + `1` `fdatasync()`).
-    pub fn with_wal_flusher(
-        mut self,
-        wal: std::sync::Arc<std::sync::Mutex<WalManager>>,
-    ) -> Self {
+    pub fn with_wal_flusher(mut self, wal: std::sync::Arc<std::sync::Mutex<WalManager>>) -> Self {
         self.wal_flusher = Some(wal);
         self
     }
@@ -538,7 +535,9 @@ impl GroupSync {
     #[inline]
     pub fn poll_durable_fast(&self, lsn: u64) -> Option<Result<(), StorageError>> {
         if self.failed.load(Ordering::Acquire) {
-            return Some(Err(StorageError::Backend("WAL fsync failed earlier".into())));
+            return Some(Err(StorageError::Backend(
+                "WAL fsync failed earlier".into(),
+            )));
         }
         if self.synced_atomic.load(Ordering::Acquire) >= lsn {
             return Some(Ok(()));

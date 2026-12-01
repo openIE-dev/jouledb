@@ -832,6 +832,10 @@ impl DatabaseToolHandler {
             "world.index_binary_media" => self.handle_world_index_binary_media(&request),
             "world.list_media_spans" => self.handle_world_list_media_spans(&request),
             "scholar.ingest_batch_fast" => self.handle_scholar_ingest_batch_fast(&request),
+            "world.inspect_binary_header" => self.handle_world_inspect_binary_header(&request),
+            "world.stat_directory_tree" => self.handle_world_stat_directory_tree(&request),
+            "graph.personalized_pagerank" => self.handle_graph_personalized_pagerank(&request),
+            "vector.acorn_filtered_search" => self.handle_vector_acorn_filtered_search(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2865,6 +2869,130 @@ impl DatabaseToolHandler {
             };
         }
         self.handle_scholar_ingest_seam(request)
+    }
+
+    fn handle_world_inspect_binary_header(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: path");
+        };
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            return match crate::binary_media_cas::inspect_world_binary_header(&wrt, world, path) {
+                Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00012),
+                Err(e) => ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INTERNAL_ERROR,
+                        message: e.message,
+                        data: None,
+                    },
+                ),
+            };
+        }
+        self.query_sql(
+            &request.id,
+            format!(
+                "SELECT * FROM sys_world_media_spans WHERE world = '{}' AND path = '{}'",
+                world.replace('\'', "''"),
+                path.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_stat_directory_tree(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let prefix = request.arguments.get("prefix").and_then(|v| v.as_str());
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            let summary = wrt.lore().stat_directory_tree(world, prefix);
+            return ToolCallResponse::success(request.id.clone(), summary).with_energy(0.00008);
+        }
+        self.query_sql(
+            &request.id,
+            format!(
+                "SELECT * FROM sys_world_dir_stats WHERE world = '{}'",
+                world.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_graph_personalized_pagerank(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(table) = request.arguments.get("table").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: table");
+        };
+        let Some(seed) = request.arguments.get("seed").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: seed");
+        };
+        let alpha = request
+            .arguments
+            .get("alpha")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.85)
+            .clamp(0.01, 0.99);
+        let top_k = request
+            .arguments
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16)
+            .clamp(1, 1024);
+        let safe_table = sanitize_identifier(table);
+        let safe_seed = seed.replace('\'', "''");
+        self.query_sql(
+            &request.id,
+            format!("SELECT * FROM GRAPH_PPR('{safe_table}', '{safe_seed}', {alpha}, {top_k})"),
+        )
+    }
+
+    fn handle_vector_acorn_filtered_search(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(table) = request.arguments.get("table").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: table");
+        };
+        let Some(query) = request.arguments.get("query").and_then(|v| v.as_array()) else {
+            return Self::missing(&request.id, "missing required parameter: query");
+        };
+        let col = request
+            .arguments
+            .get("column")
+            .and_then(|v| v.as_str())
+            .unwrap_or("embedding");
+        let k = request
+            .arguments
+            .get("k")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 1024);
+        let safe_table = sanitize_identifier(table);
+        let safe_col = sanitize_identifier(col);
+        let literal = query
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "0".into())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let where_sql = request
+            .arguments
+            .get("where_clause")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(';'));
+        let sql = if let Some(pred) = where_sql {
+            format!(
+                "SELECT * FROM {safe_table} WHERE {pred} ORDER BY {safe_col} <=> '[{literal}]' LIMIT {k}"
+            )
+        } else {
+            format!("SELECT * FROM {safe_table} ORDER BY {safe_col} <=> '[{literal}]' LIMIT {k}")
+        };
+        self.query_sql(&request.id, sql)
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

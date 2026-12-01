@@ -3,11 +3,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::distinction_receipt::verify_ppd_cose_sign1_hex;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::{Json, Router, routing::{get, post}};
-use crate::distinction_receipt::verify_ppd_cose_sign1_hex;
+use axum::{
+    Json, Router,
+    routing::{get, post},
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 
@@ -283,7 +286,9 @@ async fn verify_ppd_receipt_http(Json(req): Json<VerifyPpdHttpRequest>) -> impl 
     match verify_ppd_cose_sign1_hex(&req.cose_sign1_hex, &req.verifying_key_hex) {
         Ok(verified) => (
             StatusCode::OK,
-            Json(serde_json::to_value(verified).unwrap_or_else(|_| serde_json::json!({"ok": true}))),
+            Json(
+                serde_json::to_value(verified).unwrap_or_else(|_| serde_json::json!({"ok": true})),
+            ),
         ),
         Err(err) => (
             StatusCode::BAD_REQUEST,

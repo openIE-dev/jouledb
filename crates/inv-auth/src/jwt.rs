@@ -97,10 +97,8 @@ impl TokenService {
         } else {
             &config.secret
         };
-        let encoding_key =
-            EncodingKey::from_secret(key_bytes).expect("non-empty JWT HMAC secret");
-        let decoding_key =
-            DecodingKey::from_secret(key_bytes).expect("non-empty JWT HMAC secret");
+        let encoding_key = EncodingKey::from_secret(key_bytes).expect("non-empty JWT HMAC secret");
+        let decoding_key = DecodingKey::from_secret(key_bytes).expect("non-empty JWT HMAC secret");
         Self {
             encoding_key,
             decoding_key,

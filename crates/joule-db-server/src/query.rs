@@ -898,6 +898,336 @@ impl SimpleQueryExecutor {
     pub fn mvcc_handle(&self) -> Arc<MvccTableStorage> {
         self.mvcc.clone()
     }
+
+    /// Reference to the live `VectorIndexManager` (HNSW / RaBitQ / ACORN-2 filtered search).
+    pub fn vector_index_manager_ref(&self) -> &crate::vector_index::VectorIndexManager {
+        &self.vector_index_manager
+    }
+
+    /// Execute `SELECT * FROM GRAPH_PPR('<edge_table>', '<seed_entity>' [, <damping>, <top_k>])`
+    /// (`HippoRAG` Personalized PageRank over any relational `(src, dst [, weight])` SQL table).
+    pub fn try_execute_graph_ppr_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let fn_pos = lower.find("graph_ppr(")?;
+        // Ensure `GRAPH_PPR(` sits in a `FROM GRAPH_PPR(...)` or standalone `SELECT * FROM GRAPH_PPR(...)` clause
+        let prefix = lower[..fn_pos].trim_end();
+        let is_from_tvf = prefix.is_empty()
+            || prefix == "select"
+            || prefix.ends_with(" from")
+            || prefix.ends_with("\nfrom")
+            || prefix.ends_with("\tfrom");
+        if !is_from_tvf {
+            return None;
+        }
+        let args_start = fn_pos + "graph_ppr(".len();
+        let rest = &trimmed[args_start..];
+        // Parse balanced closing `)` respecting single-quoted strings
+        let mut depth = 1i32;
+        let mut in_sq = false;
+        let mut close_rel = None;
+        let bytes = rest.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'\'' {
+                if in_sq && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_sq = !in_sq;
+            } else if !in_sq {
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_rel = Some(i);
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        let close_idx = close_rel?;
+        let arg_body = &rest[..close_idx];
+        let mut raw_args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut sq = false;
+        let mut chars = arg_body.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if sq && chars.peek() == Some(&'\'') {
+                    cur.push('\'');
+                    let _ = chars.next();
+                } else {
+                    sq = !sq;
+                }
+            } else if c == ',' && !sq {
+                raw_args.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.trim().is_empty() {
+            raw_args.push(cur.trim().to_string());
+        }
+        if raw_args.len() < 2 || raw_args.len() > 4 {
+            return Some(Err(QueryErrorResponse::syntax_error(
+                "GRAPH_PPR expects (edge_table, seed_entity [, damping_alpha, top_k])",
+                1,
+                fn_pos + 1,
+            )));
+        }
+        let edge_table = raw_args[0].trim_matches('"').trim();
+        if edge_table.is_empty()
+            || !edge_table
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "GRAPH_PPR: invalid edge_table identifier",
+            )));
+        }
+        let seed_query = raw_args[1].clone();
+        let alpha = raw_args
+            .get(2)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.85)
+            .clamp(0.01, 0.99);
+        let mut top_k = raw_args
+            .get(3)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 10_000);
+
+        // Optional trailing `LIMIT n` override after `)`
+        let tail = rest[close_idx + 1..].trim();
+        if let Some(lim_pos) = tail.to_ascii_lowercase().find("limit ") {
+            let after_lim = tail[lim_pos + 6..].trim();
+            let digits: String = after_lim
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(explicit_lim) = digits.parse::<usize>() {
+                top_k = top_k.min(explicit_lim.max(1));
+            }
+        }
+
+        let sub_req = QueryRequest {
+            sql: format!("SELECT * FROM {edge_table}"),
+            params: HashMap::new(),
+            args: Vec::new(),
+            explain: false,
+            limit: None,
+            session_id: session_id.map(str::to_string),
+            query_timeout_ms: None,
+            branch_id: None,
+            tenant_id: None,
+        };
+        let edge_resp = match self.execute(&sub_req) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        if edge_resp.columns.len() < 2 {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "GRAPH_PPR edge_table must have at least 2 columns (src, dst [, weight])",
+            )));
+        }
+
+        let val_to_node = |v: &serde_json::Value| -> Option<String> {
+            match v {
+                serde_json::Value::Null => None,
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                other => Some(other.to_string()),
+            }
+        };
+
+        let mut node_map: HashMap<String, usize> = HashMap::new();
+        let mut node_names: Vec<String> = Vec::new();
+        let mut raw_edges: Vec<(usize, usize, f64)> = Vec::with_capacity(edge_resp.rows.len());
+
+        let mut intern = |name: String| -> usize {
+            if let Some(&id) = node_map.get(&name) {
+                id
+            } else {
+                let id = node_names.len();
+                node_names.push(name.clone());
+                node_map.insert(name, id);
+                id
+            }
+        };
+
+        for row in &edge_resp.rows {
+            let (Some(s_val), Some(d_val)) = (row.first(), row.get(1)) else {
+                continue;
+            };
+            let (Some(s_str), Some(d_str)) = (val_to_node(s_val), val_to_node(d_val)) else {
+                continue;
+            };
+            let w = row
+                .get(2)
+                .and_then(|v| v.as_f64())
+                .filter(|x| x.is_finite() && *x > 0.0)
+                .unwrap_or(1.0);
+            let u = intern(s_str);
+            let v = intern(d_str);
+            raw_edges.push((u, v, w));
+        }
+
+        let n = node_names.len();
+        let cols = vec![
+            "rank".to_string(),
+            "entity".to_string(),
+            "ppr_score".to_string(),
+            "out_degree".to_string(),
+            "in_degree".to_string(),
+        ];
+        if n == 0 {
+            return Some(Ok(QueryResponse {
+                columns: cols,
+                rows: Vec::new(),
+                affected_rows: None,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                truncated: false,
+                warnings: Vec::new(),
+                energy_joules: None,
+                power_watts: None,
+                device_target: None,
+                algorithm_type: Some("HippoRAG_Personalized_PageRank".to_string()),
+                session_id: None,
+                viz_hint: None,
+                energy_receipt: None,
+            }));
+        }
+
+        let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        let mut out_weight = vec![0.0f64; n];
+        let mut out_deg = vec![0usize; n];
+        let mut in_deg = vec![0usize; n];
+        for (u, v, w) in raw_edges {
+            adj[u].push((v, w));
+            out_weight[u] += w;
+            out_deg[u] += 1;
+            in_deg[v] += 1;
+        }
+
+        // Seed teleport distribution `teleport` (exact match -> case-insensitive -> substring)
+        let mut seed_indices: Vec<usize> = Vec::new();
+        if let Some(&exact_id) = node_map.get(&seed_query) {
+            seed_indices.push(exact_id);
+        } else {
+            let sq_low = seed_query.to_ascii_lowercase();
+            for (idx, name) in node_names.iter().enumerate() {
+                if name.eq_ignore_ascii_case(&seed_query) {
+                    seed_indices.push(idx);
+                } else if seed_indices.is_empty() && name.to_ascii_lowercase().contains(&sq_low) {
+                    seed_indices.push(idx);
+                }
+            }
+        }
+        if seed_indices.is_empty() {
+            return Some(Ok(QueryResponse {
+                columns: cols,
+                rows: Vec::new(),
+                affected_rows: None,
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                truncated: false,
+                warnings: Vec::new(),
+                energy_joules: None,
+                power_watts: None,
+                device_target: None,
+                algorithm_type: Some("HippoRAG_Personalized_PageRank".to_string()),
+                session_id: None,
+                viz_hint: None,
+                energy_receipt: None,
+            }));
+        }
+
+        let mut teleport = vec![0.0f64; n];
+        let seed_mass = 1.0 / (seed_indices.len() as f64);
+        for &si in &seed_indices {
+            teleport[si] = seed_mass;
+        }
+
+        let mut p = teleport.clone();
+        let mut next_p = vec![0.0f64; n];
+        for _iter in 0..40 {
+            let mut dangling_sum = 0.0f64;
+            for u in 0..n {
+                if out_weight[u] <= 0.0 {
+                    dangling_sum += p[u];
+                }
+            }
+            for i in 0..n {
+                next_p[i] = (1.0 - alpha) * teleport[i] + alpha * dangling_sum * teleport[i];
+            }
+            for u in 0..n {
+                let ow = out_weight[u];
+                if ow > 0.0 && p[u] > 0.0 {
+                    let scale = alpha * p[u] / ow;
+                    for &(v, w) in &adj[u] {
+                        next_p[v] += scale * w;
+                    }
+                }
+            }
+            let l1_diff: f64 = p
+                .iter()
+                .zip(next_p.iter())
+                .map(|(a, b)| (a - b).abs())
+                .sum();
+            std::mem::swap(&mut p, &mut next_p);
+            if l1_diff < 1e-7 {
+                break;
+            }
+        }
+
+        let mut order_idx: Vec<usize> = (0..n).filter(|&i| p[i] > 0.0).collect();
+        order_idx.sort_by(|&a, &b| {
+            p[b].partial_cmp(&p[a])
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| node_names[a].cmp(&node_names[b]))
+        });
+        order_idx.truncate(top_k);
+
+        let rows: Vec<Vec<serde_json::Value>> = order_idx
+            .into_iter()
+            .enumerate()
+            .map(|(rk, idx)| {
+                vec![
+                    serde_json::json!((rk + 1) as i64),
+                    serde_json::json!(node_names[idx]),
+                    serde_json::json!((p[idx] * 1e8).round() / 1e8),
+                    serde_json::json!(out_deg[idx] as i64),
+                    serde_json::json!(in_deg[idx] as i64),
+                ]
+            })
+            .collect();
+
+        Some(Ok(QueryResponse {
+            columns: cols,
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("HippoRAG_Personalized_PageRank".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
 }
 
 impl Default for SimpleQueryExecutor {
@@ -2670,6 +3000,20 @@ impl SimpleQueryExecutor {
                 &effective_sql,
                 start,
             );
+        }
+
+        // Native HippoRAG Personalized PageRank SQL Table-Valued Function (`SELECT * FROM GRAPH_PPR(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(ppr_res) =
+                self.try_execute_graph_ppr_sql(&effective_sql, request.session_id.as_deref(), start)
+            {
+                return ppr_res;
+            }
         }
 
         let parsed_row_lock = if sql.len() >= 11 && contains_for_row_lock_hint(sql) {
@@ -4480,17 +4824,24 @@ impl SimpleQueryExecutor {
                             Some(k) => k,
                             None => return false, // KNN requires LIMIT
                         };
-                        let fetch_k = if query.where_clause.is_some() {
-                            (k * 4).min(result_rows.len())
-                        } else {
-                            k.min(result_rows.len())
-                        };
-
                         let query_f32: Vec<f32> = query_vec.iter().map(|x| *x as f32).collect();
-                        if let Ok(knn_results) =
+                        let knn_res = if query.where_clause.is_some() {
+                            // SIGMOD 2024 `ACORN-2` Predicate-Agnostic 2-Hop Filtered ANN:
+                            // `table_record_ids` already holds the exact predicate-surviving IDs!
+                            let allowed_set: std::collections::HashSet<String> =
+                                table_record_ids.iter().cloned().collect();
+                            self.vector_index_manager.knn_search_acorn_filtered(
+                                &index_name,
+                                &query_f32,
+                                k,
+                                &allowed_set,
+                            )
+                        } else {
+                            let fetch_k = k.min(result_rows.len());
                             self.vector_index_manager
                                 .knn_search(&index_name, &query_f32, fetch_k)
-                        {
+                        };
+                        if let Ok(knn_results) = knn_res {
                             if !knn_results.is_empty() {
                                 let matching_ids: std::collections::HashSet<&str> =
                                     knn_results.iter().map(|(id, _)| id.as_str()).collect();
@@ -4502,7 +4853,7 @@ impl SimpleQueryExecutor {
                                         new_ids.push(rec_id.clone());
                                     }
                                 }
-                                if new_rows.len() < result_rows.len() {
+                                if new_rows.len() <= result_rows.len() && !new_rows.is_empty() {
                                     *result_rows = new_rows;
                                     *table_record_ids = new_ids;
                                     return true;

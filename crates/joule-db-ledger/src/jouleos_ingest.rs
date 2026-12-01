@@ -1163,8 +1163,7 @@ mod tests {
         let worldcommit_branch_j = 0.000_001;
         let hypervisor_4stage_j = 4.0 * 0.000_001;
         assert!(
-            ((a_j + b_j + titans_sleep_j + worldcommit_branch_j + hypervisor_4stage_j)
-                - 0.000_128)
+            ((a_j + b_j + titans_sleep_j + worldcommit_branch_j + hypervisor_4stage_j) - 0.000_128)
                 .abs()
                 < 1e-15
         );
@@ -1678,7 +1677,8 @@ mod tests {
     }
 
     #[test]
-    fn sel4_h60_33pd_qcm6490_5eng_qnn_subgroup_wg0hop_ospi_aes_5stage_kv_vela_j28_7et_128uj_verify() {
+    fn sel4_h60_33pd_qcm6490_5eng_qnn_subgroup_wg0hop_ospi_aes_5stage_kv_vela_j28_7et_128uj_verify()
+    {
         let raw_alpha: [(&str, u64, u64, u64); 10] = [
             ("status.ping", 0x5049_4E47_5F4F_4B30, 0, 48),
             ("recall.query", 0x7da1_44b9_7d05_4b25, 8, 40),
@@ -1751,7 +1751,8 @@ mod tests {
     }
 
     #[test]
-    fn sel4_h61_35pd_qcm6490_5eng_fp16_shufflexor_qnn17_wg2_dual_epoch_ospi_aes_6stage_vela_j28_8et_128uj_verify() {
+    fn sel4_h61_35pd_qcm6490_5eng_fp16_shufflexor_qnn17_wg2_dual_epoch_ospi_aes_6stage_vela_j28_8et_128uj_verify()
+     {
         let raw_alpha: [(&str, u64, u64, u64); 10] = [
             ("status.ping", 0x5049_4E47_5F4F_4B30, 0, 48),
             ("recall.query", 0x7da1_44b9_7d05_4b25, 8, 40),
@@ -1824,7 +1825,8 @@ mod tests {
     }
 
     #[test]
-    fn sel4_h62_37pd_qcm6490_6eng_sdot_qnn_dlc_wg3_epoch3_ospi_aes_conc_dual_u55_7stage_ptp_vela_j28_9et_128uj_verify() {
+    fn sel4_h62_37pd_qcm6490_6eng_sdot_qnn_dlc_wg3_epoch3_ospi_aes_conc_dual_u55_7stage_ptp_vela_j28_9et_128uj_verify()
+     {
         let raw_alpha: [(&str, u64, u64, u64); 10] = [
             ("status.ping", 0x5049_4E47_5F4F_4B30, 0, 48),
             ("recall.query", 0x7da1_44b9_7d05_4b25, 8, 40),

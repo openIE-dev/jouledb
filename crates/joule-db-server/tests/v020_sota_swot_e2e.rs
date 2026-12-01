@@ -312,7 +312,8 @@ fn test_v020_world_commit_collapse_vfs_cell_sql_commutative_ledger_capabilities_
     })
     .unwrap();
     exec.execute(&QueryRequest {
-        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_a' AMOUNT 4000 IDEMPOTENCY KEY 'wa_pay_40'".into(),
+        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_a' AMOUNT 4000 IDEMPOTENCY KEY 'wa_pay_40'"
+            .into(),
         branch_id: Some("w_a".into()),
         ..Default::default()
     })
@@ -350,7 +351,8 @@ fn test_v020_world_commit_collapse_vfs_cell_sql_commutative_ledger_capabilities_
     })
     .unwrap();
     exec.execute(&QueryRequest {
-        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_b' AMOUNT 4500 IDEMPOTENCY KEY 'wb_pay_45'".into(),
+        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_b' AMOUNT 4500 IDEMPOTENCY KEY 'wb_pay_45'"
+            .into(),
         branch_id: Some("w_b".into()),
         ..Default::default()
     })
@@ -364,7 +366,8 @@ fn test_v020_world_commit_collapse_vfs_cell_sql_commutative_ledger_capabilities_
         "WORLD WRITE FILE '/src/config.toml' CONTENT 'port = 7070\nmode = \"dev\"' ON w_c ACTOR 'agent_c'",
     );
     exec.execute(&QueryRequest {
-        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_c' AMOUNT 3000 IDEMPOTENCY KEY 'wc_pay_30'".into(),
+        sql: "LEDGER TRANSFER FROM 'alice' TO 'merchant_c' AMOUNT 3000 IDEMPOTENCY KEY 'wc_pay_30'"
+            .into(),
         branch_id: Some("w_c".into()),
         ..Default::default()
     })
@@ -483,11 +486,17 @@ fn test_v020_world_commit_collapse_vfs_cell_sql_commutative_ledger_capabilities_
 
     let commits_cnt = run_sql(&exec, "SELECT COUNT(*) FROM sys_world_commits");
     assert!(commits_cnt.rows[0][0].as_i64().unwrap_or(0) >= 6);
-    let vfs_cnt = run_sql(&exec, "SELECT COUNT(*) FROM sys_world_vfs WHERE world = 'main'");
+    let vfs_cnt = run_sql(
+        &exec,
+        "SELECT COUNT(*) FROM sys_world_vfs WHERE world = 'main'",
+    );
     assert!(vfs_cnt.rows[0][0].as_i64().unwrap_or(0) >= 3);
     let oplog_cnt = run_sql(&exec, "SELECT COUNT(*) FROM sys_world_oplog");
     assert!(oplog_cnt.rows[0][0].as_i64().unwrap_or(0) >= 6);
-    let cap_cnt = run_sql(&exec, "SELECT COUNT(*) FROM sys_world_capabilities WHERE world = 'w_a'");
+    let cap_cnt = run_sql(
+        &exec,
+        "SELECT COUNT(*) FROM sys_world_capabilities WHERE world = 'w_a'",
+    );
     assert_eq!(cap_cnt.rows[0][0], serde_json::json!(1));
 }
 
@@ -602,4 +611,3 @@ async fn test_v020_world_commit_http_and_mcp_surface_unifies_space_and_sql() {
     let q_json: serde_json::Value = serde_json::from_slice(&q_bytes).expect("json");
     assert_eq!(q_json["rows"][0][0], serde_json::json!("/app/main.py"));
 }
-

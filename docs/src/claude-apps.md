@@ -1,6 +1,6 @@
-# Claude Apps, MCP Apps (`SEP-1865`) & Antigravity Studio UI (`v0.32.0`)
+# Claude Apps, MCP Apps (`SEP-1865`) & Antigravity Studio UI (`v0.33.0`)
 
-JouleDB `v0.32.0` ships a built-in, zero-CDN, 5-device-responsive **MCP App (`SEP-1865` / `@modelcontextprotocol/ext-apps`)** directly inside the single `jouledb` binary (`ui://jouledb/studio.html`, MIME `text/html;profile=mcp-app`).
+JouleDB `v0.33.0` ships a built-in, zero-CDN, 5-device-responsive **MCP App (`SEP-1865` / `@modelcontextprotocol/ext-apps`)** directly inside the single `jouledb` binary (`ui://jouledb/studio.html`, MIME `text/html;profile=mcp-app`).
 
 When connected to **Claude** (Claude Desktop, Claude on the web / mobile via remote MCP connectors, Claude Cowork, or Claude Code), **Google Antigravity** (inline chat cards, `aux_pane` side panel, and `global` sidebar view), **ChatGPT**, **VS Code**, **Cursor**, or **Goose**, calling `db.studio`, `db.query`, `db.branch_list`, or `db.schema_inspect` renders a live sandboxed **JouleDB Studio** workbench directly inside the conversation — while simultaneously returning compact token-efficient text + `structuredContent` for hosts without UI rendering.
 
@@ -28,9 +28,9 @@ The built-in Studio UI (`crates/joule-db-server/src/mcp_app_ui.rs`) is served ov
 
 ### Option A: One-Click Claude Desktop Bundle (`.mcpb`, `manifest_version: "0.3"`)
 
-Each GitHub Release (`v0.32.0+`) attaches platform-native `.mcpb` bundles (`jouledb-0.32.0-aarch64-apple-darwin.mcpb`, `jouledb-0.32.0-x86_64-apple-darwin.mcpb`, `jouledb-0.32.0-x86_64-unknown-linux-gnu.mcpb`):
+Each GitHub Release (`v0.33.0+`) attaches platform-native `.mcpb` bundles (`jouledb-0.33.0-aarch64-apple-darwin.mcpb`, `jouledb-0.33.0-x86_64-apple-darwin.mcpb`, `jouledb-0.33.0-x86_64-unknown-linux-gnu.mcpb`):
 
-1. Download the `.mcpb` file for your OS/architecture from [GitHub Releases (`v0.32.0`)](https://github.com/openIE-dev/jouledb/releases/tag/v0.32.0).
+1. Download the `.mcpb` file for your OS/architecture from [GitHub Releases (`v0.33.0`)](https://github.com/openIE-dev/jouledb/releases/tag/v0.33.0).
 2. Double-click the `.mcpb` file (or drag it into **Claude Desktop -> Settings -> Extensions**).
 3. Choose an optional local data directory (defaults to `~/.jouledb/claude-studio`).
 4. Ask Claude: *"Open JouleDB Studio, create a `sensors` table with 5 rows, fork branch `exp-threshold`, and compare aggregates."*
@@ -40,7 +40,7 @@ Each GitHub Release (`v0.32.0+`) attaches platform-native `.mcpb` bundles (`joul
 ### Option B: Claude Code CLI (`claude mcp add`)
 
 ```bash
-# Install jouledb v0.32.0 via cargo-binstall (or GitHub Release tarball)
+# Install jouledb v0.33.0 via cargo-binstall (or GitHub Release tarball)
 cargo binstall -y jouledb
 
 # Register local durable JouleDB MCP server + Studio App in Claude Code
@@ -68,7 +68,7 @@ For **Google Antigravity**, copy or symlink [`deploy/antigravity-plugin/`](https
 
 ---
 
-## 3. UI-Linked MCP Tools (`100` Total Tools: `25` Core + `75` Agentic / `LoreWorldEngine` / `BinaryMediaCAS` / `WorldCommit` / `Scholar`)
+## 3. UI-Linked MCP Tools (`104` Total Tools: `25` Core + `79` Agentic / `LoreWorldEngine` / `BinaryMediaCAS` / `FlatDirIndex` / `ACORN-2` / `GRAPH_PPR` / `WorldCommit` / `Scholar`)
 
 | Tool | UI Resource URI | Visibility | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -77,4 +77,4 @@ For **Google Antigravity**, copy or symlink [`deploy/antigravity-plugin/`](https
 | `db.branch_list` | `ui://jouledb/studio.html` | `["model", "app"]` | Lists `O(1)` CoW branches (`main` + forks) and hydrates the Studio branch bar |
 | `db.schema_inspect` | `ui://jouledb/studio.html` | `["model", "app"]` | Inspects table columns/types and hydrates the Studio schema sidebar |
 
-All remaining `21` core database/branch/workflow/queue tools and `75` agentic extension tools (`world.{commit_sandbox,put_chunked_blob,index_binary_media,list_media_spans,lock_asset,obliterate,compose_tree,partition_fork,ingest_lore_seam,...}`, `scholar.{ingest_batch_fast,ingest_seam,ingest_tv_seam,distinguish,list_receipts,verify_receipt,checkpoint_status}`, `ontology.*`, `jouleroute.*`, `adapter.*`, `ducklake.*`, `capsule.*`, `space.*`, `amorphic.*`) are available in the `100`-tool catalog (`includeAgenticExtensions: true`).
+All remaining `21` core database/branch/workflow/queue tools and `79` agentic extension tools (`world.{commit_sandbox,put_chunked_blob,index_binary_media,inspect_binary_header,stat_directory_tree,list_media_spans,lock_asset,obliterate,compose_tree,partition_fork,ingest_lore_seam,...}`, `vector.acorn_filtered_search`, `graph.personalized_pagerank`, `scholar.{ingest_batch_fast,ingest_seam,ingest_tv_seam,distinguish,list_receipts,verify_receipt,checkpoint_status}`, `ontology.*`, `jouleroute.*`, `adapter.*`, `ducklake.*`, `capsule.*`, `space.*`, `amorphic.*`) are available in the `104`-tool catalog (`includeAgenticExtensions: true`).

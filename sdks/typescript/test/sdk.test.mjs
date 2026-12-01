@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.32.0 client query, Lore binary CAS & media spans, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.32.0");
+test("@openie/jouledb v0.33.0 client query, Lore binary CAS & media spans, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.33.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -95,6 +95,10 @@ test("@openie/jouledb v0.32.0 client query, Lore binary CAS & media spans, world
       res.end(JSON.stringify({ ok: true, partition_transfer: { mode: "copy_on_read_snapshot_fork", payload_bytes_copied: 0 } }));
     } else if (req.url === "/api/v1/worlds/w1/media/index") {
       res.end(JSON.stringify({ ok: true, media_index: { world: "w1", spans_extracted: 4, morphic_states_ingested: 4 } }));
+    } else if (req.url.startsWith("/api/v1/worlds/w1/media/inspect?")) {
+      res.end(JSON.stringify({ ok: true, format: "gguf", span_count: 2 }));
+    } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
+      res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -165,6 +169,10 @@ test("@openie/jouledb v0.32.0 client query, Lore binary CAS & media spans, world
     assert.equal(pf.partition_transfer.payload_bytes_copied, 0);
     const mi = await db.indexWorldMedia("w1", { pathPrefix: "/assets" });
     assert.equal(mi.media_index.spans_extracted, 4);
+    const insp = await db.inspectWorldBinaryHeader("/models/m.gguf", "w1");
+    assert.equal(insp.format, "gguf");
+    const stree = await db.statWorldDirectoryTree("w1", "/assets");
+    assert.equal(stree.file_count, 12);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

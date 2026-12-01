@@ -1,0 +1,48 @@
+{
+  "benchmark": "jouledb_v033_universal_13format_cas_flatdir_acorn2_graph_ppr",
+  "version": "0.33.0",
+  "timestamp_utc": "2026-12-01T16:51:19Z",
+  "host": {
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpu_threads": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_universal_binary_cas_6_new_formats": {
+    "formats_verified": [
+      "gguf",
+      "stl_cad",
+      "step_iso10303",
+      "mp4_isobmff",
+      "pdf",
+      "sqlite3"
+    ],
+    "total_supported_binary_formats": 13,
+    "files_indexed": 6,
+    "spans_extracted": 10,
+    "index_wall_ms": 1.595,
+    "index_reported_j": 0.06968,
+    "sparse_header_inspect_dual_us": 287.1,
+    "webdav_http206_gguf_and_sqlite_rootpage_seek_us": 205.84
+  },
+  "experiment_2_flat_dir_index_5000_files": {
+    "workspace_files_indexed": 5006,
+    "stat_tree_queries": 200,
+    "stat_tree_p50_us": 95.88,
+    "stat_tree_p99_us": 154.03,
+    "stat_tree_mean_mj": 7.21528
+  },
+  "experiment_3_acorn2_filtered_ann_and_hipporag_ppr": {
+    "acorn2_corpus_vectors": 4000,
+    "acorn2_predicate_selectivity": 0.01,
+    "acorn2_recall_at_10": 1.0,
+    "acorn2_p50_ms": 15.092,
+    "acorn2_p99_ms": 22.864,
+    "acorn2_mean_mj_per_query": 1149.3484,
+    "hipporag_graph_edges": 2000,
+    "hipporag_ppr_p50_ms": 0.768,
+    "hipporag_ppr_p99_ms": 1.761,
+    "hipporag_ppr_mean_mj_per_query": 62.3105
+  }
+}

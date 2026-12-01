@@ -3653,6 +3653,179 @@ impl LoreWorldEngine {
             .collect();
         (cols, rows)
     }
+
+    /// $O(\log N + K)$ lexicographic `BTreeMap::range` prefix directory index summary (`FlatDirIndex`),
+    /// resolving cold `stat()` / `readdir()` subtree inspection without scanning unrelated worlds or prefixes!
+    pub fn stat_directory_tree(&self, world: &str, raw_prefix: Option<&str>) -> serde_json::Value {
+        let pfx = raw_prefix.unwrap_or("/").trim();
+        let norm_prefix = if pfx.is_empty() || pfx == "/" {
+            "/".to_string()
+        } else if pfx.starts_with('/') {
+            pfx.trim_end_matches('/').to_string()
+        } else {
+            format!("/{}", pfx.trim_end_matches('/'))
+        };
+
+        let Ok(m) = self.world_manifests.read() else {
+            return serde_json::json!({
+                "world": world,
+                "prefix": norm_prefix,
+                "file_count": 0,
+                "immediate_children": [],
+            });
+        };
+
+        let start_key = (world.to_string(), norm_prefix.clone());
+        let mut file_count = 0usize;
+        let mut logical_bytes = 0u64;
+        let mut stored_unique_bytes = 0u64;
+        let mut hole_bytes = 0u64;
+        let mut data_fragments = 0usize;
+        let mut unmergeable_files = 0usize;
+        let mut immediate_children: BTreeSet<String> = BTreeSet::new();
+        let mut tree_hasher = blake3::Hasher::new();
+        tree_hasher.update(b"jouledb.flat_dir_index.v1:");
+        tree_hasher.update(world.as_bytes());
+        tree_hasher.update(norm_prefix.as_bytes());
+
+        for ((w, path), mf) in m.range(start_key..) {
+            if w != world {
+                break;
+            }
+            if norm_prefix != "/" {
+                if path != &norm_prefix
+                    && !path
+                        .strip_prefix(&norm_prefix)
+                        .is_some_and(|tail| tail.starts_with('/'))
+                {
+                    if path.as_str() > norm_prefix.as_str() && !path.starts_with(&norm_prefix) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            file_count += 1;
+            logical_bytes = logical_bytes.saturating_add(mf.logical_size);
+            stored_unique_bytes = stored_unique_bytes.saturating_add(mf.stored_unique_bytes);
+            hole_bytes = hole_bytes.saturating_add(mf.hole_bytes);
+            data_fragments = data_fragments.saturating_add(mf.data_fragments);
+            if mf.unmergeable {
+                unmergeable_files += 1;
+            }
+            tree_hasher.update(path.as_bytes());
+            tree_hasher.update(mf.root_address.blake3_hex.as_bytes());
+
+            let rel = if norm_prefix == "/" {
+                path.strip_prefix('/').unwrap_or(path.as_str())
+            } else {
+                path.strip_prefix(&norm_prefix)
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+            };
+            if !rel.is_empty() {
+                if let Some((dir_seg, _)) = rel.split_once('/') {
+                    immediate_children.insert(format!("{dir_seg}/"));
+                } else {
+                    immediate_children.insert(rel.to_string());
+                }
+            }
+        }
+
+        let dedup_ratio = if stored_unique_bytes > 0 {
+            (logical_bytes as f64) / (stored_unique_bytes as f64)
+        } else {
+            1.0
+        };
+
+        serde_json::json!({
+            "world": world,
+            "prefix": norm_prefix,
+            "file_count": file_count,
+            "immediate_entry_count": immediate_children.len(),
+            "immediate_children": immediate_children.into_iter().take(256).collect::<Vec<_>>(),
+            "logical_bytes": logical_bytes,
+            "stored_unique_bytes": stored_unique_bytes,
+            "hole_bytes": hole_bytes,
+            "data_fragments": data_fragments,
+            "unmergeable_files": unmergeable_files,
+            "dedup_or_sparse_ratio_x": (dedup_ratio * 1000.0).round() / 1000.0,
+            "subtree_blake3": tree_hasher.finalize().to_hex().to_string(),
+        })
+    }
+
+    /// 15th `sys_world_*` SQL virtual table (`sys_world_dir_stats`): aggregated directory-level
+    /// `FlatDirIndex` statistics across all worlds in `LoreWorldEngine`.
+    pub fn virtual_table_dir_stats(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "world".into(),
+            "dir_path".into(),
+            "file_count".into(),
+            "logical_bytes".into(),
+            "stored_unique_bytes".into(),
+            "hole_bytes".into(),
+            "data_fragments".into(),
+            "unmergeable_files".into(),
+            "subtree_blake3".into(),
+        ];
+        let Ok(m) = self.world_manifests.read() else {
+            return (cols, Vec::new());
+        };
+        #[derive(Default)]
+        struct DirAgg {
+            files: usize,
+            logical: u64,
+            stored: u64,
+            holes: u64,
+            frags: usize,
+            unmergeable: usize,
+            entries: Vec<(String, String)>,
+        }
+        let mut by_dir: BTreeMap<(String, String), DirAgg> = BTreeMap::new();
+        for ((w, path), mf) in m.iter() {
+            let dir = match path.rfind('/') {
+                Some(0) | None => "/".to_string(),
+                Some(idx) => path[..idx].to_string(),
+            };
+            let entry = by_dir.entry((w.clone(), dir)).or_default();
+            entry.files += 1;
+            entry.logical = entry.logical.saturating_add(mf.logical_size);
+            entry.stored = entry.stored.saturating_add(mf.stored_unique_bytes);
+            entry.holes = entry.holes.saturating_add(mf.hole_bytes);
+            entry.frags = entry.frags.saturating_add(mf.data_fragments);
+            if mf.unmergeable {
+                entry.unmergeable += 1;
+            }
+            entry
+                .entries
+                .push((path.clone(), mf.root_address.blake3_hex.clone()));
+        }
+
+        let rows = by_dir
+            .into_iter()
+            .map(|((w, dir), agg)| {
+                let mut h = blake3::Hasher::new();
+                h.update(b"jouledb.dir_stat.v1:");
+                h.update(w.as_bytes());
+                h.update(dir.as_bytes());
+                for (p, b3) in &agg.entries {
+                    h.update(p.as_bytes());
+                    h.update(b3.as_bytes());
+                }
+                vec![
+                    serde_json::json!(w),
+                    serde_json::json!(dir),
+                    serde_json::json!(agg.files as i64),
+                    serde_json::json!(agg.logical as i64),
+                    serde_json::json!(agg.stored as i64),
+                    serde_json::json!(agg.holes as i64),
+                    serde_json::json!(agg.frags as i64),
+                    serde_json::json!(agg.unmergeable as i64),
+                    serde_json::json!(h.finalize().to_hex().to_string()),
+                ]
+            })
+            .collect();
+        (cols, rows)
+    }
 }
 
 #[cfg(test)]

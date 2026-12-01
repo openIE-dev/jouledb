@@ -1899,7 +1899,14 @@ mod tests {
         let vm4_dig = 0x29ab_356e_69f5_963au64;
         let vrg1 = 0x2d4c_712a_9692_5a4bu64;
 
-        let seal_vrg = |d_idx: u32, u_idx: u32, traps: u32, q_id: u32, sgi: u32, magic: &[u8; 8], m: &[u8]| -> u64 {
+        let seal_vrg = |d_idx: u32,
+                        u_idx: u32,
+                        traps: u32,
+                        q_id: u32,
+                        sgi: u32,
+                        magic: &[u8; 8],
+                        m: &[u8]|
+         -> u64 {
             let mut r = [0u8; 48];
             r[0..8].copy_from_slice(magic);
             r[8..12].copy_from_slice(&d_idx.to_le_bytes());
@@ -2034,8 +2041,7 @@ mod tests {
         assert_eq!(wcm_dig, 0xed84_92ae_5247_a967);
 
         // 2. FIPS 205 SLH-DSA-SHA3-128 Zero-Write Anchor Gate Receipt (WAIOSSLG)!
-        let pk_root_lo64 =
-            u64::from_le_bytes([0xc1, 0x8f, 0xd4, 0x55, 0x89, 0x3c, 0x48, 0x7e]);
+        let pk_root_lo64 = u64::from_le_bytes([0xc1, 0x8f, 0xd4, 0x55, 0x89, 0x3c, 0x48, 0x7e]);
         let r_lo64 = u64::from_le_bytes([0xa1, 0x4e, 0x22, 0x43, 0x1b, 0x24, 0x61, 0x97]);
         let anchor_msg = b"WCOM:branch.slot_e:42";
         let mut slg = [0u8; 40];
@@ -2418,7 +2424,8 @@ mod tests {
         rh5[20..24].copy_from_slice(&sgi_quad.to_le_bytes());
         rh5[24..28].copy_from_slice(&0x2154_5352u32.to_le_bytes());
         rh5[28..32].copy_from_slice(&((8u32 << 16) | 3u32).to_le_bytes());
-        rh5[32..36].copy_from_slice(&((1u32 << 24) | (2u32 << 16) | (3u32 << 8) | 2u32).to_le_bytes());
+        rh5[32..36]
+            .copy_from_slice(&((1u32 << 24) | (2u32 << 16) | (3u32 << 8) | 2u32).to_le_bytes());
         rh5[36..40].copy_from_slice(&48u32.to_le_bytes());
         rh5[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
         rh5[48..56].copy_from_slice(&ret_fnv.to_le_bytes());
@@ -2544,7 +2551,8 @@ mod tests {
         rh6[20..24].copy_from_slice(&sgi_quad.to_le_bytes());
         rh6[24..28].copy_from_slice(&0x2154_504Du32.to_le_bytes());
         rh6[28..32].copy_from_slice(&((7u32 << 24) | (8u32 << 16) | 3u32).to_le_bytes());
-        rh6[32..36].copy_from_slice(&((3u32 << 24) | (2u32 << 16) | (3u32 << 8) | 2u32).to_le_bytes());
+        rh6[32..36]
+            .copy_from_slice(&((3u32 << 24) | (2u32 << 16) | (3u32 << 8) | 2u32).to_le_bytes());
         rh6[36..40].copy_from_slice(&49u32.to_le_bytes());
         rh6[40..48].copy_from_slice(&0x5345_5256u64.to_le_bytes());
         rh6[48..56].copy_from_slice(&ret_fnv.to_le_bytes());
@@ -2819,7 +2827,8 @@ mod tests {
     }
 
     #[test]
-    fn weightdb_slot_l_qcm6490_5eng_qnn_subgroup_wg0hop_ospi_aes_5stage_kv_vela_j28_7et_quorum_h60_exact() {
+    fn weightdb_slot_l_qcm6490_5eng_qnn_subgroup_wg0hop_ospi_aes_5stage_kv_vela_j28_7et_quorum_h60_exact()
+     {
         let fnv1a = |bytes: &[u8]| -> u64 {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
             for &b in bytes {
@@ -2907,7 +2916,8 @@ mod tests {
     }
 
     #[test]
-    fn weightdb_slot_m_qcm6490_5eng_fp16_shufflexor_qnn17_wg2_dual_epoch_ospi_aes_6stage_vela_j28_8et_quorum_h61_exact() {
+    fn weightdb_slot_m_qcm6490_5eng_fp16_shufflexor_qnn17_wg2_dual_epoch_ospi_aes_6stage_vela_j28_8et_quorum_h61_exact()
+     {
         let fnv1a = |bytes: &[u8]| -> u64 {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
             for &b in bytes {
@@ -2995,7 +3005,8 @@ mod tests {
     }
 
     #[test]
-    fn weightdb_slot_n_qcm6490_6eng_sdot_qnn_dlc_wg3_epoch3_ospi_aes_conc_dual_u55_7stage_ptp_vela_j28_9et_quorum_h62_exact() {
+    fn weightdb_slot_n_qcm6490_6eng_sdot_qnn_dlc_wg3_epoch3_ospi_aes_conc_dual_u55_7stage_ptp_vela_j28_9et_quorum_h62_exact()
+     {
         let fnv1a = |bytes: &[u8]| -> u64 {
             let mut h = 0xCBF2_9CE4_8422_2325u64;
             for &b in bytes {

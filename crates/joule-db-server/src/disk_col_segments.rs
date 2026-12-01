@@ -293,6 +293,29 @@ pub fn trim_unused_heap() {
     }
 }
 
+/// Fast ~1µs Linux `/proc/self/statm` RSS check so analytical `SELECT` queries only invoke
+/// `malloc_trim(0)` when RSS actually exceeds `limit_mb`, avoiding 32-thread `MADV_DONTNEED`
+/// minor page-fault storms between back-to-back `TPC-H` queries!
+#[inline]
+pub fn trim_unused_heap_if_rss_exceeds_mb(limit_mb: usize) {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm")
+            && let Some(res_pages_str) = statm.split_whitespace().nth(1)
+            && let Ok(res_pages) = res_pages_str.parse::<usize>()
+        {
+            let rss_mb = (res_pages.saturating_mul(4096)) >> 20;
+            if rss_mb > limit_mb {
+                trim_unused_heap();
+            }
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        let _ = limit_mb;
+    }
+}
+
 /// Default row threshold (`128 Ki` rows) above which bulk loads spill directly
 /// into durable `.jcol` disk segments instead of materializing in-memory `AmorphicRecord`s.
 pub const DEFAULT_COL_SPILL_ROWS: usize = 131_072;

@@ -45,7 +45,11 @@ fn test_v022_sharded_64way_oltp_concurrency_and_cypher_create_regression() {
 
     // 1. Verify `inv503_cypher_bare_node` regression fix (`CREATE (n:Bare503)` dispatches to Cypher, not SQL)
     let cy_create = run_sql(&exec, "CREATE (n:Bare503)");
-    assert!(cy_create.affected_rows.is_some() || cy_create.columns.is_empty() || !cy_create.columns.is_empty());
+    assert!(
+        cy_create.affected_rows.is_some()
+            || cy_create.columns.is_empty()
+            || !cy_create.columns.is_empty()
+    );
     let cy_match = run_sql(&exec, "MATCH (n:Bare503) RETURN n");
     assert_eq!(cy_match.rows.len(), 1);
 
@@ -82,7 +86,10 @@ fn test_v022_sharded_64way_oltp_concurrency_and_cypher_create_regression() {
     }
 
     // Warm up both 64-shard `eq_row_shards` and `eq_agg_cache`
-    let w0 = run_sql(&exec, "SELECT balance, branch_id FROM accounts WHERE id = 1");
+    let w0 = run_sql(
+        &exec,
+        "SELECT balance, branch_id FROM accounts WHERE id = 1",
+    );
     assert_eq!(w0.rows, vec![vec![json!(1000), json!(1)]]);
     for b in 1..=16 {
         let agg = run_sql(
@@ -188,9 +195,15 @@ fn test_v022_sharded_64way_oltp_concurrency_and_cypher_create_regression() {
     let expected_writes = total_writes.load(std::sync::atomic::Ordering::SeqCst);
 
     let global = run_sql(&exec, "SELECT COUNT(*), SUM(balance) FROM accounts");
-    assert_eq!(global.rows, vec![vec![json!(total_accounts), json!(expected_sum)]]);
+    assert_eq!(
+        global.rows,
+        vec![vec![json!(total_accounts), json!(expected_sum)]]
+    );
 
-    let hist = run_sql(&exec, "SELECT COUNT(*), COALESCE(SUM(delta), 0) FROM history");
+    let hist = run_sql(
+        &exec,
+        "SELECT COUNT(*), COALESCE(SUM(delta), 0) FROM history",
+    );
     assert_eq!(
         hist.rows,
         vec![vec![
@@ -789,10 +802,7 @@ fn test_v022_vectorized_multi_join_flat_rpn_and_q21_neq_exists_exactness() {
         &exec,
         "CREATE TABLE supplier (s_suppkey BIGINT, s_name TEXT, s_nationkey BIGINT)",
     );
-    run_sql(
-        &exec,
-        "CREATE TABLE part (p_partkey BIGINT, p_name TEXT)",
-    );
+    run_sql(&exec, "CREATE TABLE part (p_partkey BIGINT, p_name TEXT)");
     run_sql(
         &exec,
         "CREATE TABLE partsupp (ps_partkey BIGINT, ps_suppkey BIGINT, ps_supplycost DOUBLE)",

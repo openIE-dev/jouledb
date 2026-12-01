@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.32.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.33.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.32.0"
+const Version = "0.33.0"
 
-// Client connects to a JouleDB v0.32.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.33.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -295,12 +295,35 @@ func (c *Client) IndexWorldMedia(ctx context.Context, world, pathPrefix string, 
 	return out, err
 }
 
-// ListWorldMediaSpans lists indexed sub-chunk binary media, 3D mesh, and safetensors byte spans.
+// ListWorldMediaSpans lists indexed sub-chunk binary media, 3D/CAD mesh, GGUF/safetensors, MP4, PDF, and SQLite byte spans.
 func (c *Client) ListWorldMediaSpans(ctx context.Context, world string) (map[string]any, error) {
 	if world == "" {
 		world = "main"
 	}
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/media/spans", nil, &out)
+	return out, err
+}
+
+// InspectWorldBinaryHeader executes zero-ETL sparse magic/header/span inspection on a file in WorldCommit CAS.
+func (c *Client) InspectWorldBinaryHeader(ctx context.Context, world, path string) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/media/inspect?path="+url.QueryEscape(path), nil, &out)
+	return out, err
+}
+
+// StatWorldDirectoryTree returns an O(log N + K) FlatDirIndex prefix subtree summary.
+func (c *Client) StatWorldDirectoryTree(ctx context.Context, world, prefix string) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	if prefix == "" {
+		prefix = "/"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/fs/stat-tree?prefix="+url.QueryEscape(prefix), nil, &out)
 	return out, err
 }

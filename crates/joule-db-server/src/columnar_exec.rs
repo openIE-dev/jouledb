@@ -2062,6 +2062,127 @@ impl<'a> FlatVColF64Prog<'a> {
         }
         stk[0]
     }
+
+    /// Vectorized 512-row L1-cache register block evaluator for dense `[start_ri .. start_ri + n]`
+    /// slices (`n <= 512`), letting LLVM auto-vectorize (`AVX2` / `NEON`) `f64` arithmetic!
+    #[inline]
+    fn eval_block_dense(&self, start_ri: usize, n: usize, regs: &mut [[f64; 512]; 10]) {
+        let fcols = self.fcols.as_slice();
+        let icols = self.icols.as_slice();
+        let mut sp = 0usize;
+        for pc in 0..(self.len as usize) {
+            match self.ops[pc] {
+                FlatVColOp::Nop => {}
+                FlatVColOp::F64Col(c) => {
+                    let src = &fcols[c as usize][start_ri..start_ri + n];
+                    regs[sp][..n].copy_from_slice(src);
+                    sp += 1;
+                }
+                FlatVColOp::I64Col(c) => {
+                    let ic = icols[c as usize];
+                    let dst = &mut regs[sp][..n];
+                    for (k, slot) in dst.iter_mut().enumerate() {
+                        *slot = ic.at(start_ri + k) as f64;
+                    }
+                    sp += 1;
+                }
+                FlatVColOp::ConstBits(b) => {
+                    let val = f64::from_bits(b);
+                    regs[sp][..n].fill(val);
+                    sp += 1;
+                }
+                FlatVColOp::Add => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d += r;
+                    }
+                }
+                FlatVColOp::Sub => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d -= r;
+                    }
+                }
+                FlatVColOp::Mul => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d *= r;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Vectorized 512-row L1-cache register block evaluator over selected `rows` (`rows.len() <= 512`).
+    #[inline]
+    fn eval_block_sel(&self, rows: &[u32], regs: &mut [[f64; 512]; 10]) {
+        let n = rows.len();
+        let fcols = self.fcols.as_slice();
+        let icols = self.icols.as_slice();
+        let mut sp = 0usize;
+        for pc in 0..(self.len as usize) {
+            match self.ops[pc] {
+                FlatVColOp::Nop => {}
+                FlatVColOp::F64Col(c) => {
+                    let src = fcols[c as usize];
+                    let dst = &mut regs[sp][..n];
+                    for (slot, &r) in dst.iter_mut().zip(rows.iter()) {
+                        *slot = src[r as usize];
+                    }
+                    sp += 1;
+                }
+                FlatVColOp::I64Col(c) => {
+                    let ic = icols[c as usize];
+                    let dst = &mut regs[sp][..n];
+                    for (slot, &r) in dst.iter_mut().zip(rows.iter()) {
+                        *slot = ic.at(r as usize) as f64;
+                    }
+                    sp += 1;
+                }
+                FlatVColOp::ConstBits(b) => {
+                    let val = f64::from_bits(b);
+                    regs[sp][..n].fill(val);
+                    sp += 1;
+                }
+                FlatVColOp::Add => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d += r;
+                    }
+                }
+                FlatVColOp::Sub => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d -= r;
+                    }
+                }
+                FlatVColOp::Mul => {
+                    sp -= 1;
+                    let (lo, hi) = regs.split_at_mut(sp);
+                    let dst = &mut lo[sp - 1][..n];
+                    let rhs = &hi[0][..n];
+                    for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
+                        *d *= r;
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl<'a> VCol<'a> {
@@ -7454,6 +7575,7 @@ pub fn execute_segmented(
             let s1 = second_opt.map_or(1, |(_, d)| d);
             let nslots = s0 * s1;
             let mut slot_first = vec![u32::MAX; nslots];
+            let mut slot_cnt = vec![0u64; nslots];
             let mut slot_accs: Vec<Acc> = (0..nslots * nagg).map(|_| Acc::default()).collect();
             let active_specs: Vec<(usize, &FastDictAgg)> = fast_specs
                 .iter()
@@ -7461,60 +7583,244 @@ pub fn execute_segmented(
                 .filter(|(_, fs)| !matches!(fs, FastDictAgg::Dup(_)))
                 .collect();
 
-            let mut visit_dict_row = |ri: usize| {
-                let k0 = c0[ri];
-                let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
-                let slot = if let Some((c1, _)) = second_opt {
-                    let k1 = c1[ri];
-                    let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
-                    i0 * s1 + i1
-                } else {
-                    i0
-                };
-                if slot_first[slot] == u32::MAX {
-                    slot_first[slot] = ri as u32;
-                }
-                let base = slot * nagg;
-                for &(oi, fs) in &active_specs {
-                    let a = &mut slot_accs[base + oi];
-                    match fs {
-                        FastDictAgg::CountStar => a.count += 1,
-                        FastDictAgg::Count(vc) => {
-                            if !vc.is_null_at(ri) {
-                                a.count += 1;
-                            }
-                        }
-                        FastDictAgg::IntSum(vc) => {
-                            if let Some(x) = vc.int_at(ri) {
-                                a.count += 1;
-                                a.isum += x as i128;
-                            }
-                        }
-                        FastDictAgg::FloatProg(prog) => {
-                            a.count += 1;
-                            neumaier(&mut a.fsum, &mut a.fcomp, prog.eval(ri));
-                        }
-                        FastDictAgg::FloatSum(vc) => {
-                            if let Some(x) = vc.float_at(ri) {
-                                a.count += 1;
-                                neumaier(&mut a.fsum, &mut a.fcomp, x);
-                            }
-                        }
-                        FastDictAgg::Dup(_) => {}
-                    }
-                }
-            };
-
+            // Step 1: Compute compact `u16` group-slot IDs once (`nslots <= 4096`) + exact `slot_cnt`!
+            let total_visit = sel.as_ref().map_or(seg_tc.len, Vec::len);
+            let mut grp_ids: Vec<u16> = Vec::with_capacity(total_visit);
             match &sel {
                 None => {
-                    for ri in 0..seg_tc.len {
-                        visit_dict_row(ri);
+                    if let Some((c1, _)) = second_opt {
+                        for ri in 0..seg_tc.len {
+                            let k0 = c0[ri];
+                            let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                            let k1 = c1[ri];
+                            let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
+                            let slot = i0 * s1 + i1;
+                            if slot_first[slot] == u32::MAX {
+                                slot_first[slot] = ri as u32;
+                            }
+                            slot_cnt[slot] += 1;
+                            grp_ids.push(slot as u16);
+                        }
+                    } else {
+                        for ri in 0..seg_tc.len {
+                            let k0 = c0[ri];
+                            let slot = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                            if slot_first[slot] == u32::MAX {
+                                slot_first[slot] = ri as u32;
+                            }
+                            slot_cnt[slot] += 1;
+                            grp_ids.push(slot as u16);
+                        }
                     }
                 }
                 Some(rows) => {
-                    for &r in rows {
-                        visit_dict_row(r as usize);
+                    if let Some((c1, _)) = second_opt {
+                        for &r in rows {
+                            let ri = r as usize;
+                            let k0 = c0[ri];
+                            let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                            let k1 = c1[ri];
+                            let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
+                            let slot = i0 * s1 + i1;
+                            if slot_first[slot] == u32::MAX {
+                                slot_first[slot] = r;
+                            }
+                            slot_cnt[slot] += 1;
+                            grp_ids.push(slot as u16);
+                        }
+                    } else {
+                        for &r in rows {
+                            let ri = r as usize;
+                            let k0 = c0[ri];
+                            let slot = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                            if slot_first[slot] == u32::MAX {
+                                slot_first[slot] = r;
+                            }
+                            slot_cnt[slot] += 1;
+                            grp_ids.push(slot as u16);
+                        }
                     }
+                }
+            }
+
+            // Step 2: Loop-inverted per-aggregate evaluation (512-row L1 SIMD vector blocks, `0` inner `match`!)
+            let mut regs = [[0.0f64; 512]; 10];
+            let mut fsums = vec![0.0f64; nslots];
+            let mut fcomps = vec![0.0f64; nslots];
+            let mut isums = vec![0i128; nslots];
+            let mut acnts = vec![0u64; nslots];
+
+            for &(oi, fs) in &active_specs {
+                match fs {
+                    FastDictAgg::CountStar => {
+                        for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                            if cnt > 0 {
+                                slot_accs[slot * nagg + oi].count = cnt;
+                            }
+                        }
+                    }
+                    FastDictAgg::FloatProg(prog) => {
+                        fsums.fill(0.0);
+                        fcomps.fill(0.0);
+                        match &sel {
+                            None => {
+                                let mut off = 0usize;
+                                while off < seg_tc.len {
+                                    let blk = (seg_tc.len - off).min(512);
+                                    prog.eval_block_dense(off, blk, &mut regs);
+                                    let vals = &regs[0][..blk];
+                                    let gslice = &grp_ids[off..off + blk];
+                                    for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                        let s = g as usize;
+                                        neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                    }
+                                    off += blk;
+                                }
+                            }
+                            Some(rows) => {
+                                let mut off = 0usize;
+                                while off < rows.len() {
+                                    let blk = (rows.len() - off).min(512);
+                                    prog.eval_block_sel(&rows[off..off + blk], &mut regs);
+                                    let vals = &regs[0][..blk];
+                                    let gslice = &grp_ids[off..off + blk];
+                                    for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                        let s = g as usize;
+                                        neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                    }
+                                    off += blk;
+                                }
+                            }
+                        }
+                        for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                            if cnt > 0 {
+                                let a = &mut slot_accs[slot * nagg + oi];
+                                a.count = cnt;
+                                a.fsum = fsums[slot];
+                                a.fcomp = fcomps[slot];
+                            }
+                        }
+                    }
+                    FastDictAgg::IntSum(vc) => {
+                        isums.fill(0);
+                        acnts.fill(0);
+                        match (&sel, vc) {
+                            (None, VCol::Phys(Col::Int(ints, nulls))) if nulls.is_empty() => {
+                                for (ri, &g) in grp_ids.iter().enumerate() {
+                                    isums[g as usize] += ints.at(ri) as i128;
+                                }
+                                for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                                    if cnt > 0 {
+                                        let a = &mut slot_accs[slot * nagg + oi];
+                                        a.count = cnt;
+                                        a.isum = isums[slot];
+                                    }
+                                }
+                            }
+                            (Some(rows), VCol::Phys(Col::Int(ints, nulls))) if nulls.is_empty() => {
+                                for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
+                                    isums[g as usize] += ints.at(r as usize) as i128;
+                                }
+                                for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                                    if cnt > 0 {
+                                        let a = &mut slot_accs[slot * nagg + oi];
+                                        a.count = cnt;
+                                        a.isum = isums[slot];
+                                    }
+                                }
+                            }
+                            (None, _) => {
+                                for (ri, &g) in grp_ids.iter().enumerate() {
+                                    if let Some(x) = vc.int_at(ri) {
+                                        let s = g as usize;
+                                        acnts[s] += 1;
+                                        isums[s] += x as i128;
+                                    }
+                                }
+                                for slot in 0..nslots {
+                                    if slot_cnt[slot] > 0 {
+                                        let a = &mut slot_accs[slot * nagg + oi];
+                                        a.count = acnts[slot];
+                                        a.isum = isums[slot];
+                                    }
+                                }
+                            }
+                            (Some(rows), _) => {
+                                for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
+                                    if let Some(x) = vc.int_at(r as usize) {
+                                        let s = g as usize;
+                                        acnts[s] += 1;
+                                        isums[s] += x as i128;
+                                    }
+                                }
+                                for slot in 0..nslots {
+                                    if slot_cnt[slot] > 0 {
+                                        let a = &mut slot_accs[slot * nagg + oi];
+                                        a.count = acnts[slot];
+                                        a.isum = isums[slot];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    FastDictAgg::Count(vc) => {
+                        acnts.fill(0);
+                        match &sel {
+                            None => {
+                                for (ri, &g) in grp_ids.iter().enumerate() {
+                                    if !vc.is_null_at(ri) {
+                                        acnts[g as usize] += 1;
+                                    }
+                                }
+                            }
+                            Some(rows) => {
+                                for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
+                                    if !vc.is_null_at(r as usize) {
+                                        acnts[g as usize] += 1;
+                                    }
+                                }
+                            }
+                        }
+                        for slot in 0..nslots {
+                            if slot_cnt[slot] > 0 {
+                                slot_accs[slot * nagg + oi].count = acnts[slot];
+                            }
+                        }
+                    }
+                    FastDictAgg::FloatSum(vc) => {
+                        fsums.fill(0.0);
+                        fcomps.fill(0.0);
+                        acnts.fill(0);
+                        match &sel {
+                            None => {
+                                for (ri, &g) in grp_ids.iter().enumerate() {
+                                    if let Some(x) = vc.float_at(ri) {
+                                        let s = g as usize;
+                                        acnts[s] += 1;
+                                        neumaier(&mut fsums[s], &mut fcomps[s], x);
+                                    }
+                                }
+                            }
+                            Some(rows) => {
+                                for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
+                                    if let Some(x) = vc.float_at(r as usize) {
+                                        let s = g as usize;
+                                        acnts[s] += 1;
+                                        neumaier(&mut fsums[s], &mut fcomps[s], x);
+                                    }
+                                }
+                            }
+                        }
+                        for slot in 0..nslots {
+                            if slot_cnt[slot] > 0 {
+                                let a = &mut slot_accs[slot * nagg + oi];
+                                a.count = acnts[slot];
+                                a.fsum = fsums[slot];
+                                a.fcomp = fcomps[slot];
+                            }
+                        }
+                    }
+                    FastDictAgg::Dup(_) => {}
                 }
             }
 

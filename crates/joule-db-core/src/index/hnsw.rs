@@ -335,6 +335,128 @@ impl HnswIndex {
         candidates
     }
 
+    /// SIGMOD 2024 `ACORN-2` Predicate-Agnostic 2-Hop Filtered Search (Patel et al.):
+    /// Expands 2-hop neighborhoods across predicate-failing layer-0 bridges so selective
+    /// metadata filters never sever HNSW navigability!
+    pub fn search_acorn_filtered<F>(&self, query: &[f32], k: usize, pred: F) -> Vec<(u64, f32)>
+    where
+        F: Fn(u64) -> bool,
+    {
+        let Some(ep) = self.entry_point else {
+            return Vec::new();
+        };
+        if k == 0 {
+            return Vec::new();
+        }
+        let mut current = ep;
+        let Some(ep_node) = self.nodes.get(&current) else {
+            return Vec::new();
+        };
+        let mut current_dist = self.distance(query, &ep_node.vector);
+        for layer in (1..=self.max_layer).rev() {
+            let (c, d) = self.greedy_closest(query, current, current_dist, layer);
+            current = c;
+            current_dist = d;
+        }
+
+        let ef = self.config.ef_search.max(k.saturating_mul(4)).max(32);
+        let mut candidates = BinaryHeap::<MinCandidate>::new();
+        let mut results = BinaryHeap::<MaxCandidate>::new();
+        let mut visited = HashSet::new();
+
+        candidates.push(MinCandidate {
+            dist: current_dist,
+            id: current,
+        });
+        visited.insert(current);
+        if pred(current) {
+            results.push(MaxCandidate {
+                dist: current_dist,
+                id: current,
+            });
+        }
+
+        while let Some(MinCandidate {
+            dist: c_dist,
+            id: c_id,
+        }) = candidates.pop()
+        {
+            if results.len() >= ef
+                && let Some(worst) = results.peek()
+                && c_dist > worst.dist
+            {
+                break;
+            }
+            let Some(c_node) = self.nodes.get(&c_id) else {
+                continue;
+            };
+            let Some(layer0) = c_node.connections.first() else {
+                continue;
+            };
+            for &hop1 in layer0 {
+                if pred(hop1) {
+                    if visited.insert(hop1)
+                        && let Some(n1) = self.nodes.get(&hop1)
+                    {
+                        let d1 = self.distance(query, &n1.vector);
+                        let admit =
+                            results.len() < ef || results.peek().is_none_or(|w| d1 < w.dist);
+                        if admit {
+                            candidates.push(MinCandidate { dist: d1, id: hop1 });
+                            results.push(MaxCandidate { dist: d1, id: hop1 });
+                            if results.len() > ef {
+                                let _ = results.pop();
+                            }
+                        }
+                    }
+                } else {
+                    // ACORN-2 2-hop neighbor expansion across predicate-failing bridge `hop1`
+                    if let Some(n1) = self.nodes.get(&hop1)
+                        && let Some(hop1_l0) = n1.connections.first()
+                    {
+                        for &hop2 in hop1_l0 {
+                            if pred(hop2)
+                                && visited.insert(hop2)
+                                && let Some(n2) = self.nodes.get(&hop2)
+                            {
+                                let d2 = self.distance(query, &n2.vector);
+                                let admit = results.len() < ef
+                                    || results.peek().is_none_or(|w| d2 < w.dist);
+                                if admit {
+                                    candidates.push(MinCandidate { dist: d2, id: hop2 });
+                                    results.push(MaxCandidate { dist: d2, id: hop2 });
+                                    if results.len() > ef {
+                                        let _ = results.pop();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if results.len() < k
+                        && visited.insert(hop1)
+                        && let Some(n1) = self.nodes.get(&hop1)
+                    {
+                        let d1 = self.distance(query, &n1.vector);
+                        candidates.push(MinCandidate { dist: d1, id: hop1 });
+                    }
+                }
+            }
+        }
+
+        let mut out: Vec<(u64, f32)> = results.into_iter().map(|mc| (mc.id, mc.dist)).collect();
+        if out.len() < k {
+            let have: HashSet<u64> = out.iter().map(|(id, _)| *id).collect();
+            for (&nid, node) in &self.nodes {
+                if !have.contains(&nid) && pred(nid) {
+                    out.push((nid, self.distance(query, &node.vector)));
+                }
+            }
+        }
+        out.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(Ordering::Equal));
+        out.truncate(k);
+        out
+    }
+
     /// Remove a vector by ID. Returns `true` if found and removed.
     pub fn remove(&mut self, id: u64) -> bool {
         let node = match self.nodes.remove(&id) {

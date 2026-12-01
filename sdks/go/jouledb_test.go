@@ -54,14 +54,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"partition_transfer":{"mode":"copy_on_read_snapshot_fork","payload_bytes_copied":0}}`))
 		case "/api/v1/worlds/w1/media/index":
 			_, _ = w.Write([]byte(`{"ok":true,"media_index":{"world":"w1","spans_extracted":4}}`))
+		case "/api/v1/worlds/w1/media/inspect":
+			_, _ = w.Write([]byte(`{"ok":true,"format":"gguf","span_count":2}`))
+		case "/api/v1/worlds/w1/fs/stat-tree":
+			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.32.0" {
-		t.Fatalf("expected Version 0.32.0, got %s", Version)
+	if Version != "0.33.0" {
+		t.Fatalf("expected Version 0.33.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -110,6 +114,14 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	mi, err := c.IndexWorldMedia(ctx, "w1", "/assets", 1000)
 	if err != nil || mi["ok"] != true {
 		t.Fatalf("index world media error: %v", err)
+	}
+	ih, err := c.InspectWorldBinaryHeader(ctx, "w1", "/models/m.gguf")
+	if err != nil || ih["format"] != "gguf" {
+		t.Fatalf("inspect binary header error: %v", err)
+	}
+	stree, err := c.StatWorldDirectoryTree(ctx, "w1", "/assets")
+	if err != nil || stree["ok"] != true {
+		t.Fatalf("stat directory tree error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

@@ -905,7 +905,11 @@ impl DurableAmorphicStore {
         let serialized = serde_json::to_vec(&op)
             .map_err(|e| AmorphicError::IngestionError(format!("Serialization failed: {}", e)))?;
         self.lock_wal()
-            .log_page_write(tx_id, u64::MAX - tx_id.wrapping_mul(65_536) - 1, &serialized)
+            .log_page_write(
+                tx_id,
+                u64::MAX - tx_id.wrapping_mul(65_536) - 1,
+                &serialized,
+            )
             .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
         let n = self.store.delete_batch(ids);
         self.lock_wal()
@@ -1084,7 +1088,11 @@ impl DurableAmorphicStore {
                 AmorphicError::IngestionError(format!("Serialization failed: {}", e))
             })?;
             self.lock_wal()
-                .log_page_write(tx_id, u64::MAX - tx_id.wrapping_mul(65_536) - 1, &serialized)
+                .log_page_write(
+                    tx_id,
+                    u64::MAX - tx_id.wrapping_mul(65_536) - 1,
+                    &serialized,
+                )
                 .map_err(|e| AmorphicError::IngestionError(format!("WAL write failed: {}", e)))?;
             self.store.delete_batch(&ids);
             self.lock_wal()

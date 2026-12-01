@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.32.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.33.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.32.0"
+    public static let version = "0.33.0"
     private let baseURL: URL
     private let token: String?
 
@@ -122,6 +122,18 @@ public actor JouleDBClient {
     public func listWorldMediaSpans(world: String = "main") async throws -> [String: Any] {
         let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
         return try await getJSON(path: "/api/v1/worlds/\(w)/media/spans")
+    }
+
+    public func inspectWorldBinaryHeader(path: String, world: String = "main") async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        let p = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? path
+        return try await getJSON(path: "/api/v1/worlds/\(w)/media/inspect?path=\(p)")
+    }
+
+    public func statWorldDirectoryTree(world: String = "main", prefix: String = "/") async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        let pfx = prefix.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? prefix
+        return try await getJSON(path: "/api/v1/worlds/\(w)/fs/stat-tree?prefix=\(pfx)")
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

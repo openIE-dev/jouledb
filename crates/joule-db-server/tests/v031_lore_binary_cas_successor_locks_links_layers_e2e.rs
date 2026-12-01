@@ -62,7 +62,7 @@ async fn req_json(
 async fn test_v031_fastcdc_shift_dedup_b3sum_recursive_tree_and_sparse_nfs_webdav() {
     // 1. Verify MCP catalog (`100` tools) & Studio UI (`v0.32.0 · 100 Tools`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 100);
+    assert_eq!(tools.len(), 104);
     for expected in [
         "world.put_chunked_blob",
         "world.lock_asset",
@@ -77,8 +77,8 @@ async fn test_v031_fastcdc_shift_dedup_b3sum_recursive_tree_and_sparse_nfs_webda
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.32.0"));
-    assert!(studio_html.contains("100 Tools"));
+    assert!(studio_html.contains("v0.33.0"));
+    assert!(studio_html.contains("104 Tools"));
     assert!(studio_html.contains("btn-world-fragments"));
     assert!(studio_html.contains("btn-world-locks"));
 

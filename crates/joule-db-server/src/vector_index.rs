@@ -487,6 +487,97 @@ impl VectorIndexManager {
         Ok(results)
     }
 
+    /// SIGMOD 2024 `ACORN-2` Predicate-Agnostic Filtered ANN Search across HNSW, HnswCore, & RaBitQ!
+    pub fn knn_search_acorn_filtered(
+        &self,
+        index_name: &str,
+        query_vector: &[f32],
+        k: usize,
+        allowed_ids: &std::collections::HashSet<String>,
+    ) -> Result<Vec<(String, f32)>, String> {
+        if allowed_ids.is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        let indexes = self
+            .indexes
+            .read()
+            .map_err(|e| format!("lock error: {}", e))?;
+        let info = indexes
+            .get(index_name)
+            .ok_or_else(|| format!("Vector index '{}' not found", index_name))?;
+
+        let results: Vec<(String, f32)> = match &info.index {
+            VectorIndex::Hnsw(hnsw) | VectorIndex::HnswSq(hnsw, _) => hnsw
+                .query_acorn_filtered(query_vector, k, k.saturating_mul(4).max(64), |id| {
+                    allowed_ids.contains(id)
+                })
+                .into_iter()
+                .map(|r| (r.id, r.distance))
+                .collect(),
+            VectorIndex::HnswCore(hnsw, id_to_str, _, _) => hnsw
+                .search_acorn_filtered(query_vector, k, |uid| {
+                    id_to_str
+                        .get(&uid)
+                        .is_some_and(|sid| allowed_ids.contains(sid))
+                })
+                .into_iter()
+                .filter_map(|(id, dist)| id_to_str.get(&id).map(|s| (s.clone(), dist)))
+                .collect(),
+            VectorIndex::RaBitQ(rabitq, id_to_str, _, _) => {
+                let oversample = if matches!(info.metric, DistanceMetric::Cosine) {
+                    k.saturating_mul(2).max(k)
+                } else {
+                    k
+                };
+                let mut hits: Vec<(String, f32)> = rabitq
+                    .search_filtered(query_vector, oversample, |uid| {
+                        id_to_str
+                            .get(&uid)
+                            .is_some_and(|sid| allowed_ids.contains(sid))
+                    })
+                    .into_iter()
+                    .filter_map(|hit| {
+                        let sid = id_to_str.get(&hit.id)?.clone();
+                        let dist = match info.metric {
+                            DistanceMetric::Cosine => 1.0 - hit.cosine_similarity,
+                            DistanceMetric::InnerProduct => {
+                                let q_sq: f32 = query_vector.iter().map(|v| v * v).sum();
+                                -hit.cosine_similarity * q_sq.sqrt().max(1e-12)
+                            }
+                            _ => hit.squared_l2.max(0.0).sqrt(),
+                        };
+                        Some((sid, dist))
+                    })
+                    .collect();
+                hits.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+                hits.truncate(k);
+                hits
+            }
+            VectorIndex::Lsh(lsh) => lsh
+                .query(
+                    query_vector,
+                    allowed_ids.len().saturating_add(k * 8).max(64),
+                )
+                .into_iter()
+                .filter(|r| allowed_ids.contains(&r.id))
+                .take(k)
+                .map(|r| (r.id, r.distance))
+                .collect(),
+            VectorIndex::Ivf(ivf) | VectorIndex::IvfPq(ivf, _) => ivf
+                .query(
+                    query_vector,
+                    allowed_ids.len().saturating_add(k * 8).max(64),
+                )
+                .into_iter()
+                .filter(|r| allowed_ids.contains(&r.id))
+                .take(k)
+                .map(|r| (r.id, r.distance))
+                .collect(),
+        };
+
+        Ok(results)
+    }
+
     /// Check if any vector index covers the given table + column.
     /// Returns the index name if found.
     pub fn find_index_for(&self, table: &str, column: &str) -> Option<String> {

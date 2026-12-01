@@ -1428,11 +1428,7 @@ impl MorphicClaimStore {
                     ((ev.t_sec.max(0.0) / step).floor() as usize).min(packet.pbp_events.len() - 1);
                 let val = packet.pbp_events[idx];
                 if (max_pbp - min_pbp).abs() < 1e-12 {
-                    if max_pbp > 0.0 {
-                        1.0
-                    } else {
-                        0.5
-                    }
+                    if max_pbp > 0.0 { 1.0 } else { 0.5 }
                 } else {
                     ((val - min_pbp) / (max_pbp - min_pbp)).clamp(0.0, 1.0)
                 }
@@ -2081,12 +2077,16 @@ mod tests {
 
         // Opposing claims in CompetitiveComparison must occupy distinct sub-basins!
         assert_ne!(addr_pro.subbasin_idx, addr_con.subbasin_idx);
-        assert!(addr_pro
-            .basin_id()
-            .starts_with("attractor:CompetitiveComparison#0:blake3:"));
-        assert!(addr_con
-            .basin_id()
-            .starts_with("attractor:CompetitiveComparison#1:blake3:"));
+        assert!(
+            addr_pro
+                .basin_id()
+                .starts_with("attractor:CompetitiveComparison#0:blake3:")
+        );
+        assert!(
+            addr_con
+                .basin_id()
+                .starts_with("attractor:CompetitiveComparison#1:blake3:")
+        );
         assert_eq!(addr_ret.subbasin_idx, 1);
 
         // Query specifically anchored to Support + Lab Alpha (`top_k = 1`).

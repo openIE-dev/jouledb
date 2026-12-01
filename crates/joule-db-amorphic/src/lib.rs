@@ -66,12 +66,12 @@ use thiserror::Error;
 pub mod gpu;
 /// Programmable user-authored semantic morphing rules & algebraic VSA role unbinding.
 pub mod morph_rules;
+/// Scholar × JouleDB Morphic Claim & Seam Persistence Layer (`MorphicClaimStore`, `FiveAxisHologram`).
+pub mod scholar_morphic;
 /// Bounded-memory multi-gigabyte streaming amorphous continuum & LSH hologram index.
 pub mod streaming_continuum;
 /// Un-Siloed Amorphous Semantic Continuum (`AmorphicSemanticContinuum`, `SemanticHologram10K`).
 pub mod unsilo;
-/// Scholar × JouleDB Morphic Claim & Seam Persistence Layer (`MorphicClaimStore`, `FiveAxisHologram`).
-pub mod scholar_morphic;
 pub use scholar_morphic::{
     AttractorSubBasin, AxisRole, BilibiliSeamPacket, DEFAULT_MAX_ATOMS_PER_SUBBASIN,
     DanmakuXmlEvent, DeformableAttractorBasin, DistinctionOutcome, DistinguishedClaim,
@@ -1056,12 +1056,7 @@ pub struct AmorphicStore {
 impl AmorphicStore {
     /// Create a new amorphic store
     pub fn new() -> Self {
-        type DefaultSeedState = (
-            HashMap<String, BinaryHV>,
-            BinaryHV,
-            Vec<Vec<usize>>,
-            u64,
-        );
+        type DefaultSeedState = (HashMap<String, BinaryHV>, BinaryHV, Vec<Vec<usize>>, u64);
         static DEFAULT_SEED_STATE: std::sync::OnceLock<DefaultSeedState> =
             std::sync::OnceLock::new();
 

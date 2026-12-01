@@ -608,7 +608,7 @@ fn build_snapshot_resumable_agent_wasm() -> Vec<u8> {
 
 #[test]
 fn test_content_addressed_wasm_snapshot_fork_and_resume_world() {
-    assert_eq!(all_sota_tool_definitions().len(), 100);
+    assert_eq!(all_sota_tool_definitions().len(), 104);
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(SimpleQueryExecutor::open(dir.path()));
 

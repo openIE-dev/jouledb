@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.32.0"
+__version__ = "0.33.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1266,8 +1266,30 @@ class Connection:
         )
 
     def world_list_media_spans(self, world: str = "main") -> Dict[str, Any]:
-        """List indexed sub-chunk binary media, 3D mesh, and safetensors byte spans with seekable HTTP 206 URIs."""
+        """List indexed sub-chunk binary media, 3D/CAD mesh, GGUF/safetensors, MP4, PDF, and SQLite byte spans."""
         return self._json_request("GET", f"/api/v1/worlds/{world}/media/spans")
+
+    def world_inspect_binary_header(self, path: str, world: str = "main") -> Dict[str, Any]:
+        """Zero-ETL sparse magic/header/span inspector for any binary file in a WorldCommit branch."""
+        from urllib.parse import quote
+        return self._json_request("GET", f"/api/v1/worlds/{quote(world, safe='')}/media/inspect?path={quote(path, safe='')}")
+
+    def world_stat_directory_tree(self, world: str = "main", prefix: str = "/") -> Dict[str, Any]:
+        """O(log N + K) lexicographic FlatDirIndex prefix subtree summary."""
+        from urllib.parse import quote
+        return self._json_request("GET", f"/api/v1/worlds/{quote(world, safe='')}/fs/stat-tree?prefix={quote(prefix, safe='')}")
+
+    def graph_personalized_pagerank(
+        self,
+        edge_table: str,
+        seed_entity: str,
+        alpha: float = 0.85,
+        top_k: int = 16,
+    ) -> "QueryResult":
+        """Execute NeurIPS/ICML HippoRAG Personalized PageRank via SQL GRAPH_PPR(...)."""
+        safe_tbl = edge_table.replace("'", "''")
+        safe_seed = seed_entity.replace("'", "''")
+        return self.execute(f"SELECT * FROM GRAPH_PPR('{safe_tbl}', '{safe_seed}', {float(alpha)}, {int(top_k)})")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

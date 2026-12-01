@@ -299,6 +299,167 @@ impl HNSWIndex {
             .collect()
     }
 
+    /// SIGMOD 2024 `ACORN-2` Predicate-Agnostic Filtered ANN Search (Patel et al.):
+    /// Traverses HNSW while expanding 2-hop neighborhoods (`N(v)` for predicate-failing
+    /// bridge nodes `v in N(u)`) so selective SQL `WHERE` predicates never disconnect the graph!
+    pub fn query_acorn_filtered<F>(
+        &self,
+        point: &[f32],
+        k: usize,
+        ef_search: usize,
+        pred: F,
+    ) -> Vec<HNSWResult>
+    where
+        F: Fn(&str) -> bool,
+    {
+        if point.len() != self.dimension || k == 0 || self.nodes.is_empty() {
+            return Vec::new();
+        }
+        let n = self.nodes.len();
+        if n <= 64 {
+            let mut exact: Vec<HNSWResult> = self
+                .nodes
+                .iter()
+                .filter(|(id, _)| pred(id))
+                .map(|(id, p)| HNSWResult {
+                    id: id.clone(),
+                    distance: self.compute_distance(point, p),
+                })
+                .collect();
+            exact.sort_by(|a, b| {
+                a.distance
+                    .partial_cmp(&b.distance)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            exact.truncate(k);
+            return exact;
+        }
+
+        let ef = ef_search.max(k.saturating_mul(4)).max(32);
+        let mut visited_beam = vec![false; n];
+        let mut evaluated_dist = vec![f32::NAN; n];
+        let mut candidates: Vec<(usize, f32)> = Vec::new();
+        let mut filtered_results: Vec<(usize, f32)> = Vec::new();
+
+        // Seed entry point + first matching node (if entry point fails `pred`) so ultra-selective
+        // (< 1%) predicates always anchor inside at least one predicate-passing neighborhood.
+        let mut seeds = vec![0usize];
+        if !pred(&self.nodes[0].0)
+            && let Some(first_ok) = (1..n).find(|&i| pred(&self.nodes[i].0))
+        {
+            seeds.push(first_ok);
+        }
+        for s in seeds {
+            visited_beam[s] = true;
+            let d = self.compute_distance(point, &self.nodes[s].1);
+            evaluated_dist[s] = d;
+            candidates.push((s, d));
+            if pred(&self.nodes[s].0) {
+                filtered_results.push((s, d));
+            }
+        }
+
+        let mut dist_of = |idx: usize, eval_cache: &mut [f32]| -> f32 {
+            let cached = eval_cache[idx];
+            if !cached.is_nan() {
+                cached
+            } else {
+                let d = self.compute_distance(point, &self.nodes[idx].1);
+                eval_cache[idx] = d;
+                d
+            }
+        };
+
+        while !candidates.is_empty() {
+            candidates.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+            let (curr_idx, curr_dist) = candidates.remove(0);
+
+            let worst_ok = filtered_results
+                .iter()
+                .map(|(_, d)| *d)
+                .fold(f32::NEG_INFINITY, f32::max);
+            if filtered_results.len() >= ef && curr_dist > worst_ok {
+                break;
+            }
+
+            if curr_idx >= self.connections.len() {
+                continue;
+            }
+            for &hop1 in &self.connections[curr_idx] {
+                if hop1 >= n {
+                    continue;
+                }
+                if pred(&self.nodes[hop1].0) {
+                    if !visited_beam[hop1] {
+                        visited_beam[hop1] = true;
+                        let d1 = dist_of(hop1, &mut evaluated_dist);
+                        if filtered_results.len() < ef || d1 < worst_ok {
+                            candidates.push((hop1, d1));
+                            filtered_results.push((hop1, d1));
+                            if filtered_results.len() > ef {
+                                filtered_results.sort_by(|a, b| {
+                                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                                });
+                                filtered_results.truncate(ef);
+                            }
+                        }
+                    }
+                } else {
+                    // ACORN-2 2-hop expansion across predicate-failing bridge `hop1`!
+                    if hop1 < self.connections.len() {
+                        for &hop2 in &self.connections[hop1] {
+                            if hop2 < n && !visited_beam[hop2] && pred(&self.nodes[hop2].0) {
+                                visited_beam[hop2] = true;
+                                let d2 = dist_of(hop2, &mut evaluated_dist);
+                                if filtered_results.len() < ef || d2 < worst_ok {
+                                    candidates.push((hop2, d2));
+                                    filtered_results.push((hop2, d2));
+                                    if filtered_results.len() > ef {
+                                        filtered_results.sort_by(|a, b| {
+                                            a.1.partial_cmp(&b.1)
+                                                .unwrap_or(std::cmp::Ordering::Equal)
+                                        });
+                                        filtered_results.truncate(ef);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Also allow limited 1-hop bridge stepping when filtered_results is still sparse
+                    if !visited_beam[hop1] && filtered_results.len() < k {
+                        visited_beam[hop1] = true;
+                        let d1 = dist_of(hop1, &mut evaluated_dist);
+                        candidates.push((hop1, d1));
+                    }
+                }
+            }
+        }
+
+        // Rescue disconnected islands if fewer than `k` matching nodes were reached
+        if filtered_results.len() < k {
+            let mut seen_res = vec![false; n];
+            for &(idx, _) in &filtered_results {
+                seen_res[idx] = true;
+            }
+            for idx in 0..n {
+                if !seen_res[idx] && pred(&self.nodes[idx].0) {
+                    let d = dist_of(idx, &mut evaluated_dist);
+                    filtered_results.push((idx, d));
+                }
+            }
+        }
+
+        filtered_results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        filtered_results.truncate(k);
+        filtered_results
+            .into_iter()
+            .map(|(idx, dist)| HNSWResult {
+                id: self.nodes[idx].0.clone(),
+                distance: dist,
+            })
+            .collect()
+    }
+
     /// Compute distance using the configured metric
     fn compute_distance(&self, a: &[f32], b: &[f32]) -> f32 {
         match self.metric {

@@ -250,8 +250,12 @@ fn test_v019_columnar_join_disjoint_q18_flat_dict_q01_fused_neq_q21_and_q03() {
     run("CREATE TABLE nation (n_nationkey BIGINT, n_name TEXT)");
     run("CREATE TABLE supplier (s_suppkey BIGINT, s_name TEXT, s_nationkey BIGINT)");
     run("CREATE TABLE customer (c_custkey BIGINT, c_mktsegment TEXT)");
-    run("CREATE TABLE orders (o_orderkey BIGINT, o_custkey BIGINT, o_orderstatus TEXT, o_orderdate TEXT, o_shippriority BIGINT)");
-    run("CREATE TABLE lineitem (l_orderkey BIGINT, l_suppkey BIGINT, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, l_returnflag TEXT, l_linestatus TEXT, l_shipdate TEXT, l_commitdate TEXT, l_receiptdate TEXT)");
+    run(
+        "CREATE TABLE orders (o_orderkey BIGINT, o_custkey BIGINT, o_orderstatus TEXT, o_orderdate TEXT, o_shippriority BIGINT)",
+    );
+    run(
+        "CREATE TABLE lineitem (l_orderkey BIGINT, l_suppkey BIGINT, l_quantity DOUBLE, l_extendedprice DOUBLE, l_discount DOUBLE, l_tax DOUBLE, l_returnflag TEXT, l_linestatus TEXT, l_shipdate TEXT, l_commitdate TEXT, l_receiptdate TEXT)",
+    );
 
     let nations: Vec<Vec<Option<String>>> = (0..25)
         .map(|i| {
@@ -471,22 +475,35 @@ fn test_v019_columnar_join_disjoint_q18_flat_dict_q01_fused_neq_q21_and_q03() {
     .expect("lineitem copy");
 
     // Q01 Low-cardinality dictionary flat-table GROUP BY
-    let q01 = run("SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice * (1 - l_discount)), COUNT(*) FROM lineitem WHERE l_shipdate <= '1998-09-02' GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus");
+    let q01 = run(
+        "SELECT l_returnflag, l_linestatus, SUM(l_quantity), SUM(l_extendedprice * (1 - l_discount)), COUNT(*) FROM lineitem WHERE l_shipdate <= '1998-09-02' GROUP BY l_returnflag, l_linestatus ORDER BY l_returnflag, l_linestatus",
+    );
     assert_eq!(q01.rows.len(), 4);
 
     // Q18 HAVING SUM(l_quantity) > 300
-    let q18 = run("SELECT o_orderkey, SUM(l_quantity) FROM orders JOIN lineitem ON o_orderkey = l_orderkey WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300) GROUP BY o_orderkey");
+    let q18 = run(
+        "SELECT o_orderkey, SUM(l_quantity) FROM orders JOIN lineitem ON o_orderkey = l_orderkey WHERE o_orderkey IN (SELECT l_orderkey FROM lineitem GROUP BY l_orderkey HAVING SUM(l_quantity) > 300) GROUP BY o_orderkey",
+    );
     assert_eq!(q18.rows.len(), 1);
     assert_eq!(q18.rows[0][0], json!(10));
 
     // Q21 Fused `EXISTS l2` + `NOT EXISTS l3` + ISO-date `l_receiptdate > l_commitdate`
-    let q21 = run("SELECT s_name, COUNT(*) AS numwait FROM supplier, lineitem l1, orders, nation WHERE s_suppkey = l1.l_suppkey AND o_orderkey = l1.l_orderkey AND o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate AND EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) AND NOT EXISTS (SELECT * FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) AND s_nationkey = n_nationkey AND n_name = 'SAUDI ARABIA' GROUP BY s_name ORDER BY numwait DESC, s_name");
-    assert_eq!(q21.rows.len(), 1, "Q21 expected only Supplier#0001 on order 1: {:?}", q21.rows);
+    let q21 = run(
+        "SELECT s_name, COUNT(*) AS numwait FROM supplier, lineitem l1, orders, nation WHERE s_suppkey = l1.l_suppkey AND o_orderkey = l1.l_orderkey AND o_orderstatus = 'F' AND l1.l_receiptdate > l1.l_commitdate AND EXISTS (SELECT * FROM lineitem l2 WHERE l2.l_orderkey = l1.l_orderkey AND l2.l_suppkey <> l1.l_suppkey) AND NOT EXISTS (SELECT * FROM lineitem l3 WHERE l3.l_orderkey = l1.l_orderkey AND l3.l_suppkey <> l1.l_suppkey AND l3.l_receiptdate > l3.l_commitdate) AND s_nationkey = n_nationkey AND n_name = 'SAUDI ARABIA' GROUP BY s_name ORDER BY numwait DESC, s_name",
+    );
+    assert_eq!(
+        q21.rows.len(),
+        1,
+        "Q21 expected only Supplier#0001 on order 1: {:?}",
+        q21.rows
+    );
     assert_eq!(q21.rows[0][0], json!("Supplier#0001"));
     assert_eq!(q21.rows[0][1], json!(1));
 
     // Q03 Fast Path B join-key redirect (`GROUP BY l_orderkey, o_orderdate, o_shippriority`)
-    let q03 = run("SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority FROM customer, orders, lineitem WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey AND o_orderdate < '1995-03-15' AND l_shipdate > '1995-03-15' GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderdate LIMIT 5");
+    let q03 = run(
+        "SELECT l_orderkey, SUM(l_extendedprice * (1 - l_discount)) AS revenue, o_orderdate, o_shippriority FROM customer, orders, lineitem WHERE c_mktsegment = 'BUILDING' AND c_custkey = o_custkey AND l_orderkey = o_orderkey AND o_orderdate < '1995-03-15' AND l_shipdate > '1995-03-15' GROUP BY l_orderkey, o_orderdate, o_shippriority ORDER BY revenue DESC, o_orderdate LIMIT 5",
+    );
     assert!(!q03.rows.is_empty());
     assert_eq!(q03.rows[0][0], json!(10));
 
