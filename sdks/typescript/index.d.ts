@@ -279,6 +279,17 @@ export declare class JouleDBClient {
     world: string,
     packet: Record<string, unknown>
   ): Promise<Record<string, unknown>>;
+  indexWorldMedia(
+    world?: string,
+    options?: {
+      pathPrefix?: string;
+      audioWindowMs?: number;
+      maxSpansPerFile?: number;
+      ingestMorphic?: boolean;
+      channelOwner?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  listWorldMediaSpans(world?: string): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

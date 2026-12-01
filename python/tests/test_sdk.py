@@ -365,12 +365,25 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/worlds/w1/media/index":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "media_index": {
+                                "world": "w1",
+                                "spans_extracted": 4,
+                                "morphic_states_ingested": 4,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
 
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.31.0"
+        assert jouledb.__version__ == "0.32.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -405,6 +418,8 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         assert lk["lock"]["unmergeable"] is True
         pf = conn.world_partition_fork("tenant_a", "tenant_b")
         assert pf["partition_transfer"]["payload_bytes_copied"] == 0
+        mi = conn.world_index_media("w1", path_prefix="/assets")
+        assert mi["media_index"]["spans_extracted"] == 4
     finally:
         srv.shutdown()
         srv.server_close()

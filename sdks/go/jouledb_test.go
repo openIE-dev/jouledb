@@ -52,14 +52,16 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"lock":{"lock_id":"slock-000001","unmergeable":true}}`))
 		case "/api/v1/worlds/partitions/fork":
 			_, _ = w.Write([]byte(`{"ok":true,"partition_transfer":{"mode":"copy_on_read_snapshot_fork","payload_bytes_copied":0}}`))
+		case "/api/v1/worlds/w1/media/index":
+			_, _ = w.Write([]byte(`{"ok":true,"media_index":{"world":"w1","spans_extracted":4}}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.31.0" {
-		t.Fatalf("expected Version 0.31.0, got %s", Version)
+	if Version != "0.32.0" {
+		t.Fatalf("expected Version 0.32.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -104,6 +106,10 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	pf, err := c.ForkPartitionCopyOnRead(ctx, "tenant_a", "tenant_b")
 	if err != nil || pf["ok"] != true {
 		t.Fatalf("partition fork error: %v", err)
+	}
+	mi, err := c.IndexWorldMedia(ctx, "w1", "/assets", 1000)
+	if err != nil || mi["ok"] != true {
+		t.Fatalf("index world media error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

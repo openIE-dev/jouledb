@@ -26,6 +26,7 @@
 use crate::query::QueryErrorResponse;
 use base64::Engine as _;
 use joule_db_branch::agentfs::normalize_vfs_path;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
@@ -666,6 +667,105 @@ pub fn fastcdc_next_cut(buf: &[u8]) -> usize {
     limit
 }
 
+/// Parallel overlap-resynchronized `FastCDC` cut-point finder (`>= 2 MiB` regions).
+///
+/// Each Rayon worker scans a `2 MiB` window plus a `1 MiB` lookahead on the full remaining `&region[cur..]`.
+/// Because `fastcdc_next_cut(&region[cur..])` is a deterministic pure function of `cur`, the instant any
+/// window's cut sequence intersects the true cut chain from byte `0` (typically within `1–2` chunks = `64–128 KiB`),
+/// every subsequent cut in that window is **100% mathematically identical** to single-threaded `FastCDC`!
+/// Any non-converged boundary gap is bridged directly via `fastcdc_next_cut(&region[cursor..])`.
+pub fn fastcdc_cuts_exact_parallel(region: &[u8]) -> Vec<usize> {
+    const PAR_WINDOW: usize = 2 * 1024 * 1024; // 2 MiB per Rayon worker
+    const LOOKAHEAD: usize = 4 * FASTCDC_MAX_BYTES; // 1 MiB resynchronization runway
+
+    let total = region.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    if total < PAR_WINDOW {
+        let mut cuts = Vec::with_capacity(total / FASTCDC_AVG_BYTES + 4);
+        let mut rpos = 0usize;
+        while rpos < total {
+            rpos += fastcdc_next_cut(&region[rpos..]);
+            cuts.push(rpos);
+        }
+        return cuts;
+    }
+
+    let n_windows = total.div_ceil(PAR_WINDOW);
+    let worker_cuts: Vec<Vec<usize>> = (0..n_windows)
+        .into_par_iter()
+        .map(|w| {
+            let start = w * PAR_WINDOW;
+            let stop = if w + 1 == n_windows {
+                total
+            } else {
+                ((w + 1) * PAR_WINDOW + LOOKAHEAD).min(total)
+            };
+            let mut local =
+                Vec::with_capacity((stop.saturating_sub(start)) / FASTCDC_AVG_BYTES + 4);
+            let mut cur = start;
+            if w == 0 {
+                // Worker 0 starts at exact offset 0:
+                while cur < stop {
+                    cur += fastcdc_next_cut(&region[cur..]);
+                    local.push(cur);
+                    if cur >= PAR_WINDOW {
+                        break;
+                    }
+                }
+            } else {
+                // Worker w > 0 records its anchor `start` at index 0 so `binary_search` works if
+                // the previous window happened to cut right on `start`, then advances until `stop`:
+                local.push(start);
+                while cur < stop {
+                    cur += fastcdc_next_cut(&region[cur..]);
+                    local.push(cur);
+                }
+            }
+            local
+        })
+        .collect();
+
+    let mut cuts = Vec::with_capacity(total / FASTCDC_AVG_BYTES + 8);
+    cuts.extend_from_slice(&worker_cuts[0]);
+    let mut cursor = cuts.last().copied().unwrap_or(0);
+
+    for (w, w_cuts) in worker_cuts.iter().enumerate().skip(1) {
+        if cursor >= total {
+            break;
+        }
+        let target_end = if w + 1 == n_windows {
+            total
+        } else {
+            ((w + 1) * PAR_WINDOW).min(total)
+        };
+        while cursor < target_end {
+            if let Ok(sync_idx) = w_cuts.binary_search(&cursor) {
+                for &c in &w_cuts[sync_idx + 1..] {
+                    cuts.push(c);
+                    cursor = c;
+                    if cursor >= target_end {
+                        break;
+                    }
+                }
+                if cursor < target_end {
+                    cursor += fastcdc_next_cut(&region[cursor..]);
+                    cuts.push(cursor);
+                }
+            } else {
+                cursor += fastcdc_next_cut(&region[cursor..]);
+                cuts.push(cursor);
+            }
+        }
+    }
+    while cursor < total {
+        cursor += fastcdc_next_cut(&region[cursor..]);
+        cuts.push(cursor);
+    }
+    cuts
+}
+
 /// Split `data` into contiguous `>= 64 KiB` `Hole` runs and `FastCDC` / `Fixed` `Data` chunks.
 fn segment_bytes_with_holes<'a>(
     base_offset: u64,
@@ -716,18 +816,43 @@ fn segment_bytes_with_holes<'a>(
         }
 
         let region = &data[pos..data_end];
-        let mut rpos = 0usize;
-        while rpos < region.len() {
-            let rem = &region[rpos..];
-            let cut = match strategy {
-                ChunkStrategy::FastCdc => fastcdc_next_cut(rem),
-                ChunkStrategy::Fixed(sz) => rem.len().min(sz.clamp(4 * 1024, FASTCDC_MAX_BYTES)),
-            };
-            spans.push(RawSpan::Data {
-                offset: base_offset + (pos + rpos) as u64,
-                bytes: &rem[..cut],
-            });
-            rpos += cut;
+        match strategy {
+            ChunkStrategy::FastCdc if region.len() >= 2 * 1024 * 1024 => {
+                let cuts = fastcdc_cuts_exact_parallel(region);
+                let mut prev = 0usize;
+                for c in cuts {
+                    spans.push(RawSpan::Data {
+                        offset: base_offset + (pos + prev) as u64,
+                        bytes: &region[prev..c],
+                    });
+                    prev = c;
+                }
+            }
+            ChunkStrategy::FastCdc => {
+                let mut rpos = 0usize;
+                while rpos < region.len() {
+                    let rem = &region[rpos..];
+                    let cut = fastcdc_next_cut(rem);
+                    spans.push(RawSpan::Data {
+                        offset: base_offset + (pos + rpos) as u64,
+                        bytes: &rem[..cut],
+                    });
+                    rpos += cut;
+                }
+            }
+            ChunkStrategy::Fixed(sz) => {
+                let step = sz.clamp(4 * 1024, FASTCDC_MAX_BYTES);
+                let mut rpos = 0usize;
+                while rpos < region.len() {
+                    let rem = &region[rpos..];
+                    let cut = rem.len().min(step);
+                    spans.push(RawSpan::Data {
+                        offset: base_offset + (pos + rpos) as u64,
+                        bytes: &rem[..cut],
+                    });
+                    rpos += cut;
+                }
+            }
         }
         pos = data_end;
     }
@@ -905,6 +1030,8 @@ pub struct LoreWorldEngine {
     world_links: RwLock<BTreeMap<String, Vec<WorldLink>>>,
     world_layers: RwLock<BTreeMap<String, Vec<WorldLayer>>>,
     world_views: RwLock<BTreeMap<String, WorldViewSpec>>,
+    media_spans:
+        RwLock<BTreeMap<(String, String), Vec<crate::binary_media_cas::BinaryMediaSpanRecord>>>,
     access_traces: RwLock<HashMap<String, VecDeque<AccessTraceEvent>>>,
     packfile_path: RwLock<Option<PathBuf>>,
     max_refs_per_list_node: AtomicU64,
@@ -955,6 +1082,7 @@ impl LoreWorldEngine {
             world_links: RwLock::new(BTreeMap::new()),
             world_layers: RwLock::new(BTreeMap::new()),
             world_views: RwLock::new(BTreeMap::new()),
+            media_spans: RwLock::new(BTreeMap::new()),
             access_traces: RwLock::new(HashMap::new()),
             packfile_path: RwLock::new(None),
             max_refs_per_list_node: AtomicU64::new(DEFAULT_MAX_REFS_PER_LIST_NODE as u64),
@@ -1099,12 +1227,40 @@ impl LoreWorldEngine {
             );
         }
 
+        // Inherit indexed binary media/3D/model spans
+        if let Ok(mut msp) = self.media_spans.write() {
+            let inherited: Vec<(String, Vec<crate::binary_media_cas::BinaryMediaSpanRecord>)> = msp
+                .iter()
+                .filter_map(|((w, p), recs)| {
+                    if w == parent {
+                        let cloned: Vec<crate::binary_media_cas::BinaryMediaSpanRecord> = recs
+                            .iter()
+                            .map(|r| {
+                                let mut c = r.clone();
+                                c.world = child.to_string();
+                                c
+                            })
+                            .collect();
+                        Some((p.clone(), cloned))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            for (p, recs) in inherited {
+                msp.insert((child.to_string(), p), recs);
+            }
+        }
+
         Ok(())
     }
 
     pub fn on_drop_world(&self, world: &str) {
         if let Ok(mut wman) = self.world_manifests.write() {
             wman.retain(|(w, _), _| w != world);
+        }
+        if let Ok(mut msp) = self.media_spans.write() {
+            msp.retain(|(w, _), _| w != world);
         }
         if let Ok(mut locks) = self.active_locks.write() {
             locks.retain(|_, l| l.holder_world != world);
@@ -1381,6 +1537,127 @@ impl LoreWorldEngine {
         Ok((addr, newly_stored, stored_len))
     }
 
+    /// Parallel multi-core `BLAKE3` + `Zstd(3)` batch leaf ingestion (`0` lock contention during hashing/compression).
+    fn put_raw_fragments_batch_parallel(
+        &self,
+        partition_id: &str,
+        context_hex: &str,
+        chunks: &[&[u8]],
+    ) -> Result<Vec<(FragmentAddress, bool, u32)>, QueryErrorResponse> {
+        let norm_part = normalize_partition_id(partition_id);
+        let ctx_hex = derive_context_hex(context_hex);
+
+        let hashes: Vec<String> = chunks
+            .par_iter()
+            .map(|bytes| blake3::hash(bytes).to_hex().to_string())
+            .collect();
+
+        // Identify unique missing addresses without holding write locks during Zstd compression:
+        let mut outcomes: Vec<(FragmentAddress, bool, u32)> = Vec::with_capacity(chunks.len());
+        let mut unique_missing: Vec<(FragmentAddress, &[u8], usize)> = Vec::new();
+        let mut seen_in_batch: HashMap<String, usize> = HashMap::with_capacity(chunks.len());
+        {
+            let fmap = self
+                .fragments
+                .read()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            for (idx, (bytes, b3_hex)) in chunks.iter().zip(hashes.into_iter()).enumerate() {
+                let addr = FragmentAddress {
+                    blake3_hex: b3_hex.clone(),
+                    context_hex: ctx_hex.clone(),
+                };
+                if let Some(existing) = fmap.get(&addr)
+                    && existing.state == ObliterationState::Present
+                    && existing.payload.is_some()
+                {
+                    outcomes.push((addr, false, existing.stored_len));
+                } else if seen_in_batch.contains_key(&b3_hex) {
+                    outcomes.push((addr, false, 0));
+                } else {
+                    seen_in_batch.insert(b3_hex, idx);
+                    unique_missing.push((addr.clone(), *bytes, idx));
+                    outcomes.push((addr, true, 0));
+                }
+            }
+        }
+
+        // Compress all unique missing chunks in parallel across Rayon threads:
+        let compressed: Vec<(FragmentAddress, FragmentCodec, Arc<[u8]>, u32, usize)> =
+            unique_missing
+                .into_par_iter()
+                .map(|(addr, raw_bytes, first_idx)| {
+                    let (codec, payload_vec) = if raw_bytes.len() >= 128
+                        && let Ok(comp) = zstd::encode_all(raw_bytes, 3)
+                        && comp.len() + 16 < raw_bytes.len()
+                    {
+                        (FragmentCodec::Zstd, comp)
+                    } else {
+                        (FragmentCodec::None, raw_bytes.to_vec())
+                    };
+                    let arc_pay = Arc::<[u8]>::from(payload_vec);
+                    (addr, codec, arc_pay, raw_bytes.len() as u32, first_idx)
+                })
+                .collect();
+
+        // Single batched write lock insertion:
+        {
+            let mut fmap = self
+                .fragments
+                .write()
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            for (addr, codec, arc_pay, unc_len, first_idx) in compressed {
+                if let Some(existing) = fmap.get(&addr)
+                    && existing.state == ObliterationState::Present
+                    && existing.payload.is_some()
+                {
+                    outcomes[first_idx].1 = false;
+                    outcomes[first_idx].2 = existing.stored_len;
+                } else {
+                    let slen = arc_pay.len() as u32;
+                    fmap.insert(
+                        addr.clone(),
+                        StoredFragment {
+                            address: addr,
+                            kind: FragmentNodeKind::RawBlob,
+                            codec,
+                            uncompressed_len: unc_len,
+                            stored_len: slen,
+                            state: ObliterationState::Present,
+                            payload: Some(arc_pay),
+                            parsed_children: None,
+                        },
+                    );
+                    outcomes[first_idx].1 = true;
+                    outcomes[first_idx].2 = slen;
+                }
+            }
+            // Populate `stored_len` for any in-batch duplicates:
+            for out in &mut outcomes {
+                if out.2 == 0
+                    && let Some(st) = fmap.get(&out.0)
+                {
+                    out.2 = st.stored_len;
+                }
+            }
+        }
+
+        if let Ok(mut b2c) = self.blake3_to_contexts.write() {
+            for (addr, _, _) in &outcomes {
+                b2c.entry(addr.blake3_hex.clone())
+                    .or_default()
+                    .insert(ctx_hex.clone());
+            }
+        }
+        if let Ok(mut pmap) = self.partition_owned.write() {
+            let pset = pmap.entry(norm_part).or_default();
+            for (addr, _, _) in &outcomes {
+                pset.insert(addr.clone());
+            }
+        }
+
+        Ok(outcomes)
+    }
+
     fn build_recursive_manifest_tree(
         &self,
         partition_id: &str,
@@ -1545,19 +1822,38 @@ impl LoreWorldEngine {
         let mut hole_spans = 0usize;
         let mut hole_bytes = 0u64;
 
+        let mut raw_plan: Vec<RawSpan<'_>> = Vec::new();
         for ext in sorted_extents {
             if ext.offset > cursor {
                 let gap = ext.offset - cursor;
-                leaf_refs.push(FragmentRef {
-                    logical_offset: cursor,
-                    byte_len: gap,
-                    kind: FragmentRefKind::Hole,
+                raw_plan.push(RawSpan::Hole {
+                    offset: cursor,
+                    len: gap,
                 });
-                hole_spans += 1;
-                hole_bytes += gap;
                 cursor = ext.offset;
             }
             for span in segment_bytes_with_holes(ext.offset, ext.data, strategy) {
+                match span {
+                    RawSpan::Hole { offset, len } => cursor = offset + len,
+                    RawSpan::Data { offset, bytes } => cursor = offset + bytes.len() as u64,
+                }
+                raw_plan.push(span);
+            }
+        }
+
+        let data_slices: Vec<&[u8]> = raw_plan
+            .iter()
+            .filter_map(|s| match s {
+                RawSpan::Data { bytes, .. } => Some(*bytes),
+                RawSpan::Hole { .. } => None,
+            })
+            .collect();
+
+        if data_slices.len() >= 8 {
+            let batch_stored =
+                self.put_raw_fragments_batch_parallel(&partition_id, &context_hex, &data_slices)?;
+            let mut di = 0usize;
+            for span in raw_plan {
                 match span {
                     RawSpan::Hole { offset, len } => {
                         leaf_refs.push(FragmentRef {
@@ -1567,7 +1863,39 @@ impl LoreWorldEngine {
                         });
                         hole_spans += 1;
                         hole_bytes += len;
-                        cursor = offset + len;
+                    }
+                    RawSpan::Data { offset, bytes } => {
+                        let (addr, is_new, slen) = batch_stored[di].clone();
+                        di += 1;
+                        if is_new {
+                            new_chunks_stored += 1;
+                            new_stored_bytes += u64::from(slen);
+                        } else {
+                            dedup_chunks_reused += 1;
+                        }
+                        data_fragments += 1;
+                        leaf_refs.push(FragmentRef {
+                            logical_offset: offset,
+                            byte_len: bytes.len() as u64,
+                            kind: FragmentRefKind::Data {
+                                address: addr,
+                                is_fragment_list: false,
+                            },
+                        });
+                    }
+                }
+            }
+        } else {
+            for span in raw_plan {
+                match span {
+                    RawSpan::Hole { offset, len } => {
+                        leaf_refs.push(FragmentRef {
+                            logical_offset: offset,
+                            byte_len: len,
+                            kind: FragmentRefKind::Hole,
+                        });
+                        hole_spans += 1;
+                        hole_bytes += len;
                     }
                     RawSpan::Data { offset, bytes } => {
                         let (addr, is_new, slen) = self.put_raw_fragment(
@@ -1592,7 +1920,6 @@ impl LoreWorldEngine {
                                 is_fragment_list: false,
                             },
                         });
-                        cursor = offset + bytes.len() as u64;
                     }
                 }
             }
@@ -3252,5 +3579,113 @@ impl LoreWorldEngine {
             }
         }
         (cols, rows)
+    }
+
+    pub fn put_media_spans_for_file(
+        &self,
+        world: &str,
+        norm_path: &str,
+        records: Vec<crate::binary_media_cas::BinaryMediaSpanRecord>,
+    ) {
+        if let Ok(mut msp) = self.media_spans.write() {
+            msp.insert((world.to_string(), norm_path.to_string()), records);
+        }
+    }
+
+    pub fn list_media_spans(
+        &self,
+        world_filter: Option<&str>,
+    ) -> Vec<crate::binary_media_cas::BinaryMediaSpanRecord> {
+        let Ok(msp) = self.media_spans.read() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for ((w, _), recs) in msp.iter() {
+            if world_filter.is_none_or(|wf| wf == w) {
+                out.extend(recs.iter().cloned());
+            }
+        }
+        out
+    }
+
+    pub fn virtual_table_media_spans(&self) -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
+        let cols = vec![
+            "span_id".into(),
+            "world".into(),
+            "path".into(),
+            "format".into(),
+            "modality".into(),
+            "label".into(),
+            "byte_start".into(),
+            "byte_end".into(),
+            "byte_len".into(),
+            "t_start_ms".into(),
+            "t_end_ms".into(),
+            "spatial_xyz".into(),
+            "citation_uri".into(),
+            "content_cid".into(),
+            "root_blake3".into(),
+            "indexed_at_ms".into(),
+        ];
+        let rows = self
+            .list_media_spans(None)
+            .into_iter()
+            .map(|r| {
+                vec![
+                    serde_json::json!(r.span_id),
+                    serde_json::json!(r.world),
+                    serde_json::json!(r.path),
+                    serde_json::json!(r.format),
+                    serde_json::json!(r.modality),
+                    serde_json::json!(r.label),
+                    serde_json::json!(r.byte_start as i64),
+                    serde_json::json!(r.byte_end as i64),
+                    serde_json::json!(r.byte_len as i64),
+                    serde_json::json!(r.t_start_ms as i64),
+                    serde_json::json!(r.t_end_ms as i64),
+                    serde_json::json!(r.spatial_xyz),
+                    serde_json::json!(r.citation_uri),
+                    serde_json::json!(r.content_cid),
+                    serde_json::json!(r.root_blake3),
+                    serde_json::json!(r.indexed_at_ms as i64),
+                ]
+            })
+            .collect();
+        (cols, rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parallel_fastcdc_cuts_are_100_percent_bit_identical_to_sequential() {
+        let len = 5 * 1024 * 1024 + 333_333; // ~5.32 MiB spanning 3 parallel 2 MiB windows
+        let mut buf = vec![0u8; len];
+        let mut state = 0x1234_5678_9ABC_DEF0u64;
+        for (idx, b) in buf.iter_mut().enumerate() {
+            // Leave a 96 KiB sparse hole in the middle of the file too:
+            if (2_200_000..2_298_304).contains(&idx) {
+                *b = 0;
+            } else {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *b = (state >> 33) as u8;
+            }
+        }
+
+        let par_cuts = fastcdc_cuts_exact_parallel(&buf);
+        let mut seq_cuts = Vec::new();
+        let mut rpos = 0usize;
+        while rpos < buf.len() {
+            rpos += fastcdc_next_cut(&buf[rpos..]);
+            seq_cuts.push(rpos);
+        }
+        assert_eq!(
+            par_cuts, seq_cuts,
+            "parallel overlap-resynchronized FastCDC must produce 100% identical cut-points"
+        );
     }
 }

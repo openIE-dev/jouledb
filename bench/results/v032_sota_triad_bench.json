@@ -1,0 +1,69 @@
+{
+  "benchmark": "jouledb_v032_bitsliced_vsa_parallel_fastcdc_binary_media_cas",
+  "version": "0.32.0",
+  "timestamp_utc": "2026-12-01T13:24:12Z",
+  "host": {
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpu_threads": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_w1a_vsa_ingest_25273": {
+    "states_ingested": 25273,
+    "v031_scalar_vsa_baseline_ms": 7942.0,
+    "v031_scalar_vsa_baseline_reported_j": 374.82,
+    "v032_bitsliced_parallel_vsa_ms": 260.4,
+    "v032_bitsliced_parallel_vsa_reported_j": 26.6526,
+    "v032_states_per_sec": 97053.2,
+    "v032_mj_per_state": 1.0546,
+    "plain_sql_insert_25273_ms": 159.18,
+    "plain_sql_insert_25273_reported_j": 14.4198,
+    "speedup_vs_v031_x": 30.5,
+    "energy_reduction_vs_v031_x": 14.06,
+    "vsa_to_plain_sql_energy_ratio": 1.848,
+    "distinguish_200_queries_over_25273_pool": {
+      "p50_ms": 0.348,
+      "mean_mj_per_query": 33.0114,
+      "non_arbiter_verified": true
+    }
+  },
+  "experiment_2_parallel_fastcdc_64mib_binary_cas": {
+    "payload_bytes": 67108864,
+    "initial_ingest_wall_ms": 51.32,
+    "initial_ingest_throughput_mib_s": 1247.2,
+    "initial_ingest_reported_j": 4.732,
+    "chunks_total": 770,
+    "stored_compressed_bytes": 8611808,
+    "mid_file_512b_edit_wall_ms": 35.32,
+    "mid_file_512b_edit_reported_j": 3.4799,
+    "mid_file_512b_edit_delta_bytes": 44449,
+    "mid_file_512b_edit_dedup_chunks_reused": 768
+  },
+  "experiment_3_zero_tag_binary_media_3d_safetensors_cas": {
+    "index_wall_ms": 1.739,
+    "index_reported_j": 0.21067,
+    "files_indexed": 4,
+    "spans_extracted": 9,
+    "morphic_states_ingested": 9,
+    "formats_detected": {
+      "glb_gltf2": 1,
+      "ppm_frame": 1,
+      "safetensors": 2,
+      "wav_pcm": 5
+    },
+    "sample_citations": [
+      "/dav/worlds/main/cas_media/acoustic_probe.wav#bytes=44-32043&t=0-1000ms",
+      "/dav/worlds/main/cas_media/acoustic_probe.wav#bytes=32044-64043&t=1000-2000ms",
+      "/dav/worlds/main/cas_media/acoustic_probe.wav#bytes=64044-96043&t=2000-3000ms",
+      "/dav/worlds/main/cas_media/acoustic_probe.wav#bytes=96044-128043&t=3000-4000ms",
+      "/dav/worlds/main/cas_media/acoustic_probe.wav#bytes=128044-160043&t=4000-5000ms",
+      "/dav/worlds/main/cas_media/cryo_stator.glb#bytes=392-427",
+      "/dav/worlds/main/cas_media/encoder_v1.safetensors#bytes=380-443",
+      "/dav/worlds/main/cas_media/encoder_v1.safetensors#bytes=252-379"
+    ],
+    "top_tensor_citation_retrieved": "/dav/worlds/main/cas_media/encoder_v1.safetensors#bytes=252-379",
+    "webdav_http206_exact_tensor_and_glb_verified": true,
+    "webdav_http206_dual_seek_us": 201.18
+  }
+}

@@ -265,6 +265,12 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.world_runtime()
     }
 
+    fn scholar_morphic_runtime(
+        &self,
+    ) -> Option<Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>> {
+        self.inner.scholar_morphic_runtime()
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

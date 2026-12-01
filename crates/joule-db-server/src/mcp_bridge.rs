@@ -829,6 +829,9 @@ impl DatabaseToolHandler {
             "world.compose_tree" => self.handle_world_compose_tree(&request),
             "world.partition_fork" => self.handle_world_partition_fork(&request),
             "world.ingest_lore_seam" => self.handle_world_ingest_lore_seam(&request),
+            "world.index_binary_media" => self.handle_world_index_binary_media(&request),
+            "world.list_media_spans" => self.handle_world_list_media_spans(&request),
+            "scholar.ingest_batch_fast" => self.handle_scholar_ingest_batch_fast(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2731,6 +2734,137 @@ impl DatabaseToolHandler {
                 world.replace('\'', "''")
             ),
         )
+    }
+
+    fn handle_world_index_binary_media(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let prefix = request
+            .arguments
+            .get("path_prefix")
+            .and_then(|v| v.as_str())
+            .unwrap_or("/");
+        let window_ms = request
+            .arguments
+            .get("audio_window_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1000);
+        let max_spans = request
+            .arguments
+            .get("max_spans_per_file")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(256);
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            let scholar = self.query_executor.scholar_morphic_runtime();
+            let req = crate::binary_media_cas::BinaryMediaIndexRequest {
+                path_prefix: Some(prefix.to_string()),
+                audio_window_ms: Some(window_ms),
+                max_spans_per_file: Some(max_spans as usize),
+                ingest_morphic: request
+                    .arguments
+                    .get("ingest_morphic")
+                    .and_then(|v| v.as_bool()),
+                channel_owner: request
+                    .arguments
+                    .get("channel_owner")
+                    .and_then(|v| v.as_str())
+                    .map(String::from),
+            };
+            return match crate::binary_media_cas::index_world_binary_media(
+                &wrt,
+                scholar.as_deref(),
+                world,
+                &req,
+            ) {
+                Ok(receipt) => ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::to_value(receipt).unwrap_or_default(),
+                )
+                .with_energy(0.0005),
+                Err(e) => ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INTERNAL_ERROR,
+                        message: e.message,
+                        data: None,
+                    },
+                ),
+            };
+        }
+        self.query_sql(
+            &request.id,
+            format!(
+                "WORLD INDEX MEDIA PREFIX '{}' WINDOW_MS {} MAX_SPANS {} IN '{}'",
+                prefix.replace('\'', "''"),
+                window_ms,
+                max_spans,
+                world.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_list_media_spans(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        if let Some(world) = request.arguments.get("world").and_then(|v| v.as_str()) {
+            self.query_sql(
+                &request.id,
+                format!(
+                    "SELECT * FROM sys_world_media_spans WHERE world = '{}'",
+                    world.replace('\'', "''")
+                ),
+            )
+        } else {
+            self.query_sql(
+                &request.id,
+                "SELECT * FROM sys_world_media_spans".to_string(),
+            )
+        }
+    }
+
+    fn handle_scholar_ingest_batch_fast(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        if let Some(scholar) = self.query_executor.scholar_morphic_runtime() {
+            let world_opt = request
+                .arguments
+                .get("world")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let claims_val = request
+                .arguments
+                .get("claims")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([]));
+            let claims: Vec<joule_db_amorphic::morphic_distinction::MorphicClaimInput> =
+                serde_json::from_value(claims_val).unwrap_or_default();
+            let http_req = crate::scholar_morphic_routes::ScholarIngestHttpRequest {
+                seam: "claims".to_string(),
+                world: world_opt,
+                payload: None,
+                raw_text: None,
+                media_id: None,
+                base_uri: None,
+                channel_owner: None,
+                media_duration_ms: None,
+                claims,
+            };
+            return match scholar.ingest_json_dispatch(&http_req) {
+                Ok(rep) => ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::to_value(rep).unwrap_or_default(),
+                )
+                .with_energy(0.0004),
+                Err(msg) => ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INVALID_PARAMS,
+                        message: msg,
+                        data: None,
+                    },
+                ),
+            };
+        }
+        self.handle_scholar_ingest_seam(request)
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

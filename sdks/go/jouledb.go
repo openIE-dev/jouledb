@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.31.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.32.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.31.0"
+const Version = "0.32.0"
 
-// Client connects to a JouleDB v0.31.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.32.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -272,5 +272,35 @@ func (c *Client) ForkPartitionCopyOnRead(ctx context.Context, srcPartition, dstP
 		"src_partition": srcPartition,
 		"dst_partition": dstPartition,
 	}, &out)
+	return out, err
+}
+
+// IndexWorldMedia zero-tag indexes binary WAV/PCM, PPM/BMP/PNG, GLB/OBJ 3D meshes, and .safetensors in WorldCommit CAS.
+func (c *Client) IndexWorldMedia(ctx context.Context, world, pathPrefix string, audioWindowMs uint64) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	if pathPrefix == "" {
+		pathPrefix = "/"
+	}
+	if audioWindowMs == 0 {
+		audioWindowMs = 1000
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/"+url.PathEscape(world)+"/media/index", map[string]any{
+		"path_prefix":     pathPrefix,
+		"audio_window_ms": audioWindowMs,
+		"ingest_morphic":  true,
+	}, &out)
+	return out, err
+}
+
+// ListWorldMediaSpans lists indexed sub-chunk binary media, 3D mesh, and safetensors byte spans.
+func (c *Client) ListWorldMediaSpans(ctx context.Context, world string) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/media/spans", nil, &out)
 	return out, err
 }

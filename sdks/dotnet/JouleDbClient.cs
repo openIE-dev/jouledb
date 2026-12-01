@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.31.0.
+/// Official async .NET client for JouleDB v0.32.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.31.0";
+    public const string SdkVersion = "0.32.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -83,6 +83,12 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> ForkPartitionCopyOnReadAsync(string srcPartition, string dstPartition, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/worlds/partitions/fork", new { src_partition = srcPartition, dst_partition = dstPartition }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> IndexWorldMediaAsync(string world = "main", string pathPrefix = "/", ulong audioWindowMs = 1000, CancellationToken ct = default)
+        => await PostJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/media/index", new { path_prefix = pathPrefix, audio_window_ms = audioWindowMs, ingest_morphic = true }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> ListWorldMediaSpansAsync(string world = "main", CancellationToken ct = default)
+        => await GetJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/media/spans", ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

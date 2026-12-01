@@ -33,10 +33,13 @@ use crate::knowledge::attractor_tier::AttractorKind;
 use crate::knowledge::energy_receipt::LLM_BASELINE_PJ;
 use crate::knowledge::grounded::{encode_audio_frame, encode_image_patch, encode_sensor};
 use crate::unsilo::SemanticHologram10K;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use smallvec::SmallVec;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOLO_WORDS: usize = 160; // 10,240 bits = 1,280 bytes
@@ -941,122 +944,123 @@ impl DeformableAttractorStore {
     /// Ingest a single content-native media/claim state into the deformable attractor field.
     /// Returns `(content_cid, was_newly_inserted, basin_id)`.
     pub fn ingest_state(&mut self, input: MorphicClaimInput) -> (String, bool, u16) {
-        let verbatim = if !input.quote.trim().is_empty() {
-            input.quote.trim()
-        } else {
-            input.statement.trim()
-        };
-        let content_cid = compute_content_cid(
-            &input.media_id,
-            input.modality,
-            input.t_start_ms,
-            input.t_end_ms,
-            verbatim,
-            &input.spectral_features,
-            &input.visual_features,
-            &input.sensor_readings,
-        );
+        let content_cid = compute_claim_input_cid(&input);
         if let Some(&existing_idx) = self.cid_to_idx.get(&content_cid) {
             let b_id = self.states[existing_idx].basin_id;
             return (content_cid, false, b_id);
         }
-
-        let combined_text = if input.statement.is_empty() || input.statement == input.quote {
-            input.quote.clone()
-        } else if input.quote.is_empty() {
-            input.statement.clone()
-        } else {
-            format!("{} {}", input.statement, input.quote)
-        };
-
-        let locus_hv = encode_semantic_waveform(&combined_text);
-        let temporal_hv = encode_multiscale_temporal(
-            input.t_start_ms,
-            input.t_end_ms.max(input.t_start_ms),
-            input.media_duration_ms,
-        );
-        let media_hv = encode_native_media_carrier(
-            input.modality,
-            &combined_text,
-            &input.spectral_features,
-            &input.visual_features,
-            &input.sensor_readings,
-        );
-        let spatial_hv =
-            encode_spatial_and_root(&input.media_id, &input.channel_owner, input.spatial_xyz);
-
-        let composite_hv = SemanticHologram10K::bundle(&[
-            locus_hv.clone(),
-            permute_words(&temporal_hv, 41, 7),
-            permute_words(&media_hv, 83, 19),
-            permute_words(&spatial_hv, 127, 31),
-        ]);
-
-        let carrier_sketch = build_carrier_sketch(
-            &combined_text,
-            &input.media_id,
-            &input.speaker,
-            &input.spectral_features,
-            &input.sensor_readings,
-        );
-
-        let mask_str = input
-            .verification_mask
-            .clone()
-            .unwrap_or_else(|| "unscreened_stream".to_string());
-        let polarity = detect_assertion_polarity(&combined_text, &mask_str);
-
-        let mut pmest = input.pmest.unwrap_or_default();
-        if pmest.matter.is_empty() {
-            pmest
-                .matter
-                .push(format!("medium:{}", input.modality.as_str()));
-        }
-        if pmest.time.is_empty() {
-            pmest.time.push(format!("t_ms:{}", input.t_start_ms));
-        }
-
-        let statement = if input.statement.trim().is_empty() {
-            input.quote.clone()
-        } else {
-            input.statement
-        };
-        let token_hashes = compute_sorted_token_hashes(&combined_text);
-
-        let obj = MorphicStateObject {
-            content_cid: content_cid.clone(),
-            basin_id: 0,
-            seam: input.seam,
-            media_id: input.media_id,
-            citation_uri: input.citation_uri,
-            modality: input.modality,
-            speaker: input.speaker,
-            channel_owner: input.channel_owner,
-            t_start_ms: input.t_start_ms,
-            t_end_ms: input.t_end_ms.max(input.t_start_ms),
-            media_duration_ms: input.media_duration_ms,
-            quote: input.quote,
-            statement,
-            polarity,
-            verification_mask: mask_str,
-            upstream_source_blake3: input.upstream_source_blake3,
-            spectral_features: input.spectral_features,
-            visual_features: input.visual_features,
-            sensor_readings: input.sensor_readings,
-            spatial_xyz: input.spatial_xyz,
-            pmest,
-            locus_hv,
-            temporal_hv,
-            media_hv,
-            spatial_hv,
-            composite_hv,
-            token_hashes,
-            carrier_sketch,
-            ingested_at_ms: now_epoch_ms(),
-        };
-
+        let obj = build_morphic_state_object(content_cid.clone(), input);
         let assigned_basin = self.insert_prebuilt_state(obj);
         (content_cid, true, assigned_basin)
+    }
+
+    /// Parallel multi-core batch ingestion into the deformable attractor field.
+    ///
+    /// Computes `BLAKE3` `content_cid`s and `10,240`-bit 4-axis VSA holograms (`locus_hv`,
+    /// `temporal_hv`, `media_hv`, `spatial_hv`, `composite_hv`, `carrier_sketch`) across Rayon
+    /// worker threads using the Vertical Bit-Sliced Ripple-Carry `bundle_slices` engine and
+    /// thread-local `SymbolHvCache`, then performs deterministic sequential basin assignment and
+    /// mitotic division so `morphic_state_root_hex` is **100% bit-for-bit identical** to
+    /// sequential `ingest_state`!
+    pub fn ingest_states_batch(
+        &mut self,
+        inputs: Vec<MorphicClaimInput>,
+    ) -> Vec<(String, bool, u16)> {
+        if inputs.is_empty() {
+            return Vec::new();
+        }
+        if inputs.len() == 1 {
+            let mut it = inputs.into_iter();
+            return match it.next() {
+                Some(inp) => vec![self.ingest_state(inp)],
+                None => Vec::new(),
+            };
+        }
+
+        let cids: Vec<String> = if inputs.len() >= 32 {
+            inputs.par_iter().map(compute_claim_input_cid).collect()
+        } else {
+            inputs.iter().map(compute_claim_input_cid).collect()
+        };
+
+        let mut results: Vec<(String, bool, u16)> = Vec::with_capacity(inputs.len());
+        let mut seen_in_batch: HashMap<String, usize> = HashMap::with_capacity(inputs.len());
+        let mut unique_to_build: Vec<(usize, String, MorphicClaimInput)> = Vec::new();
+        // Track duplicate input slots referencing an earlier slot in this same batch:
+        let mut batch_dup_of_first: Vec<(usize, usize)> = Vec::new();
+
+        for (idx, (inp, cid)) in inputs.into_iter().zip(cids.into_iter()).enumerate() {
+            if let Some(&existing_idx) = self.cid_to_idx.get(&cid) {
+                let b_id = self.states[existing_idx].basin_id;
+                results.push((cid, false, b_id));
+            } else if let Some(&first_slot) = seen_in_batch.get(&cid) {
+                results.push((cid, false, 0));
+                batch_dup_of_first.push((idx, first_slot));
+            } else {
+                seen_in_batch.insert(cid.clone(), idx);
+                results.push((cid.clone(), true, 0));
+                unique_to_build.push((idx, cid, inp));
+            }
+        }
+
+        let built: Vec<(usize, MorphicStateObject)> = if unique_to_build.len() >= 8 {
+            unique_to_build
+                .into_par_iter()
+                .map(|(slot_idx, cid, inp)| (slot_idx, build_morphic_state_object(cid, inp)))
+                .collect()
+        } else {
+            unique_to_build
+                .into_iter()
+                .map(|(slot_idx, cid, inp)| (slot_idx, build_morphic_state_object(cid, inp)))
+                .collect()
+        };
+
+        for (slot_idx, obj) in built {
+            let assigned = self.insert_prebuilt_state(obj);
+            results[slot_idx].2 = assigned;
+        }
+        // Re-read final `basin_id` after any mitotic sub-basin splits during the batch
+        for (slot_idx, first_slot) in batch_dup_of_first {
+            let cid = &results[first_slot].0;
+            let final_basin = self
+                .cid_to_idx
+                .get(cid)
+                .map(|&si| self.states[si].basin_id)
+                .unwrap_or(results[first_slot].2);
+            results[slot_idx].2 = final_basin;
+        }
+        for res in &mut results {
+            if res.1
+                && let Some(&si) = self.cid_to_idx.get(&res.0)
+            {
+                res.2 = self.states[si].basin_id;
+            }
+        }
+
+        results
+    }
+
+    /// Batch-ingest `inputs` for `seam` and summarize as a [`SeamIngestReport`].
+    pub fn ingest_states_batch_report(
+        &mut self,
+        seam: &str,
+        inputs: Vec<MorphicClaimInput>,
+    ) -> SeamIngestReport {
+        let outcomes = self.ingest_states_batch(inputs);
+        let mut ingested_new = 0usize;
+        let mut deduplicated = 0usize;
+        let mut sample_cids = Vec::with_capacity(5);
+        for (cid, is_new, _) in outcomes {
+            if is_new {
+                ingested_new += 1;
+            } else {
+                deduplicated += 1;
+            }
+            if sample_cids.len() < 5 {
+                sample_cids.push(cid);
+            }
+        }
+        self.make_ingest_report(seam, ingested_new, deduplicated, sample_cids)
     }
 
     /// Execute a multi-axis morphic distinction query and emit a Merkle-chained
@@ -1670,10 +1674,6 @@ impl DeformableAttractorStore {
 
     /// Ingest a live `https://scholar.askdavidc.ai/api/ask` response (`enriched_hits` or `hits`).
     pub fn ingest_scholar_ask_json(&mut self, payload: &JsonValue) -> SeamIngestReport {
-        let mut ingested_new = 0usize;
-        let mut deduplicated = 0usize;
-        let mut sample_cids = Vec::new();
-
         let empty_arr = Vec::new();
         let items = payload
             .get("enriched_hits")
@@ -1683,6 +1683,7 @@ impl DeformableAttractorStore {
             .or_else(|| payload.get("results").and_then(|v| v.as_array()))
             .unwrap_or(&empty_arr);
 
+        let mut batch = Vec::with_capacity(items.len());
         for item in items {
             let hit = item.get("hit").unwrap_or(item);
             let media_id = hit
@@ -1749,7 +1750,7 @@ impl DeformableAttractorStore {
 
             let pmest = item.get("pmest").map(parse_pmest_json);
 
-            let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+            batch.push(MorphicClaimInput {
                 seam: "scholar_commons".to_string(),
                 media_id,
                 citation_uri,
@@ -1769,24 +1770,14 @@ impl DeformableAttractorStore {
                 spatial_xyz: None,
                 pmest,
             });
-            if is_new {
-                ingested_new += 1;
-            } else {
-                deduplicated += 1;
-            }
-            if sample_cids.len() < 5 {
-                sample_cids.push(cid);
-            }
         }
-        self.make_ingest_report("scholar_commons", ingested_new, deduplicated, sample_cids)
+        self.ingest_states_batch_report("scholar_commons", batch)
     }
 
     /// Ingest a Podcasting 2.0 RSS feed (e.g. `https://research.openie.dev/radio/rss.xml` — 19 episodes)
     /// directly onto content-addressed morphic state objects without schema or directory scaffolding.
     pub fn ingest_podcast_rss_xml(&mut self, rss_xml: &str) -> SeamIngestReport {
-        let mut ingested_new = 0usize;
-        let mut deduplicated = 0usize;
-        let mut sample_cids = Vec::new();
+        let mut batch = Vec::new();
 
         let channel_title =
             extract_xml_tag(rss_xml, "title").unwrap_or_else(|| "Podcast Feed".to_string());
@@ -1820,8 +1811,6 @@ impl DeformableAttractorStore {
                 .and_then(|s| s.parse::<f32>().ok())
                 .unwrap_or(0.0);
 
-            // Split dense research summaries into sentence-level addressable claims so each claim
-            // resolves independently inside the deformable attractor field:
             let clean_body = summary
                 .split(" — AI Persona Disclosure:")
                 .next()
@@ -1834,7 +1823,7 @@ impl DeformableAttractorStore {
                 .collect();
 
             if clauses.is_empty() {
-                let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                batch.push(MorphicClaimInput {
                     seam: "podcast_rss".to_string(),
                     media_id: guid,
                     citation_uri: enclosure_url,
@@ -1861,14 +1850,6 @@ impl DeformableAttractorStore {
                     spatial_xyz: None,
                     pmest: None,
                 });
-                if is_new {
-                    ingested_new += 1;
-                } else {
-                    deduplicated += 1;
-                }
-                if sample_cids.len() < 5 {
-                    sample_cids.push(cid);
-                }
             } else {
                 let n_cl = clauses.len() as u64;
                 let step_ms = if duration_ms > 0 && n_cl > 0 {
@@ -1880,7 +1861,7 @@ impl DeformableAttractorStore {
                     let ts = (ci as u64) * step_ms;
                     let te = (ts + step_ms).min(duration_ms.max(ts + step_ms));
                     let cite = format!("{}#t={}s", enclosure_url, ts / 1000);
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "podcast_rss".to_string(),
                         media_id: guid.clone(),
                         citation_uri: cite,
@@ -1907,19 +1888,11 @@ impl DeformableAttractorStore {
                         spatial_xyz: None,
                         pmest: None,
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
             }
         }
 
-        self.make_ingest_report("podcast_rss", ingested_new, deduplicated, sample_cids)
+        self.ingest_states_batch_report("podcast_rss", batch)
     }
 
     /// Ingest a WebVTT caption/transcript stream (including SiriusXM / OpenIE Research Radio
@@ -1932,9 +1905,7 @@ impl DeformableAttractorStore {
         media_duration_ms: u64,
         vtt_text: &str,
     ) -> SeamIngestReport {
-        let mut ingested_new = 0usize;
-        let mut deduplicated = 0usize;
-        let mut sample_cids = Vec::new();
+        let mut batch = Vec::new();
         let vtt_blake3 = blake3::hash(vtt_text.as_bytes()).to_hex().to_string();
 
         let lines: Vec<&str> = vtt_text.lines().collect();
@@ -1959,7 +1930,7 @@ impl DeformableAttractorStore {
                         base_media_uri.trim_end_matches('/'),
                         (ts_ms as f64) / 1000.0
                     );
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "webvtt_captions".to_string(),
                         media_id: media_id.to_string(),
                         citation_uri: cite,
@@ -1979,29 +1950,17 @@ impl DeformableAttractorStore {
                         spatial_xyz: None,
                         pmest: None,
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
             } else {
                 idx += 1;
             }
         }
-        self.make_ingest_report("webvtt_captions", ingested_new, deduplicated, sample_cids)
+        self.ingest_states_batch_report("webvtt_captions", batch)
     }
 
     /// Map a Bilibili wild subtitle / timed-danmaku JSON seam (`bvid`, `cid`, `body: [{from, to, content}]`)
     /// onto content-addressed morphic video states.
     pub fn ingest_bilibili_seam_json(&mut self, payload: &JsonValue) -> SeamIngestReport {
-        let mut ingested_new = 0usize;
-        let mut deduplicated = 0usize;
-        let mut sample_cids = Vec::new();
-
         let bvid = payload
             .get("bvid")
             .and_then(|v| v.as_str())
@@ -2044,6 +2003,7 @@ impl DeformableAttractorStore {
             })
             .unwrap_or(&empty);
 
+        let mut batch = Vec::with_capacity(body.len());
         for cue in body {
             let from_s = cue.get("from").and_then(|v| v.as_f64()).unwrap_or(0.0);
             let to_s = cue
@@ -2070,7 +2030,7 @@ impl DeformableAttractorStore {
                 .unwrap_or(owner)
                 .to_string();
 
-            let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+            batch.push(MorphicClaimInput {
                 seam: "bilibili_wild".to_string(),
                 media_id: media_key.clone(),
                 citation_uri: cite,
@@ -2090,17 +2050,9 @@ impl DeformableAttractorStore {
                 spatial_xyz: None,
                 pmest: None,
             });
-            if is_new {
-                ingested_new += 1;
-            } else {
-                deduplicated += 1;
-            }
-            if sample_cids.len() < 5 {
-                sample_cids.push(cid);
-            }
         }
 
-        self.make_ingest_report("bilibili_wild", ingested_new, deduplicated, sample_cids)
+        self.ingest_states_batch_report("bilibili_wild", batch)
     }
 
     /// Map an `OpenIE Research TV` (`https://research.openie.dev/tv/`, `155` plain-language films,
@@ -2109,9 +2061,7 @@ impl DeformableAttractorStore {
     /// `WebVTT`, `Audio Description [AD]`, `Braille HTML`, `Easy Read`) onto content-addressed
     /// multi-modal morphic states (`Video` + `Audio` AD + `Written` Braille/Easy-Read).
     pub fn ingest_openie_tv_seam_json(&mut self, payload: &JsonValue) -> SeamIngestReport {
-        let mut ingested_new = 0usize;
-        let mut deduplicated = 0usize;
-        let mut sample_cids = Vec::new();
+        let mut batch = Vec::new();
 
         let single_vec;
         let films: &[JsonValue] = if let Some(arr) = payload.get("films").and_then(|v| v.as_array())
@@ -2226,7 +2176,7 @@ impl DeformableAttractorStore {
                         space: vec!["research.openie.dev/tv".to_string()],
                         time: vec!["t_ms:0".to_string()],
                     };
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "openie_tv".to_string(),
                         media_id: media_key.clone(),
                         citation_uri: format!("{base_uri}#t=0.00s"),
@@ -2246,14 +2196,6 @@ impl DeformableAttractorStore {
                         spatial_xyz: None,
                         pmest: Some(pmest),
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
             } else {
                 for cue in cues {
@@ -2297,7 +2239,7 @@ impl DeformableAttractorStore {
                         space: vec!["research.openie.dev/tv".to_string()],
                         time: vec![format!("t_ms:{ts_ms}")],
                     };
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "openie_tv".to_string(),
                         media_id: media_key.clone(),
                         citation_uri: format!("{base_uri}#t={:.2}s", (ts_ms as f64) / 1000.0),
@@ -2317,18 +2259,9 @@ impl DeformableAttractorStore {
                         spatial_xyz: None,
                         pmest: Some(pmest),
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
             }
 
-            // Ingest companion Audio Description (`AD`) and Braille HTML / Easy Read accessibility tracks if present!
             if let Some(acc_obj) = acc {
                 if let Some(ad_text) = acc_obj
                     .get("audio_description")
@@ -2338,7 +2271,7 @@ impl DeformableAttractorStore {
                 {
                     let mut m = base_matter.clone();
                     m.push("audio_description".to_string());
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "openie_tv".to_string(),
                         media_id: format!("{media_key}:ad"),
                         citation_uri: format!("{base_uri}?track=ad"),
@@ -2364,14 +2297,6 @@ impl DeformableAttractorStore {
                             time: vec!["t_ms:0".to_string()],
                         }),
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
                 if let Some(br_text) = acc_obj
                     .get("braille_html")
@@ -2383,7 +2308,7 @@ impl DeformableAttractorStore {
                     let mut m = base_matter.clone();
                     m.push("braille_html".to_string());
                     m.push("easy_read".to_string());
-                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                    batch.push(MorphicClaimInput {
                         seam: "openie_tv".to_string(),
                         media_id: format!("{media_key}:braille"),
                         citation_uri: format!("{base_uri}?track=braille"),
@@ -2409,19 +2334,11 @@ impl DeformableAttractorStore {
                             time: vec!["t_ms:0".to_string()],
                         }),
                     });
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        deduplicated += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
                 }
             }
         }
 
-        self.make_ingest_report("openie_tv", ingested_new, deduplicated, sample_cids)
+        self.ingest_states_batch_report("openie_tv", batch)
     }
 
     fn make_ingest_report(
@@ -2541,6 +2458,126 @@ fn is_stopword(tok: &str) -> bool {
     )
 }
 
+fn compute_claim_input_cid(input: &MorphicClaimInput) -> String {
+    let verbatim = if !input.quote.trim().is_empty() {
+        input.quote.trim()
+    } else {
+        input.statement.trim()
+    };
+    compute_content_cid(
+        &input.media_id,
+        input.modality,
+        input.t_start_ms,
+        input.t_end_ms,
+        verbatim,
+        &input.spectral_features,
+        &input.visual_features,
+        &input.sensor_readings,
+    )
+}
+
+fn build_morphic_state_object(content_cid: String, input: MorphicClaimInput) -> MorphicStateObject {
+    let combined_text = if input.statement.is_empty() || input.statement == input.quote {
+        input.quote.clone()
+    } else if input.quote.is_empty() {
+        input.statement.clone()
+    } else {
+        format!("{} {}", input.statement, input.quote)
+    };
+
+    // Single-pass salient token extraction shared across waveform, sketch, and FNV-1a hashes!
+    let tokens = extract_salient_tokens(&combined_text);
+
+    let locus_hv = encode_semantic_waveform_from_tokens(&tokens);
+    let temporal_hv = encode_multiscale_temporal(
+        input.t_start_ms,
+        input.t_end_ms.max(input.t_start_ms),
+        input.media_duration_ms,
+    );
+    let media_hv = encode_native_media_carrier(
+        input.modality,
+        &combined_text,
+        &input.spectral_features,
+        &input.visual_features,
+        &input.sensor_readings,
+    );
+    let spatial_hv =
+        encode_spatial_and_root(&input.media_id, &input.channel_owner, input.spatial_xyz);
+
+    let p_temp = permute_words(&temporal_hv, 41, 7);
+    let p_media = permute_words(&media_hv, 83, 19);
+    let p_space = permute_words(&spatial_hv, 127, 31);
+    let composite_hv = SemanticHologram10K::bundle_slices(&[
+        locus_hv.words.as_slice(),
+        p_temp.words.as_slice(),
+        p_media.words.as_slice(),
+        p_space.words.as_slice(),
+    ]);
+
+    let carrier_sketch = build_carrier_sketch_from_tokens(
+        &tokens,
+        &input.media_id,
+        &input.speaker,
+        &input.spectral_features,
+        &input.sensor_readings,
+    );
+
+    let mask_str = input
+        .verification_mask
+        .clone()
+        .unwrap_or_else(|| "unscreened_stream".to_string());
+    let polarity = detect_assertion_polarity(&combined_text, &mask_str);
+
+    let mut pmest = input.pmest.unwrap_or_default();
+    if pmest.matter.is_empty() {
+        pmest
+            .matter
+            .push(format!("medium:{}", input.modality.as_str()));
+    }
+    if pmest.time.is_empty() {
+        pmest.time.push(format!("t_ms:{}", input.t_start_ms));
+    }
+
+    let statement = if input.statement.trim().is_empty() {
+        input.quote.clone()
+    } else {
+        input.statement
+    };
+    let token_hashes = compute_sorted_token_hashes_from_tokens(&tokens);
+
+    MorphicStateObject {
+        content_cid,
+        basin_id: 0,
+        seam: input.seam,
+        media_id: input.media_id,
+        citation_uri: input.citation_uri,
+        modality: input.modality,
+        speaker: input.speaker,
+        channel_owner: input.channel_owner,
+        t_start_ms: input.t_start_ms,
+        t_end_ms: input.t_end_ms.max(input.t_start_ms),
+        media_duration_ms: input.media_duration_ms,
+        quote: input.quote,
+        statement,
+        polarity,
+        verification_mask: mask_str,
+        upstream_source_blake3: input.upstream_source_blake3,
+        spectral_features: input.spectral_features,
+        visual_features: input.visual_features,
+        sensor_readings: input.sensor_readings,
+        spatial_xyz: input.spatial_xyz,
+        pmest,
+        locus_hv,
+        temporal_hv,
+        media_hv,
+        spatial_hv,
+        composite_hv,
+        token_hashes,
+        carrier_sketch,
+        ingested_at_ms: now_epoch_ms(),
+    }
+}
+
 fn extract_salient_tokens(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw in text
@@ -2560,22 +2597,34 @@ fn extract_salient_tokens(text: &str) -> Vec<String> {
 
 fn encode_semantic_waveform(text: &str) -> SemanticHologram10K {
     let tokens = extract_salient_tokens(text);
+    encode_semantic_waveform_from_tokens(&tokens)
+}
+
+fn encode_semantic_waveform_from_tokens(tokens: &[String]) -> SemanticHologram10K {
     if tokens.is_empty() {
         return SemanticHologram10K::from_symbol("__empty_waveform__");
     }
-    let mut parts = Vec::with_capacity(tokens.len() * 2);
-    for tok in &tokens {
-        parts.push(SemanticHologram10K::from_symbol(&format!("tok:{tok}")));
+    let mut rcs: SmallVec<[Rc<[u64; HOLO_WORDS]>; 96]> = SmallVec::with_capacity(tokens.len() * 2);
+    let mut sym_buf = String::with_capacity(64);
+    for tok in tokens {
+        sym_buf.clear();
+        sym_buf.push_str("tok:");
+        sym_buf.push_str(tok);
+        rcs.push(SemanticHologram10K::from_symbol_rc(&sym_buf));
         let bytes = tok.as_bytes();
         if bytes.len() >= 4 {
             for win in bytes.windows(4).take(2) {
                 if let Ok(ng) = std::str::from_utf8(win) {
-                    parts.push(SemanticHologram10K::from_symbol(&format!("ng4:{ng}")));
+                    sym_buf.clear();
+                    sym_buf.push_str("ng4:");
+                    sym_buf.push_str(ng);
+                    rcs.push(SemanticHologram10K::from_symbol_rc(&sym_buf));
                 }
             }
         }
     }
-    SemanticHologram10K::bundle(&parts)
+    let slices: SmallVec<[&[u64]; 96]> = rcs.iter().map(|r| r.as_slice()).collect();
+    SemanticHologram10K::bundle_slices(&slices)
 }
 
 fn encode_multiscale_temporal(
@@ -2592,13 +2641,17 @@ fn encode_multiscale_temporal(
     } else {
         0
     };
-    // Include adjacent coarse buckets so nearby moments share smooth temporal resonance!
-    SemanticHologram10K::bundle(&[
-        SemanticHologram10K::from_symbol(&format!("t_min:{minute_bucket}")),
-        SemanticHologram10K::from_symbol(&format!("t_5s:{five_sec_bucket}")),
-        SemanticHologram10K::from_symbol(&format!("t_5s_adj:{}", five_sec_bucket / 2)),
-        SemanticHologram10K::from_symbol(&format!("t_q250:{fine_quarter_sec}")),
-        SemanticHologram10K::from_symbol(&format!("t_dec:{rel_decile}")),
+    let r0 = SemanticHologram10K::from_symbol_rc(&format!("t_min:{minute_bucket}"));
+    let r1 = SemanticHologram10K::from_symbol_rc(&format!("t_5s:{five_sec_bucket}"));
+    let r2 = SemanticHologram10K::from_symbol_rc(&format!("t_5s_adj:{}", five_sec_bucket / 2));
+    let r3 = SemanticHologram10K::from_symbol_rc(&format!("t_q250:{fine_quarter_sec}"));
+    let r4 = SemanticHologram10K::from_symbol_rc(&format!("t_dec:{rel_decile}"));
+    SemanticHologram10K::bundle_slices(&[
+        r0.as_slice(),
+        r1.as_slice(),
+        r2.as_slice(),
+        r3.as_slice(),
+        r4.as_slice(),
     ])
 }
 
@@ -2618,38 +2671,40 @@ fn encode_native_media_carrier(
     sensor: &[f32],
 ) -> SemanticHologram10K {
     let dim = HOLO_WORDS * 64;
-    let mut parts = vec![SemanticHologram10K::from_symbol(&format!(
-        "mod:{}",
-        modality.as_str()
-    ))];
+    let mod_rc = SemanticHologram10K::from_symbol_rc(&format!("mod:{}", modality.as_str()));
+    let mut owned_parts: SmallVec<[SemanticHologram10K; 4]> = SmallVec::new();
     if !spectral.is_empty() {
-        parts.push(hv_from_binary_hv(&encode_audio_frame(spectral, dim)));
+        owned_parts.push(hv_from_binary_hv(&encode_audio_frame(spectral, dim)));
     }
     if !visual.is_empty() {
-        parts.push(permute_words(
+        owned_parts.push(permute_words(
             &hv_from_binary_hv(&encode_image_patch(visual, dim)),
             17,
             5,
         ));
     }
     if !sensor.is_empty() {
-        parts.push(permute_words(
+        owned_parts.push(permute_words(
             &hv_from_binary_hv(&encode_sensor(sensor, dim)),
             33,
             13,
         ));
     }
     if spectral.is_empty() && visual.is_empty() && sensor.is_empty() && !text.is_empty() {
-        // Derive deterministic prosodic cadence proxy (syllable density & numeric density)
         let char_len = text.len().max(1) as f32;
         let digit_frac = (text.bytes().filter(|b| b.is_ascii_digit()).count() as f32) / char_len;
         let word_cnt = text.split_whitespace().count() as f32;
-        parts.push(hv_from_binary_hv(&encode_audio_frame(
+        owned_parts.push(hv_from_binary_hv(&encode_audio_frame(
             &[word_cnt / 32.0, digit_frac * 10.0],
             dim,
         )));
     }
-    SemanticHologram10K::bundle(&parts)
+    let mut slices: SmallVec<[&[u64]; 5]> = SmallVec::with_capacity(1 + owned_parts.len());
+    slices.push(mod_rc.as_slice());
+    for p in &owned_parts {
+        slices.push(p.words.as_slice());
+    }
+    SemanticHologram10K::bundle_slices(&slices)
 }
 
 fn encode_spatial_and_root(
@@ -2657,31 +2712,56 @@ fn encode_spatial_and_root(
     channel_owner: &str,
     spatial_xyz: Option<[f32; 3]>,
 ) -> SemanticHologram10K {
-    let mut parts = Vec::with_capacity(3);
-    if !media_id.is_empty() {
-        parts.push(SemanticHologram10K::from_symbol(&format!(
+    let root_rc = if !media_id.is_empty() {
+        Some(SemanticHologram10K::from_symbol_rc(&format!(
             "root:{media_id}"
-        )));
-    }
-    if !channel_owner.is_empty() {
-        parts.push(SemanticHologram10K::from_symbol(&format!(
+        )))
+    } else {
+        None
+    };
+    let owner_rc = if !channel_owner.is_empty() {
+        Some(SemanticHologram10K::from_symbol_rc(&format!(
             "owner:{}",
             channel_owner.to_ascii_lowercase()
-        )));
-    }
-    if let Some(xyz) = spatial_xyz {
+        )))
+    } else {
+        None
+    };
+    let xyz_hv = spatial_xyz.map(|xyz| {
         let dim = HOLO_WORDS * 64;
-        parts.push(hv_from_binary_hv(&encode_sensor(&xyz, dim)));
+        hv_from_binary_hv(&encode_sensor(&xyz, dim))
+    });
+
+    let mut slices: SmallVec<[&[u64]; 3]> = SmallVec::new();
+    if let Some(ref r) = root_rc {
+        slices.push(r.as_slice());
     }
-    if parts.is_empty() {
+    if let Some(ref o) = owner_rc {
+        slices.push(o.as_slice());
+    }
+    if let Some(ref x) = xyz_hv {
+        slices.push(x.words.as_slice());
+    }
+    if slices.is_empty() {
         SemanticHologram10K::from_symbol("space:universal")
     } else {
-        SemanticHologram10K::bundle(&parts)
+        SemanticHologram10K::bundle_slices(&slices)
     }
 }
 
 fn build_carrier_sketch(
     text: &str,
+    media_id: &str,
+    speaker: &str,
+    spectral: &[f32],
+    sensor: &[f32],
+) -> [u64; 8] {
+    let toks = extract_salient_tokens(text);
+    build_carrier_sketch_from_tokens(&toks, media_id, speaker, spectral, sensor)
+}
+
+fn build_carrier_sketch_from_tokens(
+    tokens: &[String],
     media_id: &str,
     speaker: &str,
     spectral: &[f32],
@@ -2696,8 +2776,8 @@ fn build_carrier_sketch(
         sketch[bit1 / 64] |= 1u64 << (bit1 % 64);
         sketch[bit2 / 64] |= 1u64 << (bit2 % 64);
     };
-    for tok in extract_salient_tokens(text) {
-        insert_sym(&tok);
+    for tok in tokens {
+        insert_sym(tok);
         let pfx_end = tok.floor_char_boundary(5);
         if pfx_end >= 4 && pfx_end < tok.len() {
             insert_sym(&tok[..pfx_end]);
@@ -2768,6 +2848,10 @@ fn fnv1a_token_hash(tok_lower: &str) -> u64 {
 
 fn compute_sorted_token_hashes(text: &str) -> Vec<u64> {
     let toks = extract_salient_tokens(text);
+    compute_sorted_token_hashes_from_tokens(&toks)
+}
+
+fn compute_sorted_token_hashes_from_tokens(toks: &[String]) -> Vec<u64> {
     let mut hashes: Vec<u64> = toks.iter().map(|t| fnv1a_token_hash(t)).collect();
     hashes.sort_unstable();
     hashes.dedup();
@@ -3288,6 +3372,69 @@ mod tests {
         assert_eq!(
             merge_rep.target_morphic_root_hex,
             branch_world.morphic_state_root_hex()
+        );
+    }
+
+    #[test]
+    fn test_parallel_ingest_states_batch_matches_sequential_root_and_mitosis() {
+        let mut inputs = Vec::with_capacity(240);
+        for i in 0..220usize {
+            inputs.push(MorphicClaimInput {
+                seam: "scholar_commons".to_string(),
+                media_id: format!("ep-{}", i % 11),
+                citation_uri: format!("https://scholar.askdavidc.ai/m/ep-{}#t={}s", i % 11, i * 4),
+                modality: if i % 3 == 0 {
+                    MorphicModality::Audio
+                } else {
+                    MorphicModality::Spoken
+                },
+                speaker: format!("Speaker {}", i % 5),
+                channel_owner: "OpenIE Commons".to_string(),
+                t_start_ms: (i as u64) * 4_000,
+                t_end_ms: (i as u64) * 4_000 + 3_500,
+                media_duration_ms: 960_000,
+                quote: format!(
+                    "Thermodynamic morphic claim {i} over deformable hyperdimensional attractor basins"
+                ),
+                statement: String::new(),
+                upstream_source_blake3: None,
+                verification_mask: Some("verified".to_string()),
+                spectral_features: vec![(i as f32) * 0.01, 0.45],
+                visual_features: Vec::new(),
+                sensor_readings: Vec::new(),
+                spatial_xyz: Some([i as f32, -1.5, 2.0]),
+                pmest: None,
+            });
+        }
+        // Include in-batch duplicates to test exact duplicate handling:
+        for dup in 0..20usize {
+            inputs.push(inputs[dup * 5].clone());
+        }
+
+        let mut seq_store = DeformableAttractorStore::new();
+        for inp in inputs.clone() {
+            let _ = seq_store.ingest_state(inp);
+        }
+
+        let mut par_store = DeformableAttractorStore::new();
+        let batch_out = par_store.ingest_states_batch(inputs);
+        assert_eq!(batch_out.len(), 240);
+        assert_eq!(
+            batch_out.iter().filter(|(_, is_new, _)| *is_new).count(),
+            220
+        );
+        assert_eq!(
+            par_store.morphic_state_root_hex(),
+            seq_store.morphic_state_root_hex(),
+            "parallel batch VSA ingest must produce 100% bit-identical morphic_state_root_hex"
+        );
+        assert_eq!(
+            par_store.status_snapshot().active_basins,
+            seq_store.status_snapshot().active_basins
+        );
+        assert_eq!(
+            par_store.status_snapshot().mitotic_splits_total,
+            seq_store.status_snapshot().mitotic_splits_total
         );
     }
 }

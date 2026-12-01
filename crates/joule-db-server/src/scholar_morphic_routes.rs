@@ -611,34 +611,7 @@ impl ScholarMorphicRuntime {
                         Ok(guard.ingest_openie_tv_seam_json(payload))
                     }
                     "claims" | "raw" | "" => {
-                        let mut ingested_new = 0usize;
-                        let mut dedup = 0usize;
-                        let mut sample_cids = Vec::new();
-                        for c in &req.claims {
-                            let (cid, is_new, _) = guard.ingest_state(c.clone());
-                            if is_new {
-                                ingested_new += 1;
-                            } else {
-                                dedup += 1;
-                            }
-                            if sample_cids.len() < 5 {
-                                sample_cids.push(cid);
-                            }
-                        }
-                        let frustrated_basins = guard
-                            .basin_summaries()
-                            .iter()
-                            .filter(|b| b.frustration_index > 0.0)
-                            .count();
-                        Ok(SeamIngestReport {
-                            seam: "claims".to_string(),
-                            ingested_new,
-                            deduplicated_existing: dedup,
-                            total_states_in_store: guard.state_count(),
-                            active_basins: guard.active_basin_count(),
-                            frustrated_basins,
-                            sample_content_cids: sample_cids,
-                        })
+                        Ok(guard.ingest_states_batch_report("claims", req.claims.clone()))
                     }
                     other => Err(format!(
                         "unsupported seam `{other}` (expected `scholar_ask`, `podcast_rss`, `webvtt`, `bilibili`, `openie_tv`, or `claims`)"
@@ -670,6 +643,33 @@ impl ScholarMorphicRuntime {
             .write()
             .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
         apply_on_store(&mut guard)
+    }
+
+    /// Batch-ingest extracted binary media/3D/model spans into `world`'s deformable attractor store.
+    pub fn ingest_binary_claims_for_world(
+        &self,
+        world: &str,
+        claims: Vec<MorphicClaimInput>,
+    ) -> Result<Vec<(String, bool, u16)>, String> {
+        let w = world.trim();
+        if !w.is_empty() && !w.eq_ignore_ascii_case("main") {
+            let base_snap = self
+                .store
+                .read()
+                .map(|g| g.clone())
+                .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+            let mut wmap = self
+                .world_branches
+                .write()
+                .map_err(|_| "ScholarMorphicRuntime world_branches lock poisoned".to_string())?;
+            let ws = wmap.entry(w.to_string()).or_insert(base_snap);
+            return Ok(ws.ingest_states_batch(claims));
+        }
+        let mut guard = self
+            .store
+            .write()
+            .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+        Ok(guard.ingest_states_batch(claims))
     }
 
     /// Expose `sys_morphic_claims`, `sys_distinction_receipts`, `sys_morphic_basins`, and `sys_morphic_status` directly to SQL!

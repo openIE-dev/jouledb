@@ -270,6 +270,12 @@ pub trait QueryExecutor: Send + Sync {
         None
     }
 
+    fn scholar_morphic_runtime(
+        &self,
+    ) -> Option<Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>> {
+        None
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -1140,6 +1146,12 @@ impl QueryExecutor for SimpleQueryExecutor {
         Some(self.world_runtime_handle())
     }
 
+    fn scholar_morphic_runtime(
+        &self,
+    ) -> Option<Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>> {
+        Some(self.scholar_morphic.clone())
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let start = Instant::now();
 
@@ -1326,7 +1338,7 @@ impl QueryExecutor for SimpleQueryExecutor {
         if spawn_watchdog_ms.is_some() {
             return self.execute(request);
         }
-        let mut result = self.execute_inner(request, start);
+        let mut result = self.execute_inner_mode(request, start, true);
         if let Ok(ref mut response) = result
             && self.max_result_rows > 0
             && response.rows.len() > self.max_result_rows
@@ -1630,10 +1642,16 @@ fn eval_exact_decimal_function(
     }
 }
 
-/// Extract standalone integer literals from the value/predicate tail of simple OLTP SQL
-/// (`SELECT ... WHERE ...`, `UPDATE ... SET ...`, `INSERT ... VALUES ...`, `DELETE ... WHERE ...`)
-/// into a reusable `$1..$N` skeleton so Simple Query mode achieves a 100% thread-local AST cache hit rate.
-fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>)> {
+/// Zero-allocation thread-local integer-skeletonizer + AST parameter binder for Simple-Query OLTP!
+/// Formats `$1..$16` into a reusable thread-local `String` scratch buffer and looks up `Rc<SqlStatement>`
+/// in `AST_CACHE` by `&str` (`0` `String` heap allocations on cache hit!).
+fn try_bind_int_skeleton_cached(sql: &str) -> Option<joule_db_query::sql::SqlStatement> {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static TLS_SKEL_BUF: RefCell<String> = RefCell::new(String::with_capacity(256));
+    }
+
     let trimmed = sql.trim_start();
     let b = trimmed.as_bytes();
     if b.len() < 12 || b.len() > 512 {
@@ -1677,98 +1695,120 @@ fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>
             return None;
         };
 
-    let mut skel = String::with_capacity(trimmed.len() + 16);
-    skel.push_str(&trimmed[..tail_start]);
-    let mut args: Vec<serde_json::Value> = Vec::with_capacity(6);
-    let mut i = tail_start;
+    let push_placeholder = |skel: &mut String, idx: usize| {
+        skel.push('$');
+        if idx < 10 {
+            skel.push((b'0' + idx as u8) as char);
+        } else {
+            skel.push((b'0' + (idx / 10) as u8) as char);
+            skel.push((b'0' + (idx % 10) as u8) as char);
+        }
+    };
 
+    let mut args_arr: [serde_json::Value; 16] = std::array::from_fn(|_| serde_json::Value::Null);
+    let mut arg_len = 0usize;
     let is_ident_char = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
 
-    while i < b.len() {
-        // Check unary negative integer literal (e.g. `(-50)`, `, -50`, `= -50`)
-        if b[i] == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit() && args.len() < 16 {
-            let mut p = i;
-            while p > 0 && b[p - 1].is_ascii_whitespace() {
-                p -= 1;
-            }
-            let prev = if p > 0 { b[p - 1] } else { b'(' };
-            if matches!(prev, b'(' | b',' | b'=' | b'+' | b'-' | b'*' | b'/') {
-                let mut end = i + 2;
-                while end < b.len() && b[end].is_ascii_digit() {
-                    end += 1;
+    let skel_rc = TLS_SKEL_BUF.with(
+        |cell| -> Option<std::rc::Rc<joule_db_query::sql::SqlStatement>> {
+            let mut skel = cell.borrow_mut();
+            skel.clear();
+            skel.push_str(&trimmed[..tail_start]);
+            let mut i = tail_start;
+
+            while i < b.len() {
+                if b[i] == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit() && arg_len < 16 {
+                    let mut p = i;
+                    while p > 0 && b[p - 1].is_ascii_whitespace() {
+                        p -= 1;
+                    }
+                    let prev = if p > 0 { b[p - 1] } else { b'(' };
+                    if matches!(prev, b'(' | b',' | b'=' | b'+' | b'-' | b'*' | b'/') {
+                        let mut end = i + 2;
+                        while end < b.len() && b[end].is_ascii_digit() {
+                            end += 1;
+                        }
+                        if (end == b.len() || !is_ident_char(b[end]))
+                            && let Ok(val) = trimmed[i..end].parse::<i64>()
+                        {
+                            args_arr[arg_len] =
+                                serde_json::Value::Number(serde_json::Number::from(val));
+                            arg_len += 1;
+                            push_placeholder(&mut skel, arg_len);
+                            i = end;
+                            continue;
+                        }
+                    }
                 }
-                if end == b.len() || !is_ident_char(b[end]) {
-                    if let Ok(val) = trimmed[i..end].parse::<i64>() {
-                        args.push(serde_json::Value::Number(serde_json::Number::from(val)));
-                        let idx = args.len();
-                        skel.push('$');
-                        skel.push_str(&idx.to_string());
+
+                if b[i].is_ascii_digit() && (i == 0 || !is_ident_char(b[i - 1])) && arg_len < 16 {
+                    let mut end = i + 1;
+                    while end < b.len() && b[end].is_ascii_digit() {
+                        end += 1;
+                    }
+                    if (end == b.len() || !is_ident_char(b[end]))
+                        && let Ok(val) = trimmed[i..end].parse::<i64>()
+                    {
+                        args_arr[arg_len] =
+                            serde_json::Value::Number(serde_json::Number::from(val));
+                        arg_len += 1;
+                        push_placeholder(&mut skel, arg_len);
                         i = end;
                         continue;
                     }
                 }
-            }
-        }
 
-        if b[i].is_ascii_digit() && (i == 0 || !is_ident_char(b[i - 1])) && args.len() < 16 {
-            let mut end = i + 1;
-            while end < b.len() && b[end].is_ascii_digit() {
-                end += 1;
+                skel.push(b[i] as char);
+                i += 1;
             }
-            if end == b.len() || !is_ident_char(b[end]) {
-                if let Ok(val) = trimmed[i..end].parse::<i64>() {
-                    args.push(serde_json::Value::Number(serde_json::Number::from(val)));
-                    let idx = args.len();
-                    skel.push('$');
-                    skel.push_str(&idx.to_string());
-                    i = end;
-                    continue;
-                }
+
+            if arg_len == 0 {
+                return None;
             }
-        }
+            parse_sql_cached_rc(skel.as_str()).ok()
+        },
+    )?;
 
-        skel.push(b[i] as char);
-        i += 1;
-    }
-
-    if args.is_empty() {
-        None
-    } else {
-        Some((skel, args))
-    }
+    SimpleQueryExecutor::bind_statement_params(&skel_rc, &args_arr[..arg_len])
 }
 
-/// Thread-local bounded SQL AST cache (`<= 512` statements per worker thread) so
-/// repeated OLTP (`BEGIN`, `SELECT`, `UPDATE`, `INSERT`, `COMMIT`) and benchmark
-/// statements skip re-lexing and re-parsing.
-fn parse_sql_cached(
+/// Thread-local bounded `Rc<SqlStatement>` AST cache (`<= 512` statements per worker thread)
+/// eliminating redundant `SqlStatement::clone()` deep-clones on every cached OLTP/OLAP query!
+fn parse_sql_cached_rc(
     sql: &str,
-) -> Result<joule_db_query::sql::SqlStatement, joule_db_query::error::QueryError> {
+) -> Result<std::rc::Rc<joule_db_query::sql::SqlStatement>, joule_db_query::error::QueryError> {
     use joule_db_query::sql::{SqlParser, SqlStatement};
     use std::cell::RefCell;
+    use std::rc::Rc;
 
     thread_local! {
-        static AST_CACHE: RefCell<rustc_hash::FxHashMap<String, SqlStatement>> =
+        static AST_CACHE: RefCell<rustc_hash::FxHashMap<String, Rc<SqlStatement>>> =
             RefCell::new(rustc_hash::FxHashMap::default());
     }
 
-    if sql.len() <= 8192 {
-        if let Some(hit) = AST_CACHE.with(|c| c.borrow().get(sql).cloned()) {
-            return Ok(hit);
-        }
+    if sql.len() <= 8192
+        && let Some(hit) = AST_CACHE.with(|c| c.borrow().get(sql).cloned())
+    {
+        return Ok(hit);
     }
     let mut parser = SqlParser::new();
-    let parsed = parser.parse(sql)?;
+    let parsed = Rc::new(parser.parse(sql)?);
     if sql.len() <= 8192 {
         AST_CACHE.with(|c| {
             let mut map = c.borrow_mut();
             if map.len() >= 512 {
                 map.clear();
             }
-            map.insert(sql.to_string(), parsed.clone());
+            map.insert(sql.to_string(), Rc::clone(&parsed));
         });
     }
     Ok(parsed)
+}
+
+fn parse_sql_cached(
+    sql: &str,
+) -> Result<joule_db_query::sql::SqlStatement, joule_db_query::error::QueryError> {
+    parse_sql_cached_rc(sql).map(|rc| (*rc).clone())
 }
 
 /// Fallback `$1..$N` SQL text substitution for rare statements whose parameters sit
@@ -2249,9 +2289,18 @@ impl SimpleQueryExecutor {
         request: &QueryRequest,
         start: Instant,
     ) -> Result<QueryResponse, QueryErrorResponse> {
+        self.execute_inner_mode(request, start, false)
+    }
+
+    fn execute_inner_mode(
+        &self,
+        request: &QueryRequest,
+        start: Instant,
+        is_wire: bool,
+    ) -> Result<QueryResponse, QueryErrorResponse> {
         // A commit whose fsync failed is an error to the client, never an ack.
         crate::amorphic_adapter::take_commit_error();
-        let r = self.execute_inner_body(request, start);
+        let r = self.execute_inner_body(request, start, is_wire);
         match crate::amorphic_adapter::take_commit_error() {
             Some(e) => Err(QueryErrorResponse::execution_error(&e)),
             None => r,
@@ -2262,11 +2311,10 @@ impl SimpleQueryExecutor {
         &self,
         request: &QueryRequest,
         start: Instant,
+        is_wire: bool,
     ) -> Result<QueryResponse, QueryErrorResponse> {
-        // The SQL parser now handles EXPLAIN and EXPLAIN ANALYZE natively as
-        // SqlStatement::Explain { analyze, statement }.  The `request.explain` flag
-        // is a legacy API-level toggle that forces EXPLAIN mode for any statement.
-        let (sql, explain) = (request.sql.clone(), request.explain);
+        // Borrow `request.sql` directly (`0` heap clone on every query!)
+        let (sql, explain) = (request.sql.as_str(), request.explain);
 
         // Session / connection guardrail & active branch resolution
         let trimmed_raw = sql.trim().trim_end_matches(';').trim();
@@ -2425,8 +2473,9 @@ impl SimpleQueryExecutor {
                 }
             }
         }
-        let trimmed_upper = trimmed_raw.to_ascii_uppercase();
-        if trimmed_upper.starts_with("SET JOULEDB.")
+        if trimmed_raw
+            .get(..12)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB."))
             && let Some(sid) = request.session_id.as_deref()
             && let Some((lhs, rhs)) = sql.trim().trim_end_matches(';').split_once('=')
         {
@@ -2503,11 +2552,11 @@ impl SimpleQueryExecutor {
             .filter(|b| !b.eq_ignore_ascii_case("main") && !b.is_empty());
 
         // Unified `WorldCommit` DDL/DML (`FORK/USE/COMMIT/DIFF/MERGE/UNDO/ABORT WORLD` + `WORLD ...`)
-        if crate::world_commit::is_world_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
+        if crate::world_commit::is_world_sql(sql) {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
             } else {
-                substitute_sql_args_fallback(&sql, &request.args)
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
             };
             return crate::world_commit::execute_world_sql(
                 self,
@@ -2520,11 +2569,11 @@ impl SimpleQueryExecutor {
         }
 
         // Native CoW SQL Branching (`CREATE/USE/SHOW/DIFF/MERGE/DROP BRANCH`) & Durable Workflows (`WORKFLOW CHECKPOINT/RESUME`)
-        if crate::sql_branch_sandbox::is_branch_or_workflow_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
+        if crate::sql_branch_sandbox::is_branch_or_workflow_sql(sql) {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
             } else {
-                substitute_sql_args_fallback(&sql, &request.args)
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
             };
             return crate::sql_branch_sandbox::execute_branch_or_workflow_sql(
                 self,
@@ -2540,24 +2589,24 @@ impl SimpleQueryExecutor {
         self.branch_sandboxes.check_session_guardrails(
             request.session_id.as_deref(),
             resolved_branch.as_deref(),
-            &sql,
+            sql,
         )?;
         if let Some(ref bname) = resolved_branch
             && let Some(wrt) = self.world_runtime.get()
         {
-            wrt.check_sql_capability(bname, &sql)?;
+            wrt.check_sql_capability(bname, sql)?;
         }
 
         // Route query (including `LEDGER ...` SQL on child worlds!) to isolated Copy-on-Write branch sandbox when active,
         // except when querying top-level `sys_world_*` system catalog tables directly.
         if let Some(ref bname) = resolved_branch
-            && !sql.to_ascii_lowercase().contains("sys_world_")
-            && !sql.to_ascii_lowercase().contains("sys_morphic_")
-            && !sql.to_ascii_lowercase().contains("sys_distinction_")
+            && !crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sys_world_")
+            && !crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sys_morphic_")
+            && !crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sys_distinction_")
         {
             let branch_exec = self
                 .branch_sandboxes
-                .get_branch_executor_for_sql(bname, &sql)?;
+                .get_branch_executor_for_sql(bname, sql)?;
             let mut sub_req = request.clone();
             sub_req.branch_id = None;
             let res = branch_exec.execute(&sub_req);
@@ -2575,17 +2624,17 @@ impl SimpleQueryExecutor {
         // plus `SELECT ledger_transfer(...)` / `SELECT ledger_transfer_batch(...)` pgwire functions
         if let Some(fn_res) = crate::financial_ledger::try_execute_ledger_function_sql(
             &self.financial_ledger,
-            &sql,
+            sql,
             &request.args,
             start,
         ) {
             return fn_res;
         }
-        if crate::financial_ledger::is_ledger_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
+        if crate::financial_ledger::is_ledger_sql(sql) {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
             } else {
-                substitute_sql_args_fallback(&sql, &request.args)
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
             };
             return crate::financial_ledger::execute_ledger_sql(
                 &self.financial_ledger,
@@ -2595,11 +2644,11 @@ impl SimpleQueryExecutor {
         }
 
         // Native Kinetic Enterprise Ontology DDL, Action Execution & LSP Diagnostics (`CREATE ONTOLOGY OBJECT | CREATE KINETIC ACTION | EXECUTE ACTION | SHOW ONTOLOGY | DIAGNOSE SQL`)
-        if crate::kinetic_ontology::is_ontology_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
+        if crate::kinetic_ontology::is_ontology_sql(sql) {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
             } else {
-                substitute_sql_args_fallback(&sql, &request.args)
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
             };
             return crate::kinetic_ontology::execute_ontology_sql(
                 self,
@@ -2610,11 +2659,11 @@ impl SimpleQueryExecutor {
         }
 
         // Native Scholar × JouleDB Deformable Attractor & Price-per-Distinction SQL
-        if crate::scholar_morphic_routes::is_morphic_sql(&sql) {
-            let effective_sql = if request.args.is_empty() {
-                sql
+        if crate::scholar_morphic_routes::is_morphic_sql(sql) {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
             } else {
-                substitute_sql_args_fallback(&sql, &request.args)
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
             };
             return crate::scholar_morphic_routes::execute_morphic_sql(
                 &self.scholar_morphic,
@@ -2623,8 +2672,8 @@ impl SimpleQueryExecutor {
             );
         }
 
-        let parsed_row_lock = if sql.len() >= 11 && contains_for_row_lock_hint(&sql) {
-            parse_trailing_row_lock(&sql)
+        let parsed_row_lock = if sql.len() >= 11 && contains_for_row_lock_hint(sql) {
+            parse_trailing_row_lock(sql)
         } else {
             None
         };
@@ -2735,168 +2784,189 @@ impl SimpleQueryExecutor {
             }
         }
 
-        // Default: SQL parser (with per-thread AST cache + Simple-Query integer skeletonizer)
-        crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Parse);
+        // Default: SQL parser (with per-thread `Rc<SqlStatement>` AST cache + zero-alloc Simple-Query skeletonizer)
+        let track_stages = !is_wire || explain;
+        if track_stages {
+            crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Parse);
+        }
         let prebound_stmt = if request.args.is_empty() && is_plain_sql_lead {
-            try_extract_int_skeleton(&sql).and_then(|(skel, skel_args)| {
-                let skel_ast = parse_sql_cached(&skel).ok()?;
-                Self::bind_statement_params(&skel_ast, &skel_args)
-            })
+            try_bind_int_skeleton_cached(sql)
         } else {
             None
         };
-        let parsed_res = match prebound_stmt {
-            Some(bound) => Ok(bound),
-            None => parse_sql_cached(&sql),
-        };
-        match parsed_res {
-            Ok(parsed_stmt) => {
-                // Fast-path AST parameter binding (`$1..$N`) without SQL string formatting
-                let stmt = if !request.args.is_empty() {
-                    if let Some(bound) = Self::bind_statement_params(&parsed_stmt, &request.args) {
-                        bound
-                    } else {
-                        let sub_sql = substitute_sql_args_fallback(&sql, &request.args);
-                        parse_sql_cached(&sub_sql)
-                            .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?
+
+        let mut owned_stmt_slot: Option<SqlStatement> = prebound_stmt;
+        let rc_stmt_slot: Option<std::rc::Rc<SqlStatement>> = if owned_stmt_slot.is_none() {
+            match parse_sql_cached_rc(sql) {
+                Ok(rc) => Some(rc),
+                Err(e) => {
+                    if track_stages {
+                        crate::energy_executor::end_stage();
                     }
-                } else {
-                    parsed_stmt
-                };
-                // Handle EXPLAIN from both parser and text-prefix approaches
-                let (effective_stmt, explain_mode) = match &stmt {
-                    SqlStatement::Explain { analyze, statement } => {
-                        (statement.as_ref(), if *analyze { 2u8 } else { 1u8 })
-                    }
-                    _ if explain => (&stmt, 1u8),
-                    _ => (&stmt, 0u8),
-                };
-                if explain_mode == 1 {
-                    crate::energy_executor::end_stage();
-                    return self.explain_statement(effective_stmt, start);
+                    return Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1));
                 }
-                if explain_mode == 2 {
-                    crate::energy_executor::end_stage();
-                    return self.explain_analyze_statement(
-                        effective_stmt,
-                        &request.args,
-                        request.limit,
-                        start,
-                        request.session_id.as_deref(),
-                        request.query_timeout_ms,
-                    );
-                }
-                // On the Raft leader, propose write SQL through consensus before local execution.
-                // HRP Phase 2: Capture a MutationDelta from the AST for efficient follower apply.
-                crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Plan);
-                if let Some(raft_node) = self.raft_node.get() {
-                    if self
-                        .raft_is_leader
-                        .load(std::sync::atomic::Ordering::Relaxed)
-                        && self.is_write_statement(effective_stmt)
-                    {
-                        let command = self.capture_raft_command(effective_stmt, &sql);
-                        let node = raft_node.clone();
-                        // Use the stored tokio handle (works from std::thread::spawn contexts)
-                        let handle = self
-                            .tokio_handle
-                            .clone()
-                            .or_else(|| tokio::runtime::Handle::try_current().ok());
-                        let Some(handle) = handle else {
-                            return Err(QueryErrorResponse::execution_error(
-                                "Raft consensus unavailable: no tokio runtime",
-                            ));
-                        };
-                        // Spawn the async Raft proposal as a tokio task to avoid blocking
-                        // the runtime (which would deadlock the Raft heartbeat loop).
-                        let (tx, rx) = std::sync::mpsc::channel();
-                        handle.spawn(async move {
-                            let result = async {
-                                let log_index = node.propose(command).await?;
-                                // Wait for quorum commit
-                                let mut commit_rx = node.subscribe_commits();
-                                let deadline = tokio::time::Instant::now()
-                                    + tokio::time::Duration::from_secs(5);
-                                loop {
-                                    let committed = node.commit_index().await;
-                                    if committed >= log_index {
-                                        break;
-                                    }
-                                    tokio::select! {
-                                        _ = commit_rx.recv() => {}
-                                        _ = tokio::time::sleep_until(deadline) => {
-                                            return Err(crate::raft::RaftError::Timeout);
-                                        }
-                                    }
-                                }
-                                Ok::<(), crate::raft::RaftError>(())
-                            }
-                            .await;
-                            let _ = tx.send(result);
-                        });
-                        let result = rx
-                            .recv_timeout(std::time::Duration::from_secs(10))
-                            .unwrap_or(Err(crate::raft::RaftError::Timeout));
-                        match result {
-                            Ok(()) => {
-                                tracing::debug!("Raft: write committed by quorum");
-                            }
-                            Err(e) => {
-                                return Err(QueryErrorResponse::execution_error(&format!(
-                                    "Raft consensus failed: {}",
-                                    e
-                                )));
-                            }
-                        }
-                    }
-                }
-                crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Execute);
-                let mut result = self.execute_statement(
-                    effective_stmt,
-                    &request.args,
-                    request.limit,
-                    start,
-                    request.session_id.as_deref(),
-                    request.query_timeout_ms,
-                );
-                crate::energy_executor::end_stage();
-                if let (Some((lock_table, exclusive, wait_policy)), Ok(resp)) =
-                    (parsed_row_lock, &mut result)
-                {
-                    let pk_pos = resp
-                        .columns
-                        .iter()
-                        .position(|c| c.eq_ignore_ascii_case("id"))
-                        .unwrap_or(0);
-                    let mut kept_rows = Vec::with_capacity(resp.rows.len());
-                    for r in resp.rows.drain(..) {
-                        let key_str = r
-                            .get(pk_pos)
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| serde_json::to_string(&r).unwrap_or_default());
-                        if self.row_lock_manager.acquire_row(
-                            request.session_id.as_deref(),
-                            &lock_table,
-                            &key_str,
-                            exclusive,
-                            wait_policy,
-                        )? {
-                            kept_rows.push(r);
-                        }
-                    }
-                    resp.rows = kept_rows;
-                }
-                if let Ok(ref ok_resp) = result {
-                    self.branch_sandboxes.record_energy_uj(
-                        request.session_id.as_deref(),
-                        None,
-                        ok_resp.energy_joules,
-                    );
-                }
-                result
             }
-            Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
+        } else {
+            None
+        };
+
+        if !request.args.is_empty()
+            && let Some(ref rc_parsed) = rc_stmt_slot
+        {
+            if let Some(bound) = Self::bind_statement_params(rc_parsed, &request.args) {
+                owned_stmt_slot = Some(bound);
+            } else {
+                let sub_sql = substitute_sql_args_fallback(sql, &request.args);
+                let bound_fallback = parse_sql_cached(&sub_sql)
+                    .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?;
+                owned_stmt_slot = Some(bound_fallback);
+            }
         }
+
+        let Some(stmt_ref): Option<&SqlStatement> =
+            owned_stmt_slot.as_ref().or_else(|| rc_stmt_slot.as_deref())
+        else {
+            return Err(QueryErrorResponse::execution_error(
+                "missing parsed SQL AST",
+            ));
+        };
+
+        let (effective_stmt, explain_mode) = match stmt_ref {
+            SqlStatement::Explain { analyze, statement } => {
+                (statement.as_ref(), if *analyze { 2u8 } else { 1u8 })
+            }
+            _ if explain => (stmt_ref, 1u8),
+            _ => (stmt_ref, 0u8),
+        };
+        if explain_mode == 1 {
+            if track_stages {
+                crate::energy_executor::end_stage();
+            }
+            return self.explain_statement(effective_stmt, start);
+        }
+        if explain_mode == 2 {
+            if track_stages {
+                crate::energy_executor::end_stage();
+            }
+            return self.explain_analyze_statement(
+                effective_stmt,
+                &request.args,
+                request.limit,
+                start,
+                request.session_id.as_deref(),
+                request.query_timeout_ms,
+            );
+        }
+        // On the Raft leader, propose write SQL through consensus before local execution.
+        if track_stages {
+            crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Plan);
+        }
+        if let Some(raft_node) = self.raft_node.get()
+            && self
+                .raft_is_leader
+                .load(std::sync::atomic::Ordering::Relaxed)
+            && self.is_write_statement(effective_stmt)
+        {
+            let command = self.capture_raft_command(effective_stmt, sql);
+            let node = raft_node.clone();
+            let handle = self
+                .tokio_handle
+                .clone()
+                .or_else(|| tokio::runtime::Handle::try_current().ok());
+            let Some(handle) = handle else {
+                return Err(QueryErrorResponse::execution_error(
+                    "Raft consensus unavailable: no tokio runtime",
+                ));
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            handle.spawn(async move {
+                let result = async {
+                    let log_index = node.propose(command).await?;
+                    let mut commit_rx = node.subscribe_commits();
+                    let deadline =
+                        tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+                    loop {
+                        let committed = node.commit_index().await;
+                        if committed >= log_index {
+                            break;
+                        }
+                        tokio::select! {
+                            _ = commit_rx.recv() => {}
+                            _ = tokio::time::sleep_until(deadline) => {
+                                return Err(crate::raft::RaftError::Timeout);
+                            }
+                        }
+                    }
+                    Ok::<(), crate::raft::RaftError>(())
+                }
+                .await;
+                let _ = tx.send(result);
+            });
+            let result = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap_or(Err(crate::raft::RaftError::Timeout));
+            match result {
+                Ok(()) => {
+                    tracing::debug!("Raft: write committed by quorum");
+                }
+                Err(e) => {
+                    return Err(QueryErrorResponse::execution_error(&format!(
+                        "Raft consensus failed: {}",
+                        e
+                    )));
+                }
+            }
+        }
+        if track_stages {
+            crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Execute);
+        }
+        let mut result = self.execute_statement(
+            effective_stmt,
+            &request.args,
+            request.limit,
+            start,
+            request.session_id.as_deref(),
+            request.query_timeout_ms,
+        );
+        if track_stages {
+            crate::energy_executor::end_stage();
+        }
+        if let (Some((lock_table, exclusive, wait_policy)), Ok(resp)) =
+            (parsed_row_lock, &mut result)
+        {
+            let pk_pos = resp
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("id"))
+                .unwrap_or(0);
+            let mut kept_rows = Vec::with_capacity(resp.rows.len());
+            for r in resp.rows.drain(..) {
+                let key_str = r
+                    .get(pk_pos)
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| serde_json::to_string(&r).unwrap_or_default());
+                if self.row_lock_manager.acquire_row(
+                    request.session_id.as_deref(),
+                    &lock_table,
+                    &key_str,
+                    exclusive,
+                    wait_policy,
+                )? {
+                    kept_rows.push(r);
+                }
+            }
+            resp.rows = kept_rows;
+        }
+        if let Ok(ref ok_resp) = result
+            && ok_resp.energy_joules.is_some()
+        {
+            self.branch_sandboxes.record_energy_uj(
+                request.session_id.as_deref(),
+                None,
+                ok_resp.energy_joules,
+            );
+        }
+        result
     }
 
     /// EXPLAIN a parsed statement: return the query plan as rows instead of executing.

@@ -956,13 +956,18 @@ where
                         }
                     }
                     stats.queries_executed.fetch_add(1, Ordering::Relaxed);
+                    let mut cmd_tag_lead = [0u8; 32];
+                    let raw_trim = raw_sql.trim_start().as_bytes();
+                    let clen = raw_trim.len().min(cmd_tag_lead.len());
+                    cmd_tag_lead[..clen].copy_from_slice(&raw_trim[..clen]);
+                    let cmd_tag_hint = std::str::from_utf8(&cmd_tag_lead[..clen]).unwrap_or("");
                     let res = match cached {
                         Some(r) => r,
                         None if portal_params.is_empty() => {
                             run_statement_async(&raw_sql, &executor, &mut conn_state, timeout).await
                         }
-                        None => run_statement_with_args_owned(
-                            &raw_sql,
+                        None => run_statement_owned_sql_and_args(
+                            raw_sql,
                             portal_params,
                             &executor,
                             &mut conn_state,
@@ -973,7 +978,7 @@ where
                         discard_until_sync = true;
                     }
                     write_statement_result(
-                        &raw_sql,
+                        cmd_tag_hint,
                         res,
                         &mut writer,
                         stats,
@@ -1685,31 +1690,98 @@ fn run_statement_with_args_owned(
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
 ) -> Result<QueryResponse, QueryErrorResponse> {
-    let t = std::time::Instant::now();
+    let t = crate::query::lat_trace().then(std::time::Instant::now);
     // Skip `tokio::task::block_in_place` scheduler migration on sub-5µs pure-RAM OLTP statements!
     let r = if !is_sub10us_oltp_ram_stmt(sql, conn_state.in_explicit_transaction)
         && tokio::runtime::Handle::try_current()
             .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
     {
         tokio::task::block_in_place(|| {
-            run_statement_inner(sql, args, executor, conn_state, query_timeout_ms)
+            run_statement_inner(sql, None, args, executor, conn_state, query_timeout_ms)
         })
     } else {
-        run_statement_inner(sql, args, executor, conn_state, query_timeout_ms)
+        run_statement_inner(sql, None, args, executor, conn_state, query_timeout_ms)
     };
-    if crate::query::lat_trace() {
-        eprintln!("lat pgwire run_statement={:?}", t.elapsed());
+    if let Some(t0) = t {
+        eprintln!("lat pgwire run_statement={:?}", t0.elapsed());
     }
     r
 }
 
-fn run_statement_inner(
-    sql: &str,
+fn run_statement_owned_sql_and_args(
+    sql: String,
     args: Vec<serde_json::Value>,
     executor: &Arc<dyn QueryExecutor>,
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
 ) -> Result<QueryResponse, QueryErrorResponse> {
+    let t = crate::query::lat_trace().then(std::time::Instant::now);
+    let r = if !is_sub10us_oltp_ram_stmt(&sql, conn_state.in_explicit_transaction)
+        && tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+    {
+        tokio::task::block_in_place(|| {
+            let mut opt_owned = Some(sql);
+            let s_ref = opt_owned.as_deref().unwrap_or("");
+            // Borrow snapshot only when needed; pass owned String straight into QueryRequest!
+            let s_copy_needed = s_ref.len();
+            let _ = s_copy_needed;
+            let owned = opt_owned.take().unwrap_or_default();
+            run_statement_inner_owned(owned, args, executor, conn_state, query_timeout_ms)
+        })
+    } else {
+        run_statement_inner_owned(sql, args, executor, conn_state, query_timeout_ms)
+    };
+    if let Some(t0) = t {
+        eprintln!("lat pgwire run_statement={:?}", t0.elapsed());
+    }
+    r
+}
+
+fn run_statement_inner_owned(
+    owned_sql: String,
+    args: Vec<serde_json::Value>,
+    executor: &Arc<dyn QueryExecutor>,
+    conn_state: &mut ConnectionState,
+    query_timeout_ms: Option<u64>,
+) -> Result<QueryResponse, QueryErrorResponse> {
+    if contains_ascii_ci(owned_sql.as_bytes(), b"pg_catalog.") {
+        return run_statement_inner(
+            &owned_sql,
+            None,
+            args,
+            executor,
+            conn_state,
+            query_timeout_ms,
+        );
+    }
+    // Pass temporary slice view for header checks while moving `owned_sql` into `QueryRequest` with 0 clone!
+    // Safety-free: we only need a short copy of the 24-byte prefix for post-exec status update!
+    let mut lead_buf = [0u8; 24];
+    let trimmed = owned_sql.trim_start().as_bytes();
+    let copy_len = trimmed.len().min(lead_buf.len());
+    lead_buf[..copy_len].copy_from_slice(&trimmed[..copy_len]);
+    let lead_str = std::str::from_utf8(&lead_buf[..copy_len]).unwrap_or("");
+    let res = run_statement_inner(
+        lead_str,
+        Some(owned_sql),
+        args,
+        executor,
+        conn_state,
+        query_timeout_ms,
+    );
+    res
+}
+
+fn run_statement_inner(
+    sql_hint: &str,
+    preowned_clean_sql: Option<String>,
+    args: Vec<serde_json::Value>,
+    executor: &Arc<dyn QueryExecutor>,
+    conn_state: &mut ConnectionState,
+    query_timeout_ms: Option<u64>,
+) -> Result<QueryResponse, QueryErrorResponse> {
+    let sql = preowned_clean_sql.as_deref().unwrap_or(sql_hint);
     if args.is_empty()
         && let Some(r) = show_setting(sql)
     {
@@ -1793,8 +1865,27 @@ fn run_statement_inner(
         .session_id
         .clone()
         .or_else(|| has_jouledb_guc.then(|| conn_state.conn_guard_key.clone()));
+    if sql
+        .trim_start()
+        .get(..12)
+        .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB."))
+    {
+        conn_state.has_custom_guardrails = true;
+    }
+    let tx_end = is_tx_end(sql);
+    let tx_begin = is_tx_begin(sql);
+    let mut tx_lead_buf = [0u8; 24];
+    let t_bytes = sql.trim_start().as_bytes();
+    let t_len = t_bytes.len().min(tx_lead_buf.len());
+    tx_lead_buf[..t_len].copy_from_slice(&t_bytes[..t_len]);
+    let tx_lead_str = std::str::from_utf8(&tx_lead_buf[..t_len]).unwrap_or("");
+
+    let req_sql = match preowned_clean_sql {
+        Some(owned) => owned,
+        None => strip_pg_catalog(sql),
+    };
     let request = QueryRequest {
-        sql: strip_pg_catalog(sql),
+        sql: req_sql,
         params: HashMap::new(),
         args,
         explain: false,
@@ -1804,13 +1895,6 @@ fn run_statement_inner(
         branch_id: conn_state.active_branch.clone(),
         tenant_id: None,
     };
-    if sql
-        .trim_start()
-        .get(..12)
-        .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB."))
-    {
-        conn_state.has_custom_guardrails = true;
-    }
     let result = if has_jouledb_guc {
         executor.execute(&request)
     } else {
@@ -1827,13 +1911,13 @@ fn run_statement_inner(
             Some(bname.clone())
         };
     }
-    if is_tx_end(sql) {
+    if tx_end {
         // COMMIT/ROLLBACK end the session whether or not they succeeded.
         conn_state.session_id = None;
     }
     if let Ok(response) = &result {
-        conn_state.update_transaction_status(sql);
-        if is_tx_begin(sql) && response.session_id.is_some() {
+        conn_state.update_transaction_status(tx_lead_str);
+        if tx_begin && response.session_id.is_some() {
             conn_state.session_id = response.session_id.clone();
         }
     }
@@ -1993,9 +2077,11 @@ fn show_setting(sql: &str) -> Option<QueryResponse> {
 /// up extension types by name with `'name'::regtype`. JouleDB has no extension
 /// types, so it answers with zero rows, which psycopg reads as "not installed".
 fn type_info_lookup(sql: &str) -> Option<QueryResponse> {
-    let l = sql.to_ascii_lowercase();
-    if !(l.contains("from pg_type")
-        && (l.contains("::regtype") || l.contains("to_regtype") || l.contains("pg_range")))
+    let b = sql.as_bytes();
+    if !(contains_ascii_ci(b, b"from pg_type")
+        && (contains_ascii_ci(b, b"::regtype")
+            || contains_ascii_ci(b, b"to_regtype")
+            || contains_ascii_ci(b, b"pg_range")))
     {
         return None;
     }

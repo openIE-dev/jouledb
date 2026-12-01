@@ -101,6 +101,7 @@ pub mod workflow;
 
 // Amorphic modules
 pub mod amorphic_adapter;
+pub mod binary_media_cas;
 pub mod certification_routes;
 pub mod distributed_jepsen_consensus;
 pub mod ducklake;

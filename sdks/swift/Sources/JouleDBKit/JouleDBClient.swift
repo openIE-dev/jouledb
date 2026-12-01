@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.31.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.32.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.31.0"
+    public static let version = "0.32.0"
     private let baseURL: URL
     private let token: String?
 
@@ -112,6 +112,16 @@ public actor JouleDBClient {
 
     public func forkPartitionCopyOnRead(srcPartition: String, dstPartition: String) async throws -> [String: Any] {
         try await postJSON(path: "/api/v1/worlds/partitions/fork", body: ["src_partition": srcPartition, "dst_partition": dstPartition])
+    }
+
+    public func indexWorldMedia(world: String = "main", pathPrefix: String = "/", audioWindowMs: UInt64 = 1000) async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        return try await postJSON(path: "/api/v1/worlds/\(w)/media/index", body: ["path_prefix": pathPrefix, "audio_window_ms": audioWindowMs, "ingest_morphic": true])
+    }
+
+    public func listWorldMediaSpans(world: String = "main") async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        return try await getJSON(path: "/api/v1/worlds/\(w)/media/spans")
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

@@ -27,7 +27,10 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use smallvec::SmallVec;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 /// `10,240`-bit (`160 × 64`) Kanerva Hyperdimensional Hologram (`XNOR + POPCNT` native).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +39,23 @@ pub struct SemanticHologram10K {
 }
 
 const HOLO_WORDS: usize = 160; // 10,240 bits
+const SYMBOL_CACHE_SLOTS: usize = 1024;
+const SYMBOL_CACHE_MASK: usize = SYMBOL_CACHE_SLOTS - 1;
+
+thread_local! {
+    static TLS_SYMBOL_HV_CACHE: RefCell<Vec<Option<(Box<str>, Rc<[u64; HOLO_WORDS]>)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn symbol_slot_hash(symbol: &str) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in symbol.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 32)) as usize) & SYMBOL_CACHE_MASK
+}
 
 impl Default for SemanticHologram10K {
     fn default() -> Self {
@@ -46,23 +66,58 @@ impl Default for SemanticHologram10K {
 }
 
 impl SemanticHologram10K {
-    /// Deterministic SplitMix64 hypervector seeded by a canonical semantic symbol.
-    pub fn from_symbol(symbol: &str) -> Self {
+    /// Deterministic SplitMix64 `160 × u64` stack array seeded by a canonical semantic symbol.
+    #[inline]
+    pub fn from_symbol_array(symbol: &str) -> [u64; HOLO_WORDS] {
         let mut h = 0x9E37_79B9_7F4A_7C15u64;
         for &b in symbol.as_bytes() {
             h ^= b as u64;
             h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
             h ^= h >> 31;
         }
-        let mut words = Vec::with_capacity(HOLO_WORDS);
-        for i in 0..HOLO_WORDS {
+        let mut words = [0u64; HOLO_WORDS];
+        for (i, slot) in words.iter_mut().enumerate() {
             h = h.wrapping_add(0x9E37_79B9_7F4A_7C15u64.wrapping_mul((i as u64) + 1));
             let mut z = h;
             z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            words.push(z ^ (z >> 31));
+            *slot = z ^ (z >> 31);
         }
-        Self { words }
+        words
+    }
+
+    /// Thread-local zero-contention cached hypervector reference (`Rc<[u64; 160]>`).
+    /// Eliminates repeated `160`-word SplitMix64 generation and `1,280`-byte `Vec<u64>` heap churn
+    /// on recurring tokens, n-grams, and temporal/modality buckets while guaranteeing exact string identity.
+    pub fn from_symbol_rc(symbol: &str) -> Rc<[u64; HOLO_WORDS]> {
+        let slot_idx = symbol_slot_hash(symbol);
+        TLS_SYMBOL_HV_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            if cache.is_empty() {
+                cache.resize_with(SYMBOL_CACHE_SLOTS, || None);
+            }
+            if let Some((ref cached_sym, ref rc_words)) = cache[slot_idx]
+                && cached_sym.as_ref() == symbol
+            {
+                return Rc::clone(rc_words);
+            }
+            let rc_words = Rc::new(Self::from_symbol_array(symbol));
+            cache[slot_idx] = Some((symbol.into(), Rc::clone(&rc_words)));
+            rc_words
+        })
+    }
+
+    /// Cached `SemanticHologram10K` backed by the thread-local direct-mapped symbol cache.
+    pub fn from_symbol_cached(symbol: &str) -> Self {
+        let rc = Self::from_symbol_rc(symbol);
+        Self {
+            words: rc.as_slice().to_vec(),
+        }
+    }
+
+    /// Deterministic SplitMix64 hypervector seeded by a canonical semantic symbol.
+    pub fn from_symbol(symbol: &str) -> Self {
+        Self::from_symbol_cached(symbol)
     }
 
     /// Invertible VSA Binding ($\text{role} \otimes \text{filler}$) via bitwise XOR.
@@ -76,16 +131,20 @@ impl SemanticHologram10K {
         Self { words }
     }
 
-    /// Majority-vote VSA Superposition ($\bigoplus_i h_i$) across multiple bound role-filler pairs.
-    pub fn bundle(items: &[Self]) -> Self {
-        match items.len() {
+    /// Majority-vote VSA Superposition ($\bigoplus_i h_i$) over raw `160`-word slices using a
+    /// **100% bit-exact Vertical Bit-Sliced Ripple-Carry Counter** (`0` inner per-bit loops).
+    pub fn bundle_slices(slices: &[&[u64]]) -> Self {
+        let n = slices.len();
+        match n {
             0 => Self {
                 words: vec![0u64; HOLO_WORDS],
             },
-            1 => items[0].clone(),
+            1 => Self {
+                words: slices[0].to_vec(),
+            },
             2 => {
-                let a = &items[0].words;
-                let b = &items[1].words;
+                let a = slices[0];
+                let b = slices[1];
                 let mut words = Vec::with_capacity(HOLO_WORDS);
                 for w_idx in 0..HOLO_WORDS {
                     let aw = a[w_idx];
@@ -98,9 +157,9 @@ impl SemanticHologram10K {
                 Self { words }
             }
             3 => {
-                let a = &items[0].words;
-                let b = &items[1].words;
-                let c = &items[2].words;
+                let a = slices[0];
+                let b = slices[1];
+                let c = slices[2];
                 let mut words = Vec::with_capacity(HOLO_WORDS);
                 for w_idx in 0..HOLO_WORDS {
                     let (aw, bw, cw) = (a[w_idx], b[w_idx], c[w_idx]);
@@ -108,23 +167,68 @@ impl SemanticHologram10K {
                 }
                 Self { words }
             }
+            _ if n <= 65_535 => {
+                let num_planes = (usize::BITS - n.leading_zeros()) as usize;
+                let half = n >> 1;
+                let is_odd = (n & 1) == 1;
+                let first_words = slices[0];
+                let mut words = vec![0u64; HOLO_WORDS];
+
+                for (w_idx, out_slot) in words.iter_mut().enumerate() {
+                    let mut planes = [0u64; 16];
+                    for s in slices {
+                        let mut carry = s[w_idx];
+                        for plane in &mut planes[..num_planes] {
+                            let next = *plane & carry;
+                            *plane ^= carry;
+                            carry = next;
+                            if carry == 0 {
+                                break;
+                            }
+                        }
+                    }
+
+                    // Branchless MSB-to-LSB vertical bitplane comparison against `half = n / 2`
+                    // across all 64 bit lanes simultaneously:
+                    let mut eq_mask: u64 = !0u64;
+                    let mut gt_mask: u64 = 0u64;
+                    for k in (0..num_planes).rev() {
+                        let p = planes[k];
+                        if ((half >> k) & 1) == 1 {
+                            eq_mask &= p;
+                        } else {
+                            gt_mask |= eq_mask & p;
+                            eq_mask &= !p;
+                        }
+                    }
+
+                    *out_slot = if is_odd {
+                        gt_mask
+                    } else {
+                        let tie = first_words[w_idx]
+                            .rotate_left(17)
+                            .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        gt_mask | (eq_mask & tie)
+                    };
+                }
+                Self { words }
+            }
             _ => {
                 let mut words = vec![0u64; HOLO_WORDS];
-                let first_words = &items[0].words;
-                for w_idx in 0..HOLO_WORDS {
-                    let mut counts = [0i16; 64];
-                    for hv in items {
-                        let w = hv.words[w_idx];
-                        for b in 0..64 {
-                            counts[b] += if ((w >> b) & 1) == 1 { 1 } else { -1 };
+                let first_words = slices[0];
+                for (w_idx, out_slot) in words.iter_mut().enumerate() {
+                    let mut counts = [0i32; 64];
+                    for s in slices {
+                        let w = s[w_idx];
+                        for (b, cnt) in counts.iter_mut().enumerate() {
+                            *cnt += if ((w >> b) & 1) == 1 { 1 } else { -1 };
                         }
                     }
                     let tie = first_words[w_idx]
                         .rotate_left(17)
                         .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
                     let mut w_out = 0u64;
-                    for b in 0..64 {
-                        let c = counts[b];
+                    for (b, &c) in counts.iter().enumerate() {
                         let bit = if c > 0 {
                             1u64
                         } else if c < 0 {
@@ -134,11 +238,20 @@ impl SemanticHologram10K {
                         };
                         w_out |= bit << b;
                     }
-                    words[w_idx] = w_out;
+                    *out_slot = w_out;
                 }
                 Self { words }
             }
         }
+    }
+
+    /// Majority-vote VSA Superposition ($\bigoplus_i h_i$) across multiple bound role-filler pairs.
+    pub fn bundle(items: &[Self]) -> Self {
+        if items.len() == 1 {
+            return items[0].clone();
+        }
+        let refs: SmallVec<[&[u64]; 64]> = items.iter().map(|it| it.words.as_slice()).collect();
+        Self::bundle_slices(&refs)
     }
 
     /// Normalized Hamming similarity in `[0.0, 1.0]` (`0.5` = orthogonal random, `1.0` = identical).
@@ -1274,5 +1387,102 @@ mod tests {
             rec.cross_silo_same_entity_resonance > rec.cross_silo_unrelated_entity_resonance + 0.15
         );
         assert!(rec.rigid_ddl_dropped_atom_ratio > 0.50);
+    }
+
+    fn reference_scalar_bundle(items: &[SemanticHologram10K]) -> SemanticHologram10K {
+        match items.len() {
+            0 => SemanticHologram10K {
+                words: vec![0u64; HOLO_WORDS],
+            },
+            1 => items[0].clone(),
+            2 => {
+                let mut words = Vec::with_capacity(HOLO_WORDS);
+                for w_idx in 0..HOLO_WORDS {
+                    let aw = items[0].words[w_idx];
+                    let bw = items[1].words[w_idx];
+                    let tie = aw
+                        .rotate_left(17)
+                        .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    words.push((aw & bw) | ((aw ^ bw) & tie));
+                }
+                SemanticHologram10K { words }
+            }
+            3 => {
+                let mut words = Vec::with_capacity(HOLO_WORDS);
+                for w_idx in 0..HOLO_WORDS {
+                    let (aw, bw, cw) = (
+                        items[0].words[w_idx],
+                        items[1].words[w_idx],
+                        items[2].words[w_idx],
+                    );
+                    words.push((aw & bw) | (bw & cw) | (aw & cw));
+                }
+                SemanticHologram10K { words }
+            }
+            _ => {
+                let mut words = vec![0u64; HOLO_WORDS];
+                let first_words = &items[0].words;
+                for w_idx in 0..HOLO_WORDS {
+                    let mut counts = [0i16; 64];
+                    for hv in items {
+                        let w = hv.words[w_idx];
+                        for b in 0..64 {
+                            counts[b] += if ((w >> b) & 1) == 1 { 1 } else { -1 };
+                        }
+                    }
+                    let tie = first_words[w_idx]
+                        .rotate_left(17)
+                        .wrapping_add((w_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                    let mut w_out = 0u64;
+                    for b in 0..64 {
+                        let c = counts[b];
+                        let bit = if c > 0 {
+                            1u64
+                        } else if c < 0 {
+                            0u64
+                        } else {
+                            (tie >> b) & 1
+                        };
+                        w_out |= bit << b;
+                    }
+                    words[w_idx] = w_out;
+                }
+                SemanticHologram10K { words }
+            }
+        }
+    }
+
+    #[test]
+    fn test_vertical_bitsliced_bundle_is_100_percent_bit_identical_to_scalar() {
+        let pool: Vec<SemanticHologram10K> = (0..145)
+            .map(|i| SemanticHologram10K::from_symbol(&format!("sym_probe_{i}")))
+            .collect();
+        for n in 0..=145 {
+            let fast = SemanticHologram10K::bundle(&pool[..n]);
+            let exact_ref = reference_scalar_bundle(&pool[..n]);
+            assert_eq!(
+                fast.words, exact_ref.words,
+                "bit-sliced bundle diverged from scalar reference at n={n}"
+            );
+        }
+        // Also test pathological all-zeros, all-ones, and exact 50/50 alternating ties
+        let zeros = SemanticHologram10K {
+            words: vec![0u64; HOLO_WORDS],
+        };
+        let ones = SemanticHologram10K {
+            words: vec![!0u64; HOLO_WORDS],
+        };
+        let ties = vec![
+            zeros.clone(),
+            ones.clone(),
+            zeros.clone(),
+            ones.clone(),
+            zeros,
+            ones,
+        ];
+        assert_eq!(
+            SemanticHologram10K::bundle(&ties).words,
+            reference_scalar_bundle(&ties).words
+        );
     }
 }

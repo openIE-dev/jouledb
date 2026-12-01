@@ -2870,7 +2870,8 @@ impl BuiltBranch {
         let mut proved_duplicate = false;
         if n > 0
             && (0..=128_000_000).contains(&span)
-            && (span as usize) <= n.saturating_mul(6).max(4096)
+            && ((span as usize) <= n.saturating_mul(16).max(65_536)
+                || (n >= 250_000 && (span as usize) <= 64_000_000))
         {
             let mut slots = vec![u32::MAX; (span as usize) + 1];
             let mut all_unique = true;
@@ -7872,6 +7873,203 @@ fn try_compile_join_flat_aggs<'a>(
     })
 }
 
+enum FastSegProbeKey<'a> {
+    Key1(&'a Ints, &'a [bool]),
+    Key2(&'a Ints, &'a [bool], &'a Ints, &'a [bool]),
+}
+
+enum FastBranchResidual<'a> {
+    BranchIntEq {
+        b1: usize,
+        ints1: &'a Ints,
+        nulls1: &'a [bool],
+        b2: usize,
+        ints2: &'a Ints,
+        nulls2: &'a [bool],
+    },
+    BranchTextPairOr {
+        b1: usize,
+        codes1: &'a [u32],
+        b2: usize,
+        codes2: &'a [u32],
+        pair_a: Option<(u32, u32)>,
+        pair_b: Option<(u32, u32)>,
+    },
+}
+
+fn try_compile_fast_branch_residuals<'a>(
+    residuals: &[JoinExpr],
+    slot_srcs: &[SlotSource],
+    branches: &'a [BuiltBranch],
+) -> Option<Vec<FastBranchResidual<'a>>> {
+    fn match_slot_str_eq(e: &JoinExpr) -> Option<(usize, &str)> {
+        match e {
+            JoinExpr::Cmp(l, Operator::Eq, r) => match (l.as_ref(), r.as_ref()) {
+                (JoinExpr::Slot(s), JoinExpr::LitStr(lit))
+                | (JoinExpr::LitStr(lit), JoinExpr::Slot(s)) => Some((*s, lit.as_str())),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    let mut out = Vec::with_capacity(residuals.len());
+    for r in residuals {
+        match r {
+            JoinExpr::Cmp(lhs, Operator::Eq, rhs) => {
+                let (JoinExpr::Slot(s1), JoinExpr::Slot(s2)) = (lhs.as_ref(), rhs.as_ref()) else {
+                    return None;
+                };
+                let (SlotSource::Branch(b1, c1), SlotSource::Branch(b2, c2)) =
+                    (*slot_srcs.get(*s1)?, *slot_srcs.get(*s2)?)
+                else {
+                    return None;
+                };
+                let Col::Int(ref ints1, ref nulls1) = branches.get(b1)?.cols.get(c1)?.data else {
+                    return None;
+                };
+                let Col::Int(ref ints2, ref nulls2) = branches.get(b2)?.cols.get(c2)?.data else {
+                    return None;
+                };
+                out.push(FastBranchResidual::BranchIntEq {
+                    b1,
+                    ints1,
+                    nulls1: nulls1.as_slice(),
+                    b2,
+                    ints2,
+                    nulls2: nulls2.as_slice(),
+                });
+            }
+            JoinExpr::Or(left_or, right_or) => {
+                let (JoinExpr::And(la1, la2), JoinExpr::And(ra1, ra2)) =
+                    (left_or.as_ref(), right_or.as_ref())
+                else {
+                    return None;
+                };
+                let ((ls1, lstr1), (ls2, lstr2)) =
+                    (match_slot_str_eq(la1)?, match_slot_str_eq(la2)?);
+                let ((rs1, rstr1), (rs2, rstr2)) =
+                    (match_slot_str_eq(ra1)?, match_slot_str_eq(ra2)?);
+                let (r_for_s1, r_for_s2) = if rs1 == ls1 && rs2 == ls2 {
+                    (rstr1, rstr2)
+                } else if rs1 == ls2 && rs2 == ls1 {
+                    (rstr2, rstr1)
+                } else {
+                    return None;
+                };
+                let (SlotSource::Branch(b1, c1), SlotSource::Branch(b2, c2)) =
+                    (*slot_srcs.get(ls1)?, *slot_srcs.get(ls2)?)
+                else {
+                    return None;
+                };
+                let Col::Text(ref codes1, ref dict1) = branches.get(b1)?.cols.get(c1)?.data else {
+                    return None;
+                };
+                let Col::Text(ref codes2, ref dict2) = branches.get(b2)?.cols.get(c2)?.data else {
+                    return None;
+                };
+                let find_code = |dict: &[Arc<str>], target: &str| -> Option<u32> {
+                    dict.iter()
+                        .position(|d| d.as_ref() == target)
+                        .map(|p| p as u32)
+                };
+                let pair_a = match (find_code(dict1, lstr1), find_code(dict2, lstr2)) {
+                    (Some(ca), Some(cb)) => Some((ca, cb)),
+                    _ => None,
+                };
+                let pair_b = match (find_code(dict1, r_for_s1), find_code(dict2, r_for_s2)) {
+                    (Some(ca), Some(cb)) => Some((ca, cb)),
+                    _ => None,
+                };
+                out.push(FastBranchResidual::BranchTextPairOr {
+                    b1,
+                    codes1: codes1.as_slice(),
+                    b2,
+                    codes2: codes2.as_slice(),
+                    pair_a,
+                    pair_b,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[inline(always)]
+fn eval_fast_branch_residuals(checks: &[FastBranchResidual<'_>], chosen_b: &[usize]) -> bool {
+    for chk in checks {
+        match *chk {
+            FastBranchResidual::BranchIntEq {
+                b1,
+                ints1,
+                nulls1,
+                b2,
+                ints2,
+                nulls2,
+            } => {
+                let r1 = chosen_b[b1];
+                let r2 = chosen_b[b2];
+                if nl(nulls1, r1) || nl(nulls2, r2) || ints1.at(r1) != ints2.at(r2) {
+                    return false;
+                }
+            }
+            FastBranchResidual::BranchTextPairOr {
+                b1,
+                codes1,
+                b2,
+                codes2,
+                pair_a,
+                pair_b,
+            } => {
+                let c1 = codes1[chosen_b[b1]];
+                let c2 = codes2[chosen_b[b2]];
+                if c1 == NULL_TEXT_CODE || c2 == NULL_TEXT_CODE {
+                    return false;
+                }
+                let ok_a = pair_a.is_some_and(|(a1, a2)| c1 == a1 && c2 == a2);
+                let ok_b = pair_b.is_some_and(|(a1, a2)| c1 == a1 && c2 == a2);
+                if !ok_a && !ok_b {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn probe_unique_branches_preunwrapped(
+    probe_row: usize,
+    fast_keys: &[FastSegProbeKey<'_>],
+    branches: &[BuiltBranch],
+    chosen_b: &mut [usize],
+) -> bool {
+    for (bi, (fk, b)) in fast_keys.iter().zip(branches.iter()).enumerate() {
+        match *fk {
+            FastSegProbeKey::Key1(ints, nulls) => {
+                if nl(nulls, probe_row) {
+                    return false;
+                }
+                let Some(b_row) = b.probe_single_1(ints.at(probe_row)) else {
+                    return false;
+                };
+                chosen_b[bi] = b_row as usize;
+            }
+            FastSegProbeKey::Key2(i1, n1, i2, n2) => {
+                if nl(n1, probe_row) || nl(n2, probe_row) {
+                    return false;
+                }
+                let Some(b_row) = b.probe_single_2(i1.at(probe_row), i2.at(probe_row)) else {
+                    return false;
+                };
+                chosen_b[bi] = b_row as usize;
+            }
+        }
+    }
+    true
+}
+
 /// Non-recursive flat dimension probe when every Snowflake branch is `1:1`/`N:1` unique (`Q05`, `Q07`, `Q08`, `Q09`, `Q12`, `Q21`).
 #[inline(always)]
 fn probe_unique_branches_flat(
@@ -8078,7 +8276,7 @@ fn build_snowflake_branch(
         let mut out_builders: Option<(Vec<(usize, String)>, Vec<ColBuilder>)> = None;
 
         let n_segs = rels[node].rel.num_segments();
-        const PAR_BATCH_SEGS: usize = 16;
+        const PAR_BATCH_SEGS: usize = 32;
         for seg_base in (0..n_segs).step_by(PAR_BATCH_SEGS) {
             let seg_end = (seg_base + PAR_BATCH_SEGS).min(n_segs);
             let loaded_batch: Vec<Option<(SegData<'_>, Vec<u32>)>> = (seg_base..seg_end)
@@ -8721,22 +8919,35 @@ fn exec_bushy_plan(
                     negated: false,
                 });
             }
-            if !forwarded_same_col && local_filters[root_ri].is_empty() {
-                let probe_is_selective = local_filters[probe_ri].iter().any(|lf| match lf {
-                    LocalFilter::KeyIn {
-                        set,
-                        negated: false,
-                        ..
-                    } => set.estimated_len().saturating_mul(32) <= probe_total.max(1),
-                    _ => false,
-                });
-                if probe_is_selective
+            if !forwarded_same_col
+                && local_filters[root_ri].is_empty()
+                && !local_filters[probe_ri].is_empty()
+                && rels[probe_ri].rel.num_segments() > 0
+            {
+                // Sample segment `0` (`< 0.4 ms`) to measure actual row selectivity on `probe_ri`!
+                // Pushing distinct FK keys from a `60M`-row probe table into a `15M`-row `orders`
+                // branch is a massive win when `probe_ri` selectivity is `<= 2.5%` (`Q12`: `0.5%` ->
+                // `15M -> 305k` `orders` rows!), while avoiding a wasted `60M`-row pre-scan when
+                // selectivity is `>= 5%` (`Q09`: `5.4%` hits `100%` of `orders` segments anyway).
+                let probe_is_highly_selective =
+                    match rels[probe_ri]
+                        .rel
+                        .load_filtered_segment(0, &[], &local_filters[probe_ri])
+                    {
+                        Some(Some((seg0, sel0))) => {
+                            let s0_rows = seg0.tc().len.max(1);
+                            sel0.len().saturating_mul(40) <= s0_rows
+                        }
+                        Some(None) => true,
+                        None => false,
+                    };
+                if probe_is_highly_selective
                     && let Some(fk_set) = scan_distinct_int_keys(
                         &rels[probe_ri].rel,
                         &attach[0].0,
                         &local_filters[probe_ri],
                     )
-                    && fk_set.estimated_len().saturating_mul(2) <= root_total
+                    && fk_set.estimated_len().saturating_mul(6) <= root_total
                 {
                     local_filters[root_ri].push(LocalFilter::KeyIn {
                         col: attach[0].1.clone(),
@@ -10658,13 +10869,35 @@ fn exec_bushy_plan(
                             agg_only_slots_vec.sort_unstable();
                         }
 
+                        let fast_branch_residuals = if !compiled_residuals.is_empty() {
+                            try_compile_fast_branch_residuals(
+                                &compiled_residuals,
+                                &slot_srcs,
+                                &branches,
+                            )
+                        } else {
+                            Some(Vec::new())
+                        };
+
                         let any_flat_err = std::sync::atomic::AtomicBool::new(false);
                         type FlatWorkerPart = (Vec<[CompactNumAgg; 4]>, Vec<bool>);
                         let probe_seg_indices: Vec<usize> = (0..n_probe_segs).collect();
+                        let max_flat_w = if total_buckets <= 2048 {
+                            32
+                        } else if total_buckets <= 16_384 {
+                            16
+                        } else {
+                            8
+                        };
                         let n_flat_workers = rayon::current_num_threads()
-                            .clamp(1, 8)
+                            .clamp(1, max_flat_w)
                             .min(n_probe_segs.max(1));
-                        let flat_chunk_len = n_probe_segs.div_ceil(n_flat_workers).max(1);
+                        let target_morsels = if total_buckets <= 1024 {
+                            (n_flat_workers * 2).min(n_probe_segs.max(1))
+                        } else {
+                            n_flat_workers
+                        };
+                        let flat_chunk_len = n_probe_segs.div_ceil(target_morsels.max(1)).max(1);
                         let flat_parts: Vec<FlatWorkerPart> = probe_seg_indices
                             .par_chunks(flat_chunk_len)
                             .map(|seg_chunk| {
@@ -10775,19 +11008,62 @@ fn exec_bushy_plan(
                                     let flat_aggs = try_compile_join_flat_aggs(
                                         &agg_specs, &slot_srcs, &pcols, &branches,
                                     );
+                                    let seg_fast_keys: Option<Vec<FastSegProbeKey<'_>>> =
+                                        branch_probe_key_idxs
+                                            .iter()
+                                            .map(|kidxs| match kidxs.as_slice() {
+                                                [k0] => match pcols[*k0] {
+                                                    Col::Int(ints, nulls) => {
+                                                        Some(FastSegProbeKey::Key1(
+                                                            ints,
+                                                            nulls.as_slice(),
+                                                        ))
+                                                    }
+                                                    _ => None,
+                                                },
+                                                [k0, k1] => match (pcols[*k0], pcols[*k1]) {
+                                                    (Col::Int(i1, n1), Col::Int(i2, n2)) => {
+                                                        Some(FastSegProbeKey::Key2(
+                                                            i1,
+                                                            n1.as_slice(),
+                                                            i2,
+                                                            n2.as_slice(),
+                                                        ))
+                                                    }
+                                                    _ => None,
+                                                },
+                                                _ => None,
+                                            })
+                                            .collect();
 
                                     'frow: for &r_u32 in &sel {
                                         let r_idx = r_u32 as usize;
-                                        if !probe_unique_branches_flat(
-                                            r_idx,
-                                            &pcols,
-                                            &branches,
-                                            &branch_probe_key_idxs,
-                                            &mut chosen_b,
-                                        ) {
+                                        let matched = if let Some(ref fks) = seg_fast_keys {
+                                            probe_unique_branches_preunwrapped(
+                                                r_idx,
+                                                fks,
+                                                &branches,
+                                                &mut chosen_b,
+                                            )
+                                        } else {
+                                            probe_unique_branches_flat(
+                                                r_idx,
+                                                &pcols,
+                                                &branches,
+                                                &branch_probe_key_idxs,
+                                                &mut chosen_b,
+                                            )
+                                        };
+                                        if !matched {
                                             continue;
                                         }
-                                        if !compiled_residuals.is_empty() {
+                                        if let Some(ref fbr) = fast_branch_residuals {
+                                            if !fbr.is_empty()
+                                                && !eval_fast_branch_residuals(fbr, &chosen_b)
+                                            {
+                                                continue 'frow;
+                                            }
+                                        } else if !compiled_residuals.is_empty() {
                                             for &si_slot in &residual_slots_vec {
                                                 tuple[si_slot] = slot_srcs[si_slot]
                                                     .read_val(r_idx, &pcols, &branches, &chosen_b);

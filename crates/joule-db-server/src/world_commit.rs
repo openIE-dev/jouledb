@@ -3381,6 +3381,7 @@ impl WorldRuntime {
             "sys_world_locks" => Some(self.lore_engine.virtual_table_locks()),
             "sys_world_links" => Some(self.lore_engine.virtual_table_links()),
             "sys_world_layers" => Some(self.lore_engine.virtual_table_layers()),
+            "sys_world_media_spans" => Some(self.lore_engine.virtual_table_media_spans()),
             _ => None,
         }
     }
@@ -4029,6 +4030,7 @@ pub fn is_world_sql(sql: &str) -> bool {
         || up.starts_with("SHOW WORLD LINKS")
         || up.starts_with("SHOW WORLD LAYERS")
         || up.starts_with("SHOW WORLD SCOPES")
+        || up.starts_with("SHOW WORLD MEDIA")
         || up.starts_with("COMMIT WORLD")
         || up.starts_with("DIFF WORLD ")
         || up.starts_with("MERGE WORLD ")
@@ -4138,6 +4140,16 @@ pub fn execute_world_sql(
         {
             let (cols, rows) = world_rt.lore().virtual_table_layers();
             Ok(world_rows_resp(cols, rows, None, start, "world-layer-list"))
+        }
+        ("SHOW", "WORLD") if toks.get(2).is_some_and(|t| t.eq_ignore_ascii_case("MEDIA")) => {
+            let (cols, rows) = world_rt.lore().virtual_table_media_spans();
+            Ok(world_rows_resp(
+                cols,
+                rows,
+                None,
+                start,
+                "world-media-spans-list",
+            ))
         }
         ("SHOW", "WORLD")
             if toks
@@ -6401,6 +6413,72 @@ fn execute_world_subcommand(
                 "world-lore-seam-ingest",
             ))
         }
+        ("INDEX", "MEDIA") => {
+            // WORLD INDEX MEDIA [PREFIX '<p>'] [WINDOW_MS <u64>] [MAX_SPANS <usize>] [OWNER '<o>'] [IN <world>]
+            let mut world = default_world.to_string();
+            let mut req = crate::binary_media_cas::BinaryMediaIndexRequest::default();
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "PREFIX" | "PATH" => {
+                        i += 1;
+                        req.path_prefix = toks.get(i).cloned();
+                    }
+                    "WINDOW_MS" | "WINDOW" => {
+                        i += 1;
+                        req.audio_window_ms =
+                            toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "MAX_SPANS" | "LIMIT" => {
+                        i += 1;
+                        req.max_spans_per_file =
+                            toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "OWNER" => {
+                        i += 1;
+                        req.channel_owner = toks.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let scholar = main_executor.scholar_morphic_handle();
+            let rec = crate::binary_media_cas::index_world_binary_media(
+                world_rt,
+                Some(scholar.as_ref()),
+                &world,
+                &req,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "path_prefix".into(),
+                    "files_scanned".into(),
+                    "files_indexed".into(),
+                    "spans_extracted".into(),
+                    "morphic_states_ingested".into(),
+                    "formats_detected".into(),
+                    "index_attestation_blake3".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.path_prefix),
+                    serde_json::json!(rec.files_scanned as i64),
+                    serde_json::json!(rec.files_indexed as i64),
+                    serde_json::json!(rec.spans_extracted as i64),
+                    serde_json::json!(rec.morphic_states_ingested as i64),
+                    serde_json::json!(rec.formats_detected),
+                    serde_json::json!(rec.index_attestation_blake3),
+                ]],
+                Some(rec.spans_extracted),
+                start,
+                "world-binary-media-cas-index",
+            ))
+        }
         _ => Err(QueryErrorResponse::syntax_error(
             "unrecognized WORLD subcommand",
             1,
@@ -7346,6 +7424,44 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                         Json(serde_json::json!({
                             "ok": true,
                             "manifest": st.world_rt.lore().export_lore_manifest(&world),
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/media/index",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 body: Option<Json<crate::binary_media_cas::BinaryMediaIndexRequest>>| async move {
+                    let req = body.map(|Json(r)| r).unwrap_or_default();
+                    let scholar = st.executor.scholar_morphic_runtime();
+                    lore_json_resp(
+                        crate::binary_media_cas::index_world_binary_media(
+                            &st.world_rt,
+                            scholar.as_deref(),
+                            &world,
+                            &req,
+                        ),
+                        "media_index",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/media/spans",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    let spans = st.world_rt.lore().list_media_spans(Some(&world));
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "world": world,
+                            "count": spans.len(),
+                            "spans": spans,
                         })),
                     )
                         .into_response()

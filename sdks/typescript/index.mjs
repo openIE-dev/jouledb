@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.31.0
+ * @openie/jouledb v0.32.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.31.0";
+export const VERSION = "0.32.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -464,6 +464,22 @@ export class JouleDBClient {
   /** Ingest an EpicGames/lore-shaped revision/fragment/scope/view seam packet into WorldCommit. */
   async ingestLoreSeam(world, packet) {
     return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/lore/ingest`, packet);
+  }
+
+  /** Zero-tag index binary WAV/PCM, PPM/BMP/PNG, GLB/OBJ 3D meshes, and .safetensors in WorldCommit CAS. */
+  async indexWorldMedia(world = "main", options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/media/index`, {
+      path_prefix: options.pathPrefix ?? "/",
+      audio_window_ms: options.audioWindowMs ?? 1000,
+      max_spans_per_file: options.maxSpansPerFile ?? 256,
+      ingest_morphic: options.ingestMorphic ?? true,
+      channel_owner: options.channelOwner ?? null,
+    });
+  }
+
+  /** List indexed sub-chunk binary media, 3D mesh, and safetensors byte spans with seekable HTTP 206 URIs. */
+  async listWorldMediaSpans(world = "main") {
+    return this._request("GET", `/api/v1/worlds/${encodeURIComponent(world)}/media/spans`);
   }
 }
 

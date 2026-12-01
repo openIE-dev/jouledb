@@ -1413,6 +1413,18 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "world.ingest_lore_seam",
             "Ingest EpicGames/lore-shaped revision/fragment/scope/view seam packets into a WorldCommit branch or replay recorded access-trace prefetches",
         ),
+        (
+            "world.index_binary_media",
+            "Zero-tag index binary WAV/RIFF PCM audio, PPM/BMP/PNG frames, GLB/OBJ 3D meshes (spatial_xyz centroids), and .safetensors model tensors in a WorldCommit branch into sys_world_media_spans and ScholarMorphicRuntime with seekable WebDAV HTTP 206 citations",
+        ),
+        (
+            "world.list_media_spans",
+            "List indexed sub-chunk binary media, 3D geometry, and safetensors byte spans with seekable HTTP 206 citation URIs (sys_world_media_spans)",
+        ),
+        (
+            "scholar.ingest_batch_fast",
+            "Batch-ingest MorphicClaimInput states into main or a WorldCommit branch via the 100% bit-exact Vertical Bit-Sliced Ripple-Carry VSA + Rayon multi-core pipeline",
+        ),
     ] {
         tools.push(plain_tool(
             name,

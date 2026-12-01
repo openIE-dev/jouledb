@@ -52,7 +52,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
-<title>JouleDB Studio — MCP App (v0.31.0)</title>
+<title>JouleDB Studio — MCP App (v0.32.0)</title>
 <style>
   :root {
     --bg-primary: var(--color-background-primary, #0d1117);
@@ -360,7 +360,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <div class="brand">
       <span class="brand-dot"></span>
       <span>JouleDB Studio</span>
-      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.31.0 &middot; 97 Tools</span>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.32.0 &middot; 100 Tools</span>
     </div>
     <div class="badges">
       <span class="badge" id="badge-rows">0 rows</span>
@@ -448,6 +448,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       <button class="btn" id="btn-world-tournaments">World Tournaments</button>
       <button class="btn" id="btn-world-fragments">CAS Fragments</button>
       <button class="btn" id="btn-world-locks">Successor Locks</button>
+      <button class="btn" id="btn-world-media-spans">Media Spans</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary)">
       Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Binary-first <code>FastCDC</code> + Sparse <code>Hole</code> CAS, causal <code>SuccessorLock</code>s (<code>LEP 2026-06-19</code>), <code>JMS1\x01</code> mitotic attractors, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
@@ -898,6 +899,12 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     switchTab("sql");
     executeSql(sql);
   });
+  document.getElementById("btn-world-media-spans").addEventListener("click", function() {
+    var sql = "SELECT * FROM sys_world_media_spans";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
   document.getElementById("btn-create-branch").addEventListener("click", function() {
     var name = (document.getElementById("branch-name").value || "").trim();
     if (!name) { setStatus("Enter a branch name first.", true); return; }
@@ -990,7 +997,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   // Perform `ui/initialize` handshake
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "JouleDB Studio", version: "0.31.0" },
+    appInfo: { name: "JouleDB Studio", version: "0.32.0" },
     appCapabilities: {}
   }).then(function(initRes) {
     if (initRes) {

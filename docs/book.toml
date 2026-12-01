@@ -1,7 +1,7 @@
 [book]
-title = "JouleDB v0.31.0 (Pre-1.0 Research Preview)"
+title = "JouleDB v0.32.0 (Pre-1.0 Research Preview)"
 authors = ["David Charlot <david@openie.dev>"]
-description = "JouleDB v0.31.0 — Energy-Metered Multi-Model Database, Lore-Class Binary-First Fragmented CAS + Causal SuccessorLocks + 5-Sort WorldCommit WASI Sandboxes, Durable Scholar × JouleDB JMS1 + OpenIE TV + COSE_Sign1 Receipts, 97-Tool MCP Studio, and Honest Empirical Benchmarks."
+description = "JouleDB v0.32.0 — Energy-Metered Multi-Model Database, Parallel Overlap-Resynchronized FastCDC + Zero-Tag Binary Media/3D/Safetensors CAS + 5-Sort WorldCommit WASI Sandboxes, Bit-Sliced Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 100-Tool MCP Studio, and Honest Empirical Benchmarks."
 language = "en"
 src = "src"
 

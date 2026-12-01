@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.31.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.32.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.31.0";
+    public static final String VERSION = "0.32.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -128,6 +128,19 @@ public final class JouleDbClient {
     public String forkPartitionCopyOnReadRawJson(String srcPartition, String dstPartition) throws IOException, InterruptedException {
         return postJson("/api/v1/worlds/partitions/fork",
                 "{\"src_partition\":\"" + escapeJson(srcPartition) + "\",\"dst_partition\":\"" + escapeJson(dstPartition) + "\"}");
+    }
+
+    public String indexWorldMediaRawJson(String world, String pathPrefix, long audioWindowMs) throws IOException, InterruptedException {
+        String w = URLEncoder.encode(world == null || world.isEmpty() ? "main" : world, StandardCharsets.UTF_8);
+        String p = (pathPrefix == null || pathPrefix.isEmpty()) ? "/" : pathPrefix;
+        long win = audioWindowMs > 0 ? audioWindowMs : 1000L;
+        return postJson("/api/v1/worlds/" + w + "/media/index",
+                "{\"path_prefix\":\"" + escapeJson(p) + "\",\"audio_window_ms\":" + win + ",\"ingest_morphic\":true}");
+    }
+
+    public String listWorldMediaSpansRawJson(String world) throws IOException, InterruptedException {
+        String w = URLEncoder.encode(world == null || world.isEmpty() ? "main" : world, StandardCharsets.UTF_8);
+        return getJson("/api/v1/worlds/" + w + "/media/spans");
     }
 
     private static String escapeJson(String s) {

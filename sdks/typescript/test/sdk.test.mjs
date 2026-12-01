@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.31.0 client query, Lore binary CAS & successor locks, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.31.0");
+test("@openie/jouledb v0.32.0 client query, Lore binary CAS & media spans, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.32.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -93,6 +93,8 @@ test("@openie/jouledb v0.31.0 client query, Lore binary CAS & successor locks, w
       res.end(JSON.stringify({ ok: true, lock: { lock_id: "slock-000001", scope_name: "default", unmergeable: true } }));
     } else if (req.url === "/api/v1/worlds/partitions/fork") {
       res.end(JSON.stringify({ ok: true, partition_transfer: { mode: "copy_on_read_snapshot_fork", payload_bytes_copied: 0 } }));
+    } else if (req.url === "/api/v1/worlds/w1/media/index") {
+      res.end(JSON.stringify({ ok: true, media_index: { world: "w1", spans_extracted: 4, morphic_states_ingested: 4 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -161,6 +163,8 @@ test("@openie/jouledb v0.31.0 client query, Lore binary CAS & successor locks, w
     assert.equal(lk.lock.unmergeable, true);
     const pf = await db.forkPartitionCopyOnRead("tenant_a", "tenant_b");
     assert.equal(pf.partition_transfer.payload_bytes_copied, 0);
+    const mi = await db.indexWorldMedia("w1", { pathPrefix: "/assets" });
+    assert.equal(mi.media_index.spans_extracted, 4);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

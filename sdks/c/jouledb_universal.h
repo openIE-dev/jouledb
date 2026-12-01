@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.31.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.32.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.31.0"
+#define JOULEDB_SDK_VERSION "0.32.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -243,6 +243,24 @@ static inline int jouledb_world_partition_fork_local(
     int bn = snprintf(body, sizeof(body), "{\"src_partition\":\"%s\",\"dst_partition\":\"%s\"}", src_partition, dst_partition);
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/worlds/partitions/fork", body, out_buf, out_cap);
+}
+
+/* Zero-tag indexes binary WAV/PCM, PPM/BMP/PNG, GLB/OBJ 3D meshes, and .safetensors in `world` on 127.0.0.1:`port`. */
+static inline int jouledb_world_index_media_local(
+    unsigned short port,
+    const char *world,
+    const char *path_prefix,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!world) world = "main";
+    if (!path_prefix) path_prefix = "/";
+    char route[256];
+    char body[512];
+    int rn = snprintf(route, sizeof(route), "/api/v1/worlds/%s/media/index", world);
+    int bn = snprintf(body, sizeof(body), "{\"path_prefix\":\"%s\",\"ingest_morphic\":true}", path_prefix);
+    if (rn <= 0 || (size_t)rn >= sizeof(route) || bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, route, body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

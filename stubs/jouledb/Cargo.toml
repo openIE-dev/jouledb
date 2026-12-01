@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.31.0"
+version = "0.32.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.31.0 pre-1.0 preview) — Lore-Class FastCDC + Sparse Hole Binary CAS, Causal SuccessorLocks, 97-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, 64-Shard Lock-Free OLTP, ALP+FSST .jcol Analytics, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.32.0 pre-1.0 preview) — Bit-Sliced VSA + Zero-Tag Binary Media/3D/Safetensors CAS, Parallel FastCDC + Sparse Hole Binary CAS, Causal SuccessorLocks, 100-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, 64-Shard Lock-Free OLTP, ALP+FSST .jcol Analytics, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

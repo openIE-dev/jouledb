@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.31.0"
+__version__ = "0.32.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1242,6 +1242,32 @@ class Connection:
     ) -> Dict[str, Any]:
         """Ingest an EpicGames/lore-shaped revision/fragment/scope/view seam packet into WorldCommit."""
         return self._json_request("POST", f"/api/v1/worlds/{world}/lore/ingest", packet)
+
+    def world_index_media(
+        self,
+        world: str = "main",
+        path_prefix: str = "/",
+        audio_window_ms: int = 1000,
+        max_spans_per_file: int = 256,
+        ingest_morphic: bool = True,
+        channel_owner: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Zero-tag index binary WAV/PCM, PPM/BMP/PNG, GLB/OBJ 3D meshes, and .safetensors in WorldCommit CAS."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/media/index",
+            {
+                "path_prefix": path_prefix,
+                "audio_window_ms": audio_window_ms,
+                "max_spans_per_file": max_spans_per_file,
+                "ingest_morphic": ingest_morphic,
+                "channel_owner": channel_owner,
+            },
+        )
+
+    def world_list_media_spans(self, world: str = "main") -> Dict[str, Any]:
+        """List indexed sub-chunk binary media, 3D mesh, and safetensors byte spans with seekable HTTP 206 URIs."""
+        return self._json_request("GET", f"/api/v1/worlds/{world}/media/spans")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass
