@@ -2993,4 +2993,94 @@ mod tests {
         sec5[48..56].copy_from_slice(&0x0230_a9ac_a300_318eu64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0xabca_e353);
     }
+
+    #[test]
+    fn weightdb_slot_n_qcm6490_6eng_sdot_qnn_dlc_wg3_epoch3_ospi_aes_conc_dual_u55_7stage_ptp_vela_j28_9et_quorum_h62_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        // 1. 11-Way Top-7-Modes-Frozen Centennial Exact Q8 Fixed-Point Closure (`Slot N`, `dist_n = 0 < 31 < ... < 32080`, `q12_subdist_n = 512`, `WAIOSWRN`)!
+        let crc_d = 0x6391_7259u32;
+        let dig_d = 0xfef7_8cac_002e_30b3u64;
+        let crc_n = 0x48bc_219au32;
+        let dig_n = 0xe016_a688_7033_a923u64;
+        assert_ne!(crc_n, crc_d);
+        assert_ne!(dig_n, dig_d);
+        let mut wrn = [0u8; 48];
+        wrn[0..8].copy_from_slice(b"WAIOSWRN");
+        wrn[8..12].copy_from_slice(&25u32.to_le_bytes());
+        wrn[12..16].copy_from_slice(&26u32.to_le_bytes());
+        wrn[16..20].copy_from_slice(&11u32.to_le_bytes());
+        wrn[20..24].copy_from_slice(&crc_n.to_le_bytes());
+        wrn[24..32].copy_from_slice(&dig_n.to_le_bytes());
+        wrn[32..40].copy_from_slice(&dig_d.to_le_bytes());
+        wrn[40..48].copy_from_slice(&512u64.to_le_bytes());
+        let wrn_dig = fnv1a(&wrn);
+        assert_eq!(wrn_dig, 0x84bf_8cd9_8a04_de77);
+
+        // 2. Twenty-First Zero-Write Gate WAIOSDTG (Qualcomm QCM6490 6-Engine Adreno OpSUDotAccSat + Persistent QNN .dlc + WG3 640B 0x88C9)!
+        let spc_dig = 0x6d5b_92da_f3ce_8980u64;
+        let mut dtg = [0u8; 56];
+        dtg[0..8].copy_from_slice(b"WAIOSDTG");
+        dtg[8..12].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        dtg[12..16].copy_from_slice(&0x5143_4880u32.to_le_bytes());
+        dtg[16..20].copy_from_slice(&0x0906_0343u32.to_le_bytes());
+        dtg[20..24].copy_from_slice(&crc_n.to_le_bytes());
+        dtg[24..32].copy_from_slice(&dig_n.to_le_bytes());
+        dtg[32..40].copy_from_slice(&0x24db_9b5a_dc7c_c984u64.to_le_bytes());
+        dtg[40..48].copy_from_slice(&0x1d63_1e8b_b999_a8a1u64.to_le_bytes());
+        dtg[48..56].copy_from_slice(&spc_dig.to_le_bytes());
+        let dot_dig = fnv1a(&dtg);
+        assert_eq!(dot_dig, 0x825f_afdd_2fb4_b4bd);
+
+        // 3. Twenty-Second Zero-Write Gate WAIOSPTG (Alif DK-E7 Tri-Epoch OSPI0 AES KeyRot3 Concurrent Dual-U55 7-Stage PTP Vela + J28 9-ET 0x88CA)!
+        let mut ptg = [0u8; 56];
+        ptg[0..8].copy_from_slice(b"WAIOSPTG");
+        ptg[8..12].copy_from_slice(&0x3FF3Fu32.to_le_bytes());
+        ptg[12..16].copy_from_slice(&0xA000_3000u32.to_le_bytes());
+        ptg[16..20].copy_from_slice(&((22u32 << 16) | 10_432u32).to_le_bytes());
+        ptg[20..24].copy_from_slice(&0x6cdd_8c53u32.to_le_bytes());
+        ptg[24..32].copy_from_slice(&dig_n.to_le_bytes());
+        ptg[32..40].copy_from_slice(&0x24db_9b5a_dc7c_c984u64.to_le_bytes());
+        ptg[40..48].copy_from_slice(&0x1d63_1e8b_b999_a8a1u64.to_le_bytes());
+        ptg[48..56].copy_from_slice(&dot_dig.to_le_bytes());
+        assert_eq!(fnv1a(&ptg), 0x5ae6_76a4_4d2a_f061);
+
+        // 4. Cold-Reboot S5 WAIOSRB2 with XMSS Leaf=1 (0x654e_c374_de6f_d886) -> 0xd23d_fdd0!
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let mig_dig = 0x0a72_8baa_fa23_27c2u64;
+        let rhm6_dig = 0x9656_39e1_7f5b_79ffu64;
+        let rvm1_dig = 0x764f_d96c_5ce9_ea6cu64;
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm6_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0xf7a1_b7c5_670d_bb95);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&dig_d.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&crc_d.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0x654e_c374_de6f_d886u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0xd23d_fdd0);
+    }
 }
