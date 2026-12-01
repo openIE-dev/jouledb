@@ -354,7 +354,13 @@ async fn test_v025_async_wal_group_commit_pgwire_16_clients_conservation() {
         rec_tot.rows[0][1],
         serde_json::json!(expected_sum_after_shutdown)
     );
-    let rec_hist = exec_sql(&reopened, "SELECT COUNT(*) FROM history", vec![], None, None);
+    let rec_hist = exec_sql(
+        &reopened,
+        "SELECT COUNT(*) FROM history",
+        vec![],
+        None,
+        None,
+    );
     assert_eq!(rec_hist.rows[0][0], serde_json::json!(expected_hist_rows));
 }
 
@@ -832,7 +838,7 @@ fn build_two_stage_diff_verify_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v025_wasm_snapshot_diff_and_cryptographic_replay_attestation() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 89);
+    assert_eq!(tools.len(), 91);
     assert!(tools.iter().any(|t| t.name == "world.diff_snapshots"));
     assert!(tools.iter().any(|t| t.name == "world.verify_snapshot"));
 
@@ -919,7 +925,11 @@ async fn test_v025_wasm_snapshot_diff_and_cryptographic_replay_attestation() {
     assert_eq!(sql_verify.rows[0][6], serde_json::json!(true)); // replay_performed
     assert_eq!(sql_verify.rows[0][7], serde_json::json!(true)); // replay_deterministic
     assert_eq!(sql_verify.rows[0][8], serde_json::json!(1184)); // replay_exit_code
-    assert!(sql_verify.rows[0][9].as_str().is_some_and(|h| h.len() == 64));
+    assert!(
+        sql_verify.rows[0][9]
+            .as_str()
+            .is_some_and(|h| h.len() == 64)
+    );
 
     // Ensure zero ephemeral `__jdb_vrfy_*` worlds leaked into `SHOW WORLDS`!
     let worlds = exec_sql(&db, "SHOW WORLDS", vec![], None, None);

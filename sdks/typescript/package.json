@@ -1,7 +1,7 @@
 {
   "name": "@openie/jouledb",
-  "version": "0.29.0",
-  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.29.0 (pre-1.0 preview) — SQL, Claude/MCP Apps, WorldCommit, Scholar COSE_Sign1 Price-Per-Distinction Receipts, Amorphic Continuum, and Energy Receipts.",
+  "version": "0.30.0",
+  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.30.0 (pre-1.0 preview) — SQL, 91-Tool Claude/MCP Apps, 5-Sort WorldCommit, Durable Scholar JMS1 + OpenIE TV + COSE_Sign1 Price-Per-Distinction Receipts, Amorphic Continuum, and Energy Receipts.",
   "license": "Apache-2.0 OR MIT",
   "type": "module",
   "main": "./index.mjs",

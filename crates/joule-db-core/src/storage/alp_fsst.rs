@@ -301,6 +301,161 @@ impl AlpCodec {
         }
         Ok(out)
     }
+
+    /// Sparsely decode an [`AlpCodec::encode`] buffer at ONLY the selected row indices `rows`,
+    /// leaving non-selected positions initialized to `0.0` while guaranteeing 100% bit-exact
+    /// IEEE-754 reconstruction (`to_bits()`) for every `ri` in `rows`.
+    pub fn decode_selected(bytes: &[u8], rows: &[u32]) -> Result<Vec<f64>, CodecError> {
+        if bytes.len() < 8 || &bytes[0..4] != b"ALP1" {
+            return Err(CodecError::InvalidFormat {
+                reason: "invalid ALP1 header".into(),
+            });
+        }
+        let mut len_b = [0u8; 4];
+        len_b.copy_from_slice(&bytes[4..8]);
+        let count = u32::from_le_bytes(len_b) as usize;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if bytes.len() < 18 {
+            return Err(CodecError::UnexpectedEof {
+                expected: 18,
+                actual: bytes.len(),
+            });
+        }
+
+        let exp = bytes[8] as usize;
+        let has_crumbs = (bytes[9] & 0x80) != 0;
+        let width = (bytes[9] & 0x7F) as usize;
+        if exp >= ALP_POW10.len() || !matches!(width, 1 | 2 | 4 | 8) {
+            return Err(CodecError::InvalidFormat {
+                reason: "invalid ALP exponent or byte width".into(),
+            });
+        }
+        let scale = ALP_POW10[exp];
+        let mut min_b = [0u8; 8];
+        min_b.copy_from_slice(&bytes[10..18]);
+        let min_int = i64::from_le_bytes(min_b);
+
+        let crumb_bytes = if has_crumbs { count.div_ceil(4) } else { 0 };
+        let data_bytes_len = count
+            .checked_mul(width)
+            .ok_or_else(|| CodecError::InvalidFormat {
+                reason: "ALP count/width overflow".into(),
+            })?;
+        let crumb_pos =
+            18usize
+                .checked_add(data_bytes_len)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP data offset overflow".into(),
+                })?;
+        let patch_hdr_pos =
+            crumb_pos
+                .checked_add(crumb_bytes)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP crumb offset overflow".into(),
+                })?;
+        let min_required =
+            patch_hdr_pos
+                .checked_add(4)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP header size overflow".into(),
+                })?;
+        if bytes.len() < min_required {
+            return Err(CodecError::UnexpectedEof {
+                expected: min_required,
+                actual: bytes.len(),
+            });
+        }
+
+        let mut out = vec![0.0f64; count];
+        let data_bytes = &bytes[18..crumb_pos];
+        let inv_check_base = min_int as i128;
+
+        for &ri_u32 in rows {
+            let ri = ri_u32 as usize;
+            if ri >= count {
+                continue;
+            }
+            let d: i128 = match width {
+                1 => data_bytes[ri] as i128,
+                2 => {
+                    let o = ri * 2;
+                    u16::from_le_bytes([data_bytes[o], data_bytes[o + 1]]) as i128
+                }
+                4 => {
+                    let o = ri * 4;
+                    u32::from_le_bytes([
+                        data_bytes[o],
+                        data_bytes[o + 1],
+                        data_bytes[o + 2],
+                        data_bytes[o + 3],
+                    ]) as i128
+                }
+                _ => {
+                    let o = ri * 8;
+                    u64::from_le_bytes([
+                        data_bytes[o],
+                        data_bytes[o + 1],
+                        data_bytes[o + 2],
+                        data_bytes[o + 3],
+                        data_bytes[o + 4],
+                        data_bytes[o + 5],
+                        data_bytes[o + 6],
+                        data_bytes[o + 7],
+                    ]) as i128
+                }
+            };
+            let val_int = (inv_check_base + d) as i64;
+            let mut val = (val_int as f64) / scale;
+            if has_crumbs {
+                let packed = bytes[crumb_pos + (ri >> 2)];
+                let crumb = (packed >> ((ri & 3) * 2)) & 0x03;
+                let ulp_delta: i64 = match crumb {
+                    0 => 0,
+                    1 => 1,
+                    2 => -1,
+                    _ => 2,
+                };
+                if ulp_delta != 0 {
+                    val = f64::from_bits(val.to_bits().wrapping_add_signed(ulp_delta));
+                }
+            }
+            out[ri] = val;
+        }
+
+        let mut pc_b = [0u8; 4];
+        pc_b.copy_from_slice(&bytes[patch_hdr_pos..patch_hdr_pos + 4]);
+        let patch_count = u32::from_le_bytes(pc_b) as usize;
+        let pos_patches = patch_hdr_pos + 4;
+        let patch_bytes = patch_count
+            .checked_mul(12)
+            .ok_or_else(|| CodecError::InvalidFormat {
+                reason: "ALP patch count overflow".into(),
+            })?;
+        if bytes.len().saturating_sub(pos_patches) < patch_bytes {
+            return Err(CodecError::UnexpectedEof {
+                expected: pos_patches.saturating_add(patch_bytes),
+                actual: bytes.len(),
+            });
+        }
+        let mut pcur = pos_patches;
+        for _ in 0..patch_count {
+            let mut idx_b = [0u8; 4];
+            idx_b.copy_from_slice(&bytes[pcur..pcur + 4]);
+            let idx = u32::from_le_bytes(idx_b) as usize;
+            let mut raw_b = [0u8; 8];
+            raw_b.copy_from_slice(&bytes[pcur + 4..pcur + 12]);
+            pcur += 12;
+            if idx >= out.len() {
+                return Err(CodecError::InvalidFormat {
+                    reason: format!("ALP patch index {idx} out of bounds for len {}", out.len()),
+                });
+            }
+            out[idx] = f64::from_bits(u64::from_le_bytes(raw_b));
+        }
+        Ok(out)
+    }
 }
 
 /// Delta-of-delta + ZigZag LEB128 varint codec for nanosecond timestamps.
@@ -580,5 +735,33 @@ mod tests {
         assert_eq!(dict.get(0).unwrap(), topics[0]);
         assert_eq!(dict.get(253).unwrap(), topics[253]);
         assert_eq!(dict.get(499).unwrap(), topics[499]);
+    }
+
+    #[test]
+    fn test_alp_decode_selected_bit_exact() {
+        let mut vals: Vec<f64> = (0..1024)
+            .map(|i| {
+                let base = (i as f64) * 0.01 + 19.95;
+                if i % 11 == 0 {
+                    f64::from_bits(base.to_bits() + 1) // exercise ULP crumbs
+                } else {
+                    base
+                }
+            })
+            .collect();
+        vals[17] = std::f64::consts::PI; // exercise raw patch table
+        vals[511] = f64::NAN;
+        let encoded = AlpCodec::encode(&vals);
+        let sel = vec![0u32, 11, 17, 42, 255, 511, 1023];
+        let sparse = AlpCodec::decode_selected(&encoded, &sel).unwrap();
+        assert_eq!(sparse.len(), vals.len());
+        for &ri in &sel {
+            let i = ri as usize;
+            if vals[i].is_nan() {
+                assert!(sparse[i].is_nan());
+            } else {
+                assert_eq!(vals[i].to_bits(), sparse[i].to_bits(), "mismatch at {i}");
+            }
+        }
     }
 }

@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.29.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.30.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.29.0"
+    public static let version = "0.30.0"
     private let baseURL: URL
     private let token: String?
 
@@ -69,6 +69,20 @@ public actor JouleDBClient {
 
     public func listMorphicBasins() async throws -> [String: Any] {
         try await getJSON(path: "/api/v1/scholar/basins")
+    }
+
+    public func ingestScholarTvSeam(payload: [String: Any], world: String? = nil) async throws -> [String: Any] {
+        var body: [String: Any] = ["seam": "openie_tv", "payload": payload]
+        if let world = world { body["world"] = world }
+        return try await postJSON(path: "/api/v1/scholar/ingest", body: body)
+    }
+
+    public func checkpointScholar() async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/scholar/checkpoint", body: [:])
+    }
+
+    public func scholarStatus() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/scholar/status")
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

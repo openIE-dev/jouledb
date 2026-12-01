@@ -2,7 +2,7 @@
 
 Un-siloing the digital world requires **maintaining exact semantic meaning while ditching arbitrary rigid structure**.
 
-Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.29.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
+Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.30.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
 
 ---
 
@@ -56,11 +56,12 @@ The same underlying continuum morphs instantaneously into **8 visual lenses** wi
 
 ---
 
-## 5. `Scholar × JouleDB` 5-Axis Morphic Basins, `COSE_Sign1` Receipts & Deterministic Automation (`v0.29.0`)
+## 5. `Scholar × JouleDB` Mitotic Attractor Basins, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.30.0`)
 
-`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`) and `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms routed across locally deformable attractor basins (`MorphicAddress = "attractor:<Kind>#<subbasin>:blake3:<16hex>"`):
+`MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`) and `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms routed across locally deformable mitotic attractor basins (`256` coarse roots splitting locally into `4,096` fine sub-basins on `MITOSIS_THRESHOLD = 48`):
 
+- **Durable `JMS1\x01` NVMe Snapshots & `OpenIE Research TV` (`WAI-1`) Accessibility Seam:** Atomically persists packed `5 × 160 × u64` holograms and Merkle leaves via `BLAKE3`-verified `save_jms1_file` / `load_jms1_file` (`POST /api/v1/scholar/checkpoint`, `GET /api/v1/scholar/status`, `sys_morphic_status`), and ingests `WCAG 2.2 AA` / `EU Accessibility Act` / `EU AI Act Art. 50` multi-cut video (`15s/45s/90s/3min/9:16`), Audio Description (`AD`), and Braille HTML tracks (`seam = "openie_tv"`, `scholar.ingest_tv_seam`).
 - **Three-Tier `MorphicFootprint`:** Reports `hologram_bytes` (`1,280 × subbasins`), `codebook_bytes`, and `materialized_leaf_bytes` (dereferenced only for winning sub-basins).
 - **Non-Arbiter Epistemic Discipline (`non_arbiter = true`):** Opposing claims split or surface side-by-side (`ContradictionDipole` / `contradictions_surfaced`) without overwriting or adjudicating truth, and `truth.lock` retractions increment `retracted_count` without silent erasure.
 - **Cross-Repo `scholar-jouledb-ppd/1` `COSE_Sign1` Signing, Verification & Golden Conformance (`POST /api/v1/scholar/{distinguish,verify}`, `GET /api/v1/scholar/conformance`, `POST /api/v1/ledger/ppd/verify`, SQL `MORPHIC VERIFY` & `SHOW SCHOLAR CONFORMANCE`, MCP `scholar.verify_receipt` & `ledger.verify_ppd_receipt`):** Signs and statelessly verifies Ed25519 RFC 9052 `COSE_Sign1` receipts against `verifying_key_hex`, returning strictly segregated joule channels (`measured_j ⊥ reported_j ⊥ est_j ⊥ unmetered`) and `"Signed Provenance · Self-Checked"`.
-- **Pairing Content-Addressed Morphic Memory with Deterministic Software Automation:** Content-addressed `MorphicAddress` claims (`morphic.distinguish_claims`, `POST /api/v1/morphic/distinguish`) and `COSE_Sign1` receipts compose directly with `WorldCommit` `BLAKE3` CoW forks, Wasm snapshots, and counterfactual `WORLD TOURNAMENT SNAPSHOT` sandboxes so automated CI/CD gates, reproducible build/test pipelines, and multi-agent verification workflows operate over immutable hashes, replayable evidence, and explicit energy telemetry.
+- **5th-Sort `WorldCommit` Morphic Branching & Merge:** Content-addressed morphic claims branch lazily on `FORK WORLD`, remain isolated inside child worlds (`MORPHIC INGEST ... IN WORLD <w>`), and merge commutatively via non-arbiter set union (`morphic_states_merged`, `morphic_root_after`) on `MERGE WORLD`.

@@ -241,11 +241,25 @@ pub(crate) struct HoloLock {
     /// so row readers and writers always see every committed row; the
     /// background thread materializes them once writes go idle.
     cols_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    /// `HOT`-style secondary/columnar index operations queued by OLTP RAM commits
-    /// (`apply_oltp_ram_insert` / `apply_oltp_ram_update`), flushed lazily on secondary reads
-    /// or write-idle background catch-up without bumping `non_ram_epoch`.
-    sec_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// 64-bit per-table bitmask of `HOT`-style secondary/columnar index operations queued by
+    /// OLTP RAM commits (`apply_oltp_ram_insert` / `apply_oltp_ram_update`), flushed lazily only
+    /// when reading a matching table's secondary index or during write-idle background catch-up.
+    sec_pending_mask: std::sync::Arc<std::sync::atomic::AtomicU64>,
     non_ram_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// Map a SQL table name to its 1-of-64 secondary-index pending bit (`bit 63` reserved for `__schemas__`).
+#[inline]
+pub(crate) fn table_sec_bit(table: &str) -> u64 {
+    if table == SCHEMA_TABLE {
+        return 1u64 << 63;
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in table.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    1u64 << ((h as u32) % 63)
 }
 
 /// Small pool (a quarter of the cores, at least one) for background
@@ -440,8 +454,8 @@ impl HoloLock {
         let last = last_bulk_ms.clone();
         let cols_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cols_flag = cols_pending.clone();
-        let sec_pending = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sec_flag = sec_pending.clone();
+        let sec_pending_mask = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let sec_flag = sec_pending_mask.clone();
         let non_ram_epoch = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
         let bg_epoch_ctr = non_ram_epoch.clone();
         let writers_waiting = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -453,7 +467,7 @@ impl HoloLock {
                 loop {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                     let Some(lock) = weak.upgrade() else { return };
-                    if sec_flag.load(std::sync::atomic::Ordering::Acquire) {
+                    if sec_flag.load(std::sync::atomic::Ordering::Acquire) != 0 {
                         let now = epoch.elapsed().as_millis() as u64;
                         if now.saturating_sub(last.load(std::sync::atomic::Ordering::Relaxed))
                             >= Self::IDLE_MS
@@ -461,7 +475,7 @@ impl HoloLock {
                         {
                             g.catch_up_secondary_indexes();
                             if g.pending_secondary_indexes() == 0 {
-                                sec_flag.store(false, std::sync::atomic::Ordering::Release);
+                                sec_flag.store(0, std::sync::atomic::Ordering::Release);
                             }
                         }
                     }
@@ -561,7 +575,7 @@ impl HoloLock {
             sync,
             writers_waiting,
             cols_pending,
-            sec_pending,
+            sec_pending_mask,
             non_ram_epoch,
         }
     }
@@ -583,15 +597,17 @@ impl HoloLock {
             sync: None,
             writers_waiting: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             cols_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            sec_pending: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            sec_pending_mask: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             non_ram_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1)),
         }
     }
 
     #[inline]
-    pub(crate) fn mark_sec_pending(&self) {
-        self.sec_pending
-            .store(true, std::sync::atomic::Ordering::Release);
+    pub(crate) fn mark_sec_pending_mask(&self, mask: u64) {
+        if mask != 0 {
+            self.sec_pending_mask
+                .fetch_or(mask, std::sync::atomic::Ordering::Release);
+        }
     }
 
     #[inline]
@@ -608,14 +624,15 @@ impl HoloLock {
     fn settle_sec_locked(&self, g: &mut DurableAmorphicStore) {
         g.catch_up_secondary_indexes();
         if g.pending_secondary_indexes() == 0 {
-            self.sec_pending
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.sec_pending_mask
+                .store(0, std::sync::atomic::Ordering::Release);
         }
     }
 
     #[inline]
     pub(crate) fn non_ram_epoch(&self) -> u64 {
-        self.non_ram_epoch.load(std::sync::atomic::Ordering::Acquire)
+        self.non_ram_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     #[inline]
@@ -739,29 +756,34 @@ impl HoloLock {
             .store(true, std::sync::atomic::Ordering::Release);
     }
 
-    fn read_with_sec_settled(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
+    fn read_with_sec_mask(&self, mask: u64) -> std::sync::LockResult<StoreReadGuard<'_>> {
         let addr = std::sync::Arc::as_ptr(&self.inner) as usize;
         let already_holding = self.is_read_held_by_current_thread();
-        loop {
-            if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
-                if already_holding {
-                    if let Ok(mut g) = self.inner.try_write() {
-                        self.settle_sec_locked(&mut g);
-                    }
-                } else if let Ok(mut g) = self.inner.write() {
+        if (self
+            .sec_pending_mask
+            .load(std::sync::atomic::Ordering::Acquire)
+            & mask)
+            != 0
+        {
+            if already_holding {
+                if let Ok(mut g) = self.inner.try_write() {
                     self.settle_sec_locked(&mut g);
                 }
+            } else if let Ok(mut g) = self.inner.write() {
+                self.settle_sec_locked(&mut g);
             }
-            let r = self.inner.read();
-            if !already_holding
-                && r.is_ok()
-                && self.sec_pending.load(std::sync::atomic::Ordering::Acquire)
-            {
-                drop(r);
-                continue;
-            }
-            return wrap_read(addr, r);
         }
+        wrap_read(addr, self.inner.read())
+    }
+
+    fn read_with_sec_settled(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
+        self.read_with_sec_mask(u64::MAX)
+    }
+
+    /// Table-scoped read lock that settles `HOT` secondary indexes ONLY if `table`'s pending bit is set.
+    pub(crate) fn read_for_table(&self, table: &str) -> std::sync::LockResult<StoreReadGuard<'_>> {
+        self.settle_columns();
+        self.read_with_sec_mask(table_sec_bit(table))
     }
 
     /// Lightweight metadata/generation read lock (`generation()`, `pending_rows()`) that
@@ -773,9 +795,9 @@ impl HoloLock {
     }
 
     /// Read lock that does not materialize queued columnar rows, while ensuring any
-    /// `HOT`-deferred secondary index updates are visible to schema/metadata/index readers.
+    /// `HOT`-deferred secondary index updates on `__schemas__` are visible to schema readers.
     pub(crate) fn read_columns(&self) -> std::sync::LockResult<StoreReadGuard<'_>> {
-        self.read_with_sec_settled()
+        self.read_with_sec_mask(table_sec_bit(SCHEMA_TABLE))
     }
 
     pub(crate) fn write(&self) -> std::sync::LockResult<SyncWriteGuard<'_>> {
@@ -805,7 +827,11 @@ impl HoloLock {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
-                } else if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
+                } else if self
+                    .sec_pending_mask
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0
+                {
                     self.settle_sec_locked(&mut g);
                 }
                 Ok((g, sync))
@@ -835,7 +861,11 @@ impl HoloLock {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 if settle && self.cols_pending.load(std::sync::atomic::Ordering::Acquire) {
                     self.settle_locked(&mut g);
-                } else if self.sec_pending.load(std::sync::atomic::Ordering::Acquire) {
+                } else if self
+                    .sec_pending_mask
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != 0
+                {
                     self.settle_sec_locked(&mut g);
                 }
                 Ok(SyncWriteGuard {
@@ -871,8 +901,8 @@ impl HoloLock {
         if self.pending.load(std::sync::atomic::Ordering::Acquire) {
             if let Ok(mut g) = self.inner.write() {
                 g.catch_up_holograms(usize::MAX);
-                self.sec_pending
-                    .store(false, std::sync::atomic::Ordering::Release);
+                self.sec_pending_mask
+                    .store(0, std::sync::atomic::Ordering::Release);
                 self.pending
                     .store(false, std::sync::atomic::Ordering::Release);
             }
@@ -954,10 +984,8 @@ pub(crate) struct EqRowRegistry {
     pub by_table: HashMap<String, Vec<EqRowSpec>>,
 }
 
-pub(crate) type EqRowShardMap = rustc_hash::FxHashMap<
-    (u32, i64),
-    Vec<(RecordId, std::sync::Arc<Vec<AmorphicValue>>)>,
->;
+pub(crate) type EqRowShardMap =
+    rustc_hash::FxHashMap<(u32, i64), Vec<(RecordId, std::sync::Arc<Vec<AmorphicValue>>)>>;
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct EqIntBucketAgg {
@@ -1054,10 +1082,7 @@ impl AmorphicTableStorage {
             )
             .len();
         let init_views = store
-            .records_equal(
-                TABLE_FIELD,
-                &AmorphicValue::String("__views__".to_string()),
-            )
+            .records_equal(TABLE_FIELD, &AmorphicValue::String("__views__".to_string()))
             .len();
         let init_fts = store
             .records_equal(
@@ -1156,7 +1181,10 @@ impl AmorphicTableStorage {
         if let Ok(reg) = self.eq_row_meta.read()
             && let Some(specs) = reg.by_table.get(table)
         {
-            if specs.iter().any(|s| s.eq_col == eq_col && s.epoch == cur_epoch) {
+            if specs
+                .iter()
+                .any(|s| s.eq_col == eq_col && s.epoch == cur_epoch)
+            {
                 return;
             }
             if specs.iter().filter(|s| s.epoch == cur_epoch).count() >= 2 {
@@ -1199,7 +1227,10 @@ impl AmorphicTableStorage {
             Err(p) => p.into_inner(),
         };
         if let Some(specs) = reg.by_table.get(table) {
-            if specs.iter().any(|s| s.eq_col == eq_col && s.epoch == cur_epoch) {
+            if specs
+                .iter()
+                .any(|s| s.eq_col == eq_col && s.epoch == cur_epoch)
+            {
                 return;
             }
             if specs.iter().filter(|s| s.epoch == cur_epoch).count() >= 2 {
@@ -1298,10 +1329,7 @@ impl AmorphicTableStorage {
                 hit.has_auto_inc,
             ));
         }
-        let store = self
-            .store
-            .read_columns()
-            .map_err(conversions::lock_error)?;
+        let store = self.store.read_columns().map_err(conversions::lock_error)?;
         let hit = self.cached_schema_with_store(&store, table)?;
         Ok((
             hit.columns,
@@ -1380,7 +1408,11 @@ impl AmorphicTableStorage {
         &self,
         table: &str,
     ) -> Option<std::sync::Arc<crate::disk_col_segments::DiskColumnTable>> {
-        if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        if self
+            .disk_col_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
             return None;
         }
         let dt = self.disk_cols.read().ok()?.get(table).cloned()?;
@@ -1416,7 +1448,10 @@ impl AmorphicTableStorage {
     /// Return the current `(data_generation, row_count)` tuple for O(1) materialized view watermark checks.
     #[inline]
     pub fn current_generation(&self) -> Option<(u64, usize)> {
-        self.store.read_meta_generation().ok().map(|s| s.generation())
+        self.store
+            .read_meta_generation()
+            .ok()
+            .map(|s| s.generation())
     }
 
     /// Composite generation watermark covering both in-RAM `DurableAmorphicStore` and `.jcol` disk segments.
@@ -1424,17 +1459,17 @@ impl AmorphicTableStorage {
     pub fn view_watermark(&self) -> Option<(u64, usize, u64, usize)> {
         let (g, rows) = self.store.read_meta_generation().ok()?.generation();
         let non_ram = self.store.non_ram_epoch();
-        let disk_sig = if self.disk_col_count.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        let disk_sig = if self
+            .disk_col_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
             0usize
         } else {
-            self.disk_cols
-                .read()
-                .ok()?
-                .values()
-                .fold(0usize, |acc, d| {
-                    acc.wrapping_add(d.total_rows)
-                        .wrapping_add((d.next_seq as usize).wrapping_mul(1_000_003))
-                })
+            self.disk_cols.read().ok()?.values().fold(0usize, |acc, d| {
+                acc.wrapping_add(d.total_rows)
+                    .wrapping_add((d.next_seq as usize).wrapping_mul(1_000_003))
+            })
         };
         Some((g, rows, non_ram, disk_sig))
     }
@@ -1968,7 +2003,7 @@ impl AmorphicTableStorage {
                 }
             }
 
-            let store = self.store.read().ok()?;
+            let store = self.store.read_for_table(table).ok()?;
             let cur_epoch = self.store.non_ram_epoch();
             let mut rows = Vec::with_capacity(sql_lim.unwrap_or(8).min(64));
             let mut skipped = 0usize;
@@ -2028,16 +2063,16 @@ impl AmorphicTableStorage {
                 for (kind, _) in &agg_specs {
                     match kind {
                         DirectAggKind::CountStar => {}
-                        DirectAggKind::Count(c)
-                        | DirectAggKind::Sum(c)
-                        | DirectAggKind::Avg(c) => match single_agg_col {
-                            None => single_agg_col = Some(c.as_str()),
-                            Some(prev) if prev == c.as_str() => {}
-                            Some(_) => {
-                                eligible_eq_agg = false;
-                                break;
+                        DirectAggKind::Count(c) | DirectAggKind::Sum(c) | DirectAggKind::Avg(c) => {
+                            match single_agg_col {
+                                None => single_agg_col = Some(c.as_str()),
+                                Some(prev) if prev == c.as_str() => {}
+                                Some(_) => {
+                                    eligible_eq_agg = false;
+                                    break;
+                                }
                             }
-                        },
+                        }
                         DirectAggKind::Min(_) | DirectAggKind::Max(_) => {
                             eligible_eq_agg = false;
                             break;
@@ -2071,8 +2106,7 @@ impl AmorphicTableStorage {
                     && b.epoch == cur_epoch
                     && b.exact
                 {
-                    let out_names: Vec<String> =
-                        agg_specs.iter().map(|(_, o)| o.clone()).collect();
+                    let out_names: Vec<String> = agg_specs.iter().map(|(_, o)| o.clone()).collect();
                     let mut out_row = Vec::with_capacity(agg_specs.len());
                     for (kind, _) in &agg_specs {
                         let v = match kind {
@@ -2138,7 +2172,7 @@ impl AmorphicTableStorage {
                 })
                 .collect();
 
-            let store = self.store.read().ok()?;
+            let store = self.store.read_for_table(table).ok()?;
             let mut row_cnt_total = 0u64;
             let mut non_numeric_abort = false;
             store.for_each_record_equal(&eq_col, &amorphic_val, |r| {
@@ -2224,11 +2258,7 @@ impl AmorphicTableStorage {
                         }) {
                             return Some(found);
                         }
-                        if reg
-                            .by_table
-                            .get(table)
-                            .is_some_and(|l| l.len() >= 16)
-                        {
+                        if reg.by_table.get(table).is_some_and(|l| l.len() >= 16) {
                             return None;
                         }
                         let next_id = reg.next_spec_id.saturating_add(1);
@@ -2338,7 +2368,10 @@ impl AmorphicTableStorage {
 
 impl TableStorage for AmorphicTableStorage {
     fn scan(&self, table: &str) -> QueryResult<Vec<RowData>> {
-        let store = self.store.read().map_err(conversions::lock_error)?;
+        let store = self
+            .store
+            .read_for_table(table)
+            .map_err(conversions::lock_error)?;
         let columns = self.get_schema_columns(&store, table)?;
 
         let mut rows: Vec<RowData> = store

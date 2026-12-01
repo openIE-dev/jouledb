@@ -40,14 +40,20 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"valid":true,"non_arbiter":true}`))
 		case "/api/v1/scholar/conformance":
 			_, _ = w.Write([]byte(`{"ok":true,"self_verified":true}`))
+		case "/api/v1/scholar/ingest":
+			_, _ = w.Write([]byte(`{"ok":true,"report":{"seam":"openie_tv","ingested_new":2}}`))
+		case "/api/v1/scholar/checkpoint":
+			_, _ = w.Write([]byte(`{"ok":true,"durable":true}`))
+		case "/api/v1/scholar/status":
+			_, _ = w.Write([]byte(`{"ok":true,"durable":true,"status":{"mitotic_splits_total":256}}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.29.0" {
-		t.Fatalf("expected Version 0.29.0, got %s", Version)
+	if Version != "0.30.0" {
+		t.Fatalf("expected Version 0.30.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -68,6 +74,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	conf, err := c.ScholarConformance(ctx)
 	if err != nil || conf["self_verified"] != true {
 		t.Fatalf("conformance error: %v", err)
+	}
+	tv, err := c.IngestScholarTvSeam(ctx, map[string]any{"film_id": "tv-01"}, "w1")
+	if err != nil || tv["ok"] != true {
+		t.Fatalf("tv seam error: %v", err)
+	}
+	ck, err := c.CheckpointScholar(ctx)
+	if err != nil || ck["durable"] != true {
+		t.Fatalf("checkpoint error: %v", err)
+	}
+	st, err := c.ScholarStatus(ctx)
+	if err != nil || st["durable"] != true {
+		t.Fatalf("status error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

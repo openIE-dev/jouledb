@@ -117,6 +117,8 @@ impl RaplSysfsChannel {
 #[derive(Clone)]
 pub struct ScholarMorphicRuntime {
     store: Arc<RwLock<DeformableAttractorStore>>,
+    world_branches: Arc<RwLock<HashMap<String, DeformableAttractorStore>>>,
+    jms1_path: Option<PathBuf>,
     five_axis_claims: Arc<RwLock<joule_db_amorphic::scholar_morphic::MorphicClaimStore>>,
     rapl_channels: Arc<Vec<RaplSysfsChannel>>,
     signing_key: Arc<SigningKey>,
@@ -132,17 +134,42 @@ impl Default for ScholarMorphicRuntime {
 
 impl ScholarMorphicRuntime {
     pub fn new() -> Self {
+        Self::with_optional_jms1(None)
+    }
+
+    /// Open a persistent `ScholarMorphicRuntime` backed by `<data_dir>/morphic_distinction.jms1`.
+    #[must_use]
+    pub fn open_durable(data_dir: &std::path::Path) -> Self {
+        let jms1 = data_dir.join("morphic_distinction.jms1");
+        Self::with_optional_jms1(Some(jms1))
+    }
+
+    fn with_optional_jms1(jms1_path: Option<PathBuf>) -> Self {
         let seed_bytes: [u8; 32] = std::env::var("JOULEDB_PPD_SIGNING_SEED_HEX")
             .ok()
             .and_then(|s| hex::decode(s.trim()).ok())
             .and_then(|v| <[u8; 32]>::try_from(v.as_slice()).ok())
-            .unwrap_or_else(|| *blake3::hash(b"jouledb-scholar-ppd-self-checked-node-v1").as_bytes());
+            .unwrap_or_else(|| {
+                *blake3::hash(b"jouledb-scholar-ppd-self-checked-node-v1").as_bytes()
+            });
         let kid = std::env::var("JOULEDB_PPD_SIGNING_KID")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| "jouledb-scholar-ppd-node-v1".to_string());
-        Self {
-            store: Arc::new(RwLock::new(DeformableAttractorStore::new())),
+        let loaded_store = match jms1_path.as_deref() {
+            Some(p) if p.exists() => match DeformableAttractorStore::load_jms1_file(p) {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!("failed to load {}: {e} (starting empty)", p.display());
+                    DeformableAttractorStore::new()
+                }
+            },
+            _ => DeformableAttractorStore::new(),
+        };
+        let rt = Self {
+            store: Arc::new(RwLock::new(loaded_store)),
+            world_branches: Arc::new(RwLock::new(HashMap::new())),
+            jms1_path,
             five_axis_claims: Arc::new(RwLock::new(
                 joule_db_amorphic::scholar_morphic::MorphicClaimStore::new(),
             )),
@@ -150,7 +177,147 @@ impl ScholarMorphicRuntime {
             signing_key: Arc::new(SigningKey::from_bytes(&seed_bytes)),
             signing_kid: Arc::new(kid),
             cose_envelopes: Arc::new(RwLock::new(HashMap::new())),
+        };
+        rt
+    }
+
+    /// Lazy 5th-sort `FORK WORLD` hook: `0 ns` fast-path when parent morphic store is empty!
+    pub fn fork_world_morphic(&self, parent: &str, child: &str) {
+        if child.eq_ignore_ascii_case("main") {
+            return;
         }
+        let parent_snap = if parent.eq_ignore_ascii_case("main") {
+            self.store
+                .read()
+                .ok()
+                .filter(|g| g.state_count() > 0)
+                .map(|g| g.clone())
+        } else {
+            self.world_branches
+                .read()
+                .ok()
+                .and_then(|m| m.get(parent).cloned())
+                .or_else(|| {
+                    self.store
+                        .read()
+                        .ok()
+                        .filter(|g| g.state_count() > 0)
+                        .map(|g| g.clone())
+                })
+        };
+        if let Some(snap) = parent_snap
+            && let Ok(mut wmap) = self.world_branches.write()
+        {
+            wmap.insert(child.to_string(), snap);
+        }
+    }
+
+    pub fn morphic_root_for_world(&self, world: &str) -> String {
+        if !world.eq_ignore_ascii_case("main")
+            && let Ok(wmap) = self.world_branches.read()
+            && let Some(ws) = wmap.get(world)
+        {
+            return ws.morphic_state_root_hex();
+        }
+        self.store
+            .read()
+            .map(|g| g.morphic_state_root_hex())
+            .unwrap_or_else(|_| "0".repeat(64))
+    }
+
+    pub fn diff_world_morphic(&self, world: &str, parent: &str) -> (usize, String) {
+        let cur_root = self.morphic_root_for_world(world);
+        let Ok(wmap) = self.world_branches.read() else {
+            return (0, cur_root);
+        };
+        let Some(ws) = wmap.get(world) else {
+            return (0, cur_root);
+        };
+        let parent_count = if parent.eq_ignore_ascii_case("main") {
+            self.store.read().map(|g| g.state_count()).unwrap_or(0)
+        } else {
+            wmap.get(parent).map(|p| p.state_count()).unwrap_or(0)
+        };
+        (ws.state_count().saturating_sub(parent_count), cur_root)
+    }
+
+    /// Commutative 5th-sort `MERGE WORLD` hook (`non_arbiter = true`, content-addressed set union).
+    pub fn merge_world_morphic(&self, source_world: &str, target_world: &str) -> (usize, String) {
+        let src_opt = self
+            .world_branches
+            .read()
+            .ok()
+            .and_then(|m| m.get(source_world).cloned());
+        let Some(src_store) = src_opt else {
+            return (0, self.morphic_root_for_world(target_world));
+        };
+        if target_world.eq_ignore_ascii_case("main") {
+            if let Ok(mut main_g) = self.store.write() {
+                let rep = main_g.merge_from(&src_store);
+                if let Some(ref p) = self.jms1_path {
+                    let _ = main_g.save_jms1_file(p);
+                }
+                return (rep.merged_new_states, rep.target_morphic_root_hex);
+            }
+        } else if let Ok(mut wmap) = self.world_branches.write() {
+            let base = self.store.read().map(|g| g.clone()).unwrap_or_default();
+            let tgt = wmap.entry(target_world.to_string()).or_insert(base);
+            let rep = tgt.merge_from(&src_store);
+            return (rep.merged_new_states, rep.target_morphic_root_hex);
+        }
+        (0, self.morphic_root_for_world(target_world))
+    }
+
+    pub fn drop_world_morphic(&self, world: &str) {
+        if !world.eq_ignore_ascii_case("main")
+            && let Ok(mut wmap) = self.world_branches.write()
+        {
+            wmap.remove(world);
+        }
+    }
+
+    /// Atomically checkpoint `main` into `morphic_distinction.jms1` (or an explicit override path).
+    pub fn checkpoint_jms1(
+        &self,
+        custom_path: Option<&std::path::Path>,
+    ) -> Result<JsonValue, String> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+        let target_path = custom_path
+            .map(PathBuf::from)
+            .or_else(|| self.jms1_path.clone())
+            .unwrap_or_else(|| std::env::temp_dir().join("jouledb_morphic_distinction.jms1"));
+        let bytes = guard.save_jms1_file(&target_path)?;
+        let st = guard.status_snapshot();
+        Ok(json!({
+            "ok": true,
+            "jms1_path": target_path.to_string_lossy(),
+            "bytes_written": bytes,
+            "status": st,
+            "ppd_receipt_tag": PPD_RECEIPT_TAG,
+            "provenance_posture": SELF_CHECKED_PROVENANCE_LABEL,
+        }))
+    }
+
+    pub fn status_json(&self) -> Result<JsonValue, String> {
+        let guard = self
+            .store
+            .read()
+            .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+        let st = guard.status_snapshot();
+        let branched_worlds = self.world_branches.read().map(|m| m.len()).unwrap_or(0);
+        Ok(json!({
+            "ok": true,
+            "durable": self.jms1_path.is_some(),
+            "jms1_path": self.jms1_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            "branched_worlds": branched_worlds,
+            "ppd_receipt_tag": PPD_RECEIPT_TAG,
+            "provenance_posture": SELF_CHECKED_PROVENANCE_LABEL,
+            "verifying_key_hex": self.verifying_key_hex(),
+            "status": st,
+        }))
     }
 
     #[must_use]
@@ -177,7 +344,12 @@ impl ScholarMorphicRuntime {
 
     fn diff_rapl_joules(&self, before: &[u64], after: &[u64]) -> f64 {
         let mut total_uj = 0u128;
-        for ((ch, &b), &a) in self.rapl_channels.iter().zip(before.iter()).zip(after.iter()) {
+        for ((ch, &b), &a) in self
+            .rapl_channels
+            .iter()
+            .zip(before.iter())
+            .zip(after.iter())
+        {
             let d = if a >= b {
                 a - b
             } else if ch.max_range_uj > b {
@@ -331,8 +503,8 @@ impl ScholarMorphicRuntime {
             .map_err(|e| format!("invalid cose_sign1_hex: {e}"))?;
         let vk: VerifyingKey = match verifying_key_hex.map(str::trim).filter(|s| !s.is_empty()) {
             Some(vk_hex) => {
-                let raw = hex::decode(vk_hex)
-                    .map_err(|e| format!("invalid verifying_key_hex: {e}"))?;
+                let raw =
+                    hex::decode(vk_hex).map_err(|e| format!("invalid verifying_key_hex: {e}"))?;
                 let arr: [u8; 32] = raw
                     .as_slice()
                     .try_into()
@@ -390,88 +562,117 @@ impl ScholarMorphicRuntime {
         }))
     }
 
-    pub fn ingest_json_dispatch(&self, req: &ScholarIngestHttpRequest) -> Result<SeamIngestReport, String> {
+    pub fn ingest_json_dispatch(
+        &self,
+        req: &ScholarIngestHttpRequest,
+    ) -> Result<SeamIngestReport, String> {
+        let apply_on_store =
+            |guard: &mut DeformableAttractorStore| -> Result<SeamIngestReport, String> {
+                match req.seam.trim().to_ascii_lowercase().as_str() {
+                    "scholar_ask" | "scholar" | "commons" => {
+                        let payload = req.payload.as_ref().ok_or_else(|| {
+                            "missing `payload` JSON for `scholar_ask` seam".to_string()
+                        })?;
+                        Ok(guard.ingest_scholar_ask_json(payload))
+                    }
+                    "podcast_rss" | "rss" | "radio_rss" => {
+                        let xml = req.raw_text.as_deref().ok_or_else(|| {
+                            "missing `raw_text` XML for `podcast_rss` seam".to_string()
+                        })?;
+                        Ok(guard.ingest_podcast_rss_xml(xml))
+                    }
+                    "webvtt" | "vtt" => {
+                        let vtt = req
+                            .raw_text
+                            .as_deref()
+                            .ok_or_else(|| "missing `raw_text` for `webvtt` seam".to_string())?;
+                        let media_id = req.media_id.as_deref().unwrap_or("webvtt_stream");
+                        let base_uri = req
+                            .base_uri
+                            .as_deref()
+                            .unwrap_or("https://research.openie.dev/radio/");
+                        let owner = req
+                            .channel_owner
+                            .as_deref()
+                            .unwrap_or("OpenIE Research Radio");
+                        let dur_ms = req.media_duration_ms.unwrap_or(0);
+                        Ok(guard.ingest_webvtt_transcript(media_id, base_uri, owner, dur_ms, vtt))
+                    }
+                    "bilibili" | "bilibili_wild" => {
+                        let payload = req.payload.as_ref().ok_or_else(|| {
+                            "missing `payload` JSON for `bilibili` seam".to_string()
+                        })?;
+                        Ok(guard.ingest_bilibili_seam_json(payload))
+                    }
+                    "openie_tv" | "tv" | "wai_tv" => {
+                        let payload = req.payload.as_ref().ok_or_else(|| {
+                            "missing `payload` JSON for `openie_tv` seam".to_string()
+                        })?;
+                        Ok(guard.ingest_openie_tv_seam_json(payload))
+                    }
+                    "claims" | "raw" | "" => {
+                        let mut ingested_new = 0usize;
+                        let mut dedup = 0usize;
+                        let mut sample_cids = Vec::new();
+                        for c in &req.claims {
+                            let (cid, is_new, _) = guard.ingest_state(c.clone());
+                            if is_new {
+                                ingested_new += 1;
+                            } else {
+                                dedup += 1;
+                            }
+                            if sample_cids.len() < 5 {
+                                sample_cids.push(cid);
+                            }
+                        }
+                        let frustrated_basins = guard
+                            .basin_summaries()
+                            .iter()
+                            .filter(|b| b.frustration_index > 0.0)
+                            .count();
+                        Ok(SeamIngestReport {
+                            seam: "claims".to_string(),
+                            ingested_new,
+                            deduplicated_existing: dedup,
+                            total_states_in_store: guard.state_count(),
+                            active_basins: guard.active_basin_count(),
+                            frustrated_basins,
+                            sample_content_cids: sample_cids,
+                        })
+                    }
+                    other => Err(format!(
+                        "unsupported seam `{other}` (expected `scholar_ask`, `podcast_rss`, `webvtt`, `bilibili`, `openie_tv`, or `claims`)"
+                    )),
+                }
+            };
+
+        if let Some(w) = req
+            .world
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("main"))
+        {
+            let base_snap = self
+                .store
+                .read()
+                .map(|g| g.clone())
+                .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
+            let mut wmap = self
+                .world_branches
+                .write()
+                .map_err(|_| "ScholarMorphicRuntime world_branches lock poisoned".to_string())?;
+            let ws = wmap.entry(w.to_string()).or_insert(base_snap);
+            return apply_on_store(ws);
+        }
+
         let mut guard = self
             .store
             .write()
             .map_err(|_| "ScholarMorphicRuntime lock poisoned".to_string())?;
-
-        match req.seam.trim().to_ascii_lowercase().as_str() {
-            "scholar_ask" | "scholar" | "commons" => {
-                let payload = req
-                    .payload
-                    .as_ref()
-                    .ok_or_else(|| "missing `payload` JSON for `scholar_ask` seam".to_string())?;
-                Ok(guard.ingest_scholar_ask_json(payload))
-            }
-            "podcast_rss" | "rss" | "radio_rss" => {
-                let xml = req
-                    .raw_text
-                    .as_deref()
-                    .ok_or_else(|| "missing `raw_text` XML for `podcast_rss` seam".to_string())?;
-                Ok(guard.ingest_podcast_rss_xml(xml))
-            }
-            "webvtt" | "vtt" => {
-                let vtt = req
-                    .raw_text
-                    .as_deref()
-                    .ok_or_else(|| "missing `raw_text` for `webvtt` seam".to_string())?;
-                let media_id = req.media_id.as_deref().unwrap_or("webvtt_stream");
-                let base_uri = req
-                    .base_uri
-                    .as_deref()
-                    .unwrap_or("https://research.openie.dev/radio/");
-                let owner = req
-                    .channel_owner
-                    .as_deref()
-                    .unwrap_or("OpenIE Research Radio");
-                let dur_ms = req.media_duration_ms.unwrap_or(0);
-                Ok(guard.ingest_webvtt_transcript(media_id, base_uri, owner, dur_ms, vtt))
-            }
-            "bilibili" | "bilibili_wild" => {
-                let payload = req
-                    .payload
-                    .as_ref()
-                    .ok_or_else(|| "missing `payload` JSON for `bilibili` seam".to_string())?;
-                Ok(guard.ingest_bilibili_seam_json(payload))
-            }
-            "claims" | "raw" | "" => {
-                let mut ingested_new = 0usize;
-                let mut dedup = 0usize;
-                let mut sample_cids = Vec::new();
-                for c in &req.claims {
-                    let (cid, is_new, _) = guard.ingest_state(c.clone());
-                    if is_new {
-                        ingested_new += 1;
-                    } else {
-                        dedup += 1;
-                    }
-                    if sample_cids.len() < 5 {
-                        sample_cids.push(cid);
-                    }
-                }
-                let frustrated_basins = guard
-                    .basin_summaries()
-                    .iter()
-                    .filter(|b| b.frustration_index > 0.0)
-                    .count();
-                Ok(SeamIngestReport {
-                    seam: "claims".to_string(),
-                    ingested_new,
-                    deduplicated_existing: dedup,
-                    total_states_in_store: guard.state_count(),
-                    active_basins: guard.active_basin_count(),
-                    frustrated_basins,
-                    sample_content_cids: sample_cids,
-                })
-            }
-            other => Err(format!(
-                "unsupported seam `{other}` (expected `scholar_ask`, `podcast_rss`, `webvtt`, `bilibili`, or `claims`)"
-            )),
-        }
+        apply_on_store(&mut guard)
     }
 
-    /// Expose `sys_morphic_claims`, `sys_distinction_receipts`, and `sys_morphic_basins` directly to SQL!
+    /// Expose `sys_morphic_claims`, `sys_distinction_receipts`, `sys_morphic_basins`, and `sys_morphic_status` directly to SQL!
     pub fn try_virtual_table(&self, name: &str) -> Option<(Vec<String>, Vec<Vec<JsonValue>>)> {
         let clean = name
             .trim()
@@ -483,8 +684,50 @@ impl ScholarMorphicRuntime {
             "sys_morphic_claims" => Some(self.virtual_table_claims()),
             "sys_distinction_receipts" => Some(self.virtual_table_receipts()),
             "sys_morphic_basins" => Some(self.virtual_table_basins()),
+            "sys_morphic_status" => Some(self.virtual_table_status()),
             _ => None,
         }
+    }
+
+    pub fn virtual_table_status(&self) -> (Vec<String>, Vec<Vec<JsonValue>>) {
+        let cols = vec![
+            "durable".into(),
+            "total_states".into(),
+            "active_basins".into(),
+            "coarse_roots_active".into(),
+            "mitotic_roots_split".into(),
+            "mitotic_splits_total".into(),
+            "frustrated_basins".into(),
+            "receipts_total".into(),
+            "accessible_tv_states".into(),
+            "eu_ai_act_art50_states".into(),
+            "branched_worlds".into(),
+            "morphic_state_root_hex".into(),
+            "receipt_merkle_root_hex".into(),
+        ];
+        let branched = self.world_branches.read().map(|m| m.len()).unwrap_or(0);
+        let rows = match self.store.read() {
+            Ok(g) => {
+                let st = g.status_snapshot();
+                vec![vec![
+                    json!(self.jms1_path.is_some()),
+                    json!(st.total_states),
+                    json!(st.active_basins),
+                    json!(st.coarse_roots_active),
+                    json!(st.mitotic_roots_split),
+                    json!(st.mitotic_splits_total),
+                    json!(st.frustrated_basins),
+                    json!(st.receipts_total),
+                    json!(st.accessible_tv_states),
+                    json!(st.eu_ai_act_art50_states),
+                    json!(branched),
+                    json!(st.morphic_state_root_hex),
+                    json!(st.receipt_merkle_root_hex),
+                ]]
+            }
+            Err(_) => Vec::new(),
+        };
+        (cols, rows)
     }
 
     pub fn virtual_table_claims(&self) -> (Vec<String>, Vec<Vec<JsonValue>>) {
@@ -643,10 +886,15 @@ impl ScholarMorphicRuntime {
 
 pub fn is_morphic_sql(sql: &str) -> bool {
     let trimmed = sql.trim_start();
-    let up: String = trimmed.chars().take(32).collect::<String>().to_ascii_uppercase();
+    let up: String = trimmed
+        .chars()
+        .take(32)
+        .collect::<String>()
+        .to_ascii_uppercase();
     up.starts_with("MORPHIC ")
         || up.starts_with("SHOW DISTINCTION RECEIPTS")
         || up.starts_with("SHOW MORPHIC BASINS")
+        || up.starts_with("SHOW MORPHIC STATUS")
         || up.starts_with("SHOW SCHOLAR CONFORMANCE")
 }
 
@@ -660,11 +908,64 @@ pub fn execute_morphic_sql(
 
     if upper.starts_with("SHOW DISTINCTION RECEIPTS") {
         let (columns, rows) = rt.virtual_table_receipts();
-        return Ok(ok_query_resp(columns, rows, None, start.elapsed().as_millis() as u64, None));
+        return Ok(ok_query_resp(
+            columns,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
     }
     if upper.starts_with("SHOW MORPHIC BASINS") {
         let (columns, rows) = rt.virtual_table_basins();
-        return Ok(ok_query_resp(columns, rows, None, start.elapsed().as_millis() as u64, None));
+        return Ok(ok_query_resp(
+            columns,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
+    }
+    if upper.starts_with("SHOW MORPHIC STATUS") {
+        let (columns, rows) = rt.virtual_table_status();
+        return Ok(ok_query_resp(
+            columns,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
+    }
+    if upper.starts_with("MORPHIC CHECKPOINT") {
+        let tail = trimmed
+            .get("MORPHIC CHECKPOINT".len()..)
+            .unwrap_or("")
+            .trim();
+        let custom_p = extract_first_single_quoted(tail).map(PathBuf::from);
+        let ck = rt
+            .checkpoint_jms1(custom_p.as_deref())
+            .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+        let cols = vec![
+            "jms1_path".into(),
+            "bytes_written".into(),
+            "total_states".into(),
+            "mitotic_splits_total".into(),
+            "morphic_state_root_hex".into(),
+        ];
+        let rows = vec![vec![
+            ck["jms1_path"].clone(),
+            ck["bytes_written"].clone(),
+            ck["status"]["total_states"].clone(),
+            ck["status"]["mitotic_splits_total"].clone(),
+            ck["status"]["morphic_state_root_hex"].clone(),
+        ]];
+        return Ok(ok_query_resp(
+            cols,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
     }
     if upper.starts_with("SHOW SCHOLAR CONFORMANCE") {
         let v = ScholarMorphicRuntime::conformance_vector_json()
@@ -689,7 +990,13 @@ pub fn execute_morphic_sql(
             v["cose_byte_len"].clone(),
             v["self_verified"].clone(),
         ]];
-        return Ok(ok_query_resp(cols, rows, None, start.elapsed().as_millis() as u64, None));
+        return Ok(ok_query_resp(
+            cols,
+            rows,
+            None,
+            start.elapsed().as_millis() as u64,
+            None,
+        ));
     }
 
     if let Some(rest_idx) = find_prefix_ci(trimmed, "MORPHIC VERIFY ") {
@@ -753,7 +1060,7 @@ pub fn execute_morphic_sql(
                 1,
             )
         })?;
-        let req = match kind_tok.to_ascii_uppercase().as_str() {
+        let mut req = match kind_tok.to_ascii_uppercase().as_str() {
             "SCHOLAR" | "SCHOLAR_ASK" | "COMMONS" => {
                 let v: JsonValue = serde_json::from_str(&lit).map_err(|e| {
                     QueryErrorResponse::syntax_error(&format!("invalid SCHOLAR JSON: {e}"), 1, 1)
@@ -780,6 +1087,16 @@ pub fn execute_morphic_sql(
                 })?;
                 ScholarIngestHttpRequest {
                     seam: "bilibili".into(),
+                    payload: Some(v),
+                    ..Default::default()
+                }
+            }
+            "TV" | "OPENIE_TV" | "WAI_TV" => {
+                let v: JsonValue = serde_json::from_str(&lit).map_err(|e| {
+                    QueryErrorResponse::syntax_error(&format!("invalid OPENIE_TV JSON: {e}"), 1, 1)
+                })?;
+                ScholarIngestHttpRequest {
+                    seam: "openie_tv".into(),
                     payload: Some(v),
                     ..Default::default()
                 }
@@ -817,6 +1134,15 @@ pub fn execute_morphic_sql(
                 ));
             }
         };
+
+        let tail_after = after_first_single_quoted(after_kind);
+        let tail_toks: Vec<&str> = tail_after.split_whitespace().collect();
+        for win in tail_toks.windows(3) {
+            if win[0].eq_ignore_ascii_case("IN") && win[1].eq_ignore_ascii_case("WORLD") {
+                req.world = Some(win[2].trim_matches('\'').trim_matches('"').to_string());
+                break;
+            }
+        }
 
         let rep = rt
             .ingest_json_dispatch(&req)
@@ -1021,9 +1347,12 @@ fn parse_uint_clause(tail: &str, kw_upper: &str) -> Option<usize> {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ScholarIngestHttpRequest {
-    /// `"scholar_ask"` | `"podcast_rss"` | `"webvtt"` | `"bilibili"` | `"claims"`
+    /// `"scholar_ask"` | `"podcast_rss"` | `"webvtt"` | `"bilibili"` | `"openie_tv"` | `"claims"`
     #[serde(default)]
     pub seam: String,
+    /// Optional isolated `WorldCommit` branch name (`None` or `"main"` targets durable `main`).
+    #[serde(default)]
+    pub world: Option<String>,
     #[serde(default)]
     pub payload: Option<JsonValue>,
     #[serde(default)]
@@ -1194,7 +1523,12 @@ async fn handle_scholar_list_basins(
 
 fn parse_modality_tag(raw: Option<&str>) -> joule_db_amorphic::scholar_morphic::ModalityTag {
     use joule_db_amorphic::scholar_morphic::ModalityTag;
-    match raw.unwrap_or("document").trim().to_ascii_lowercase().as_str() {
+    match raw
+        .unwrap_or("document")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "audio" | "spoken" => ModalityTag::Audio,
         "video" => ModalityTag::Video,
         "image" => ModalityTag::Image,
@@ -1221,7 +1555,9 @@ fn parse_stance_polarity(raw: Option<&str>) -> joule_db_amorphic::scholar_morphi
     }
 }
 
-fn parse_spatial_locator(val: Option<&JsonValue>) -> joule_db_amorphic::scholar_morphic::SpatialLocator {
+fn parse_spatial_locator(
+    val: Option<&JsonValue>,
+) -> joule_db_amorphic::scholar_morphic::SpatialLocator {
     use joule_db_amorphic::scholar_morphic::SpatialLocator;
     let Some(v) = val else {
         return SpatialLocator::None;
@@ -1307,7 +1643,10 @@ pub fn execute_five_axis_distinguish_claims(
     };
 
     let mut ingested_addresses: Vec<String> = Vec::new();
-    let needs_write = args.get("claims").and_then(JsonValue::as_array).is_some_and(|a| !a.is_empty())
+    let needs_write = args
+        .get("claims")
+        .and_then(JsonValue::as_array)
+        .is_some_and(|a| !a.is_empty())
         || args.get("bilibili_seam").is_some_and(|v| !v.is_null())
         || args.get("podcast_seam").is_some_and(|v| !v.is_null())
         || args
@@ -1344,7 +1683,10 @@ pub fn execute_five_axis_distinguish_claims(
                     .and_then(JsonValue::as_str)
                     .unwrap_or("scholar://inline")
                     .to_string();
-                let t_start_ms = item.get("t_start_ms").and_then(JsonValue::as_u64).unwrap_or(0);
+                let t_start_ms = item
+                    .get("t_start_ms")
+                    .and_then(JsonValue::as_u64)
+                    .unwrap_or(0);
                 let t_end_ms = item
                     .get("t_end_ms")
                     .and_then(JsonValue::as_u64)
@@ -1511,6 +1853,39 @@ async fn handle_morphic_distinguish_claims_http(
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+struct ScholarCheckpointHttpRequest {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+async fn handle_scholar_checkpoint(
+    State(rt): State<Arc<ScholarMorphicRuntime>>,
+    body: Option<Json<ScholarCheckpointHttpRequest>>,
+) -> impl IntoResponse {
+    let custom_path = body
+        .and_then(|Json(b)| b.path)
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    match rt.checkpoint_jms1(custom_path.as_deref()) {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
+async fn handle_scholar_status(State(rt): State<Arc<ScholarMorphicRuntime>>) -> impl IntoResponse {
+    match rt.status_json() {
+        Ok(res) => (StatusCode::OK, Json(res)),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "ok": false, "error": err })),
+        ),
+    }
+}
+
 pub fn scholar_morphic_router(rt: Arc<ScholarMorphicRuntime>) -> Router {
     Router::new()
         .route("/api/v1/scholar/ingest", post(handle_scholar_ingest))
@@ -1523,7 +1898,15 @@ pub fn scholar_morphic_router(rt: Arc<ScholarMorphicRuntime>) -> Router {
             "/api/v1/scholar/conformance",
             get(handle_scholar_conformance),
         )
-        .route("/api/v1/scholar/receipts", get(handle_scholar_list_receipts))
+        .route(
+            "/api/v1/scholar/checkpoint",
+            post(handle_scholar_checkpoint),
+        )
+        .route("/api/v1/scholar/status", get(handle_scholar_status))
+        .route(
+            "/api/v1/scholar/receipts",
+            get(handle_scholar_list_receipts),
+        )
         .route("/api/v1/scholar/basins", get(handle_scholar_list_basins))
         .route(
             "/api/v1/morphic/distinguish",

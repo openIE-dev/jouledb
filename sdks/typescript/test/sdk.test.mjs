@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.29.0 client query, world snapshots, scholar COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.29.0");
+test("@openie/jouledb v0.30.0 client query, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.30.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -58,6 +58,10 @@ test("@openie/jouledb v0.29.0 client query, world snapshots, scholar COSE_Sign1 
       res.end(JSON.stringify({ ok: true, self_verified: true, ppd_receipt_tag: "scholar-jouledb-ppd/1", cose_byte_len: 579 }));
     } else if (req.url === "/api/v1/scholar/basins") {
       res.end(JSON.stringify({ ok: true, active_basins: 2, basins: [{ basin_id: 7, frustration_index: 0.5 }] }));
+    } else if (req.url === "/api/v1/scholar/checkpoint") {
+      res.end(JSON.stringify({ ok: true, durable: true, bytes_written: 16400 }));
+    } else if (req.url === "/api/v1/scholar/status") {
+      res.end(JSON.stringify({ ok: true, durable: true, status: { total_states: 25000, mitotic_splits_total: 256, accessible_tv_states: 4 } }));
     } else if (req.url === "/api/v1/morphic/distinguish") {
       res.end(JSON.stringify({
         ok: true,
@@ -125,6 +129,12 @@ test("@openie/jouledb v0.29.0 client query, world snapshots, scholar COSE_Sign1 
     assert.equal(sc.self_verified, true);
     const sb = await db.listMorphicBasins();
     assert.equal(sb.active_basins, 2);
+    const stv = await db.ingestScholarTvSeam({ film_id: "tv-01", cut: "90s" }, { world: "w1" });
+    assert.equal(stv.ok, true);
+    const sck = await db.checkpointScholar();
+    assert.equal(sck.durable, true);
+    const sst = await db.scholarStatus();
+    assert.equal(sst.status.mitotic_splits_total, 256);
     const mc = await db.distinguishMorphicClaims("flux pinning", { topK: 4 });
     assert.equal(mc.non_arbiter, true);
     assert.equal(mc.footprint.hologram_bytes, 1280);

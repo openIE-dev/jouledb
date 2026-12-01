@@ -303,6 +303,15 @@ impl TableColumns {
         }
     }
 
+    /// Insert sparsely-decoded columns (`load_columns_into_selected`) without running full-segment
+    /// `zone_of` scans or populating `self.zones` from zero-initialized non-selected slots.
+    pub fn insert_decoded_columns_no_zones(&mut self, len: usize, decoded: Vec<(String, Col)>) {
+        self.len = len;
+        for (name, col) in decoded {
+            self.cols.insert(name, col);
+        }
+    }
+
     pub fn from_proto_cols(
         col_order: Vec<String>,
         cols: HashMap<String, Col>,
@@ -1607,6 +1616,11 @@ fn morsel_sel_prep(t: &TableColumns, preds: &[PrepPred], s: usize, e: usize) -> 
         return None;
     }
     let mut sel: Vec<u32> = (s as u32..e as u32).collect();
+    retain_sel_by_prep_preds(&live, &mut sel);
+    Some(sel)
+}
+
+fn retain_sel_by_prep_preds(live: &[&PrepPred<'_>], sel: &mut Vec<u32>) {
     for p in live {
         match p {
             PrepPred::IntCmp {
@@ -1626,7 +1640,7 @@ fn morsel_sel_prep(t: &TableColumns, preds: &[PrepPred], s: usize, e: usize) -> 
             PrepPred::TextEqCode { codes, code } => match code {
                 None => {
                     sel.clear();
-                    return Some(sel);
+                    return;
                 }
                 Some(tcode) => {
                     let tc = *tcode;
@@ -1657,7 +1671,6 @@ fn morsel_sel_prep(t: &TableColumns, preds: &[PrepPred], s: usize, e: usize) -> 
             break;
         }
     }
-    Some(sel)
 }
 
 // ============================================================================
@@ -2052,7 +2065,6 @@ impl<'a> FlatVColF64Prog<'a> {
 }
 
 impl<'a> VCol<'a> {
-
     #[inline]
     fn str_ref_at(&'a self, i: usize) -> Option<&'a str> {
         match self {
@@ -4970,6 +4982,20 @@ fn eval_segment_where(seg_tc: &TableColumns, raw_preds: &[Pred]) -> Option<Optio
     }
 }
 
+fn eval_segment_where_subset(
+    seg_tc: &TableColumns,
+    raw_preds: &[Pred],
+    mut rows: Vec<u32>,
+) -> Option<Vec<u32>> {
+    if raw_preds.is_empty() || rows.is_empty() {
+        return Some(rows);
+    }
+    let preds = prepare_preds(seg_tc, raw_preds)?;
+    let refs: Vec<&PrepPred<'_>> = preds.iter().collect();
+    retain_sel_by_prep_preds(&refs, &mut rows);
+    Some(rows)
+}
+
 #[inline]
 fn mix64(mut h: u64) -> u64 {
     h ^= h >> 30;
@@ -6468,10 +6494,8 @@ pub fn execute_segmented(
         .filter(|c| rest_col_set.contains(*c))
         .cloned()
         .collect();
-    let where_needed_later_vec: Vec<&str> = where_cols_needed_later
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let where_needed_later_vec: Vec<&str> =
+        where_cols_needed_later.iter().map(String::as_str).collect();
     rest_col_set.retain(|c| !where_col_set.contains(c));
     let where_cols: Vec<&str> = where_col_set.iter().map(String::as_str).collect();
     let rest_cols: Vec<&str> = rest_col_set.iter().map(String::as_str).collect();
@@ -6679,9 +6703,7 @@ pub fn execute_segmented(
                 if where_needed_later_vec.is_empty() {
                     return Some((empty_tc(), None));
                 }
-                let tc = dt
-                    .load_segment_columns(si, &where_needed_later_vec)
-                    .ok()?;
+                let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
                 return Some((tc, None));
             }
             if raw_text_cmp_only_cols.is_empty() {
@@ -6690,21 +6712,11 @@ pub fn execute_segmented(
                 return Some((seg_tc, sel));
             }
 
-            // Evaluate numeric/non-raw `WHERE` predicates first (`Q06`: `l_discount` + `l_quantity` -> ~4%!),
-            // then filter surviving rows against raw `.jcol` text slices with `0` `Arc<str>` allocations!
-            let (seg_tc, mut cur_sel): (TableColumns, Option<Vec<u32>>) =
-                if non_raw_where_cols.is_empty() {
-                    (empty_tc(), None)
-                } else {
-                    let tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
-                    let s = eval_segment_where(&tc, &non_raw_preds)?;
-                    if let Some(ref v) = s
-                        && v.is_empty()
-                    {
-                        return Some((tc, s));
-                    }
-                    (tc, s)
-                };
+            // Evaluate zero-`Arc<str>` raw `.jcol` dictionary predicates (`l_shipdate` in `Q06`, `Q14`, `Q15`)
+            // FIRST (`0` `ALP1` float divisions!), then selectively decode `non_raw_where_cols` (`l_discount`,
+            // `l_quantity` in `Q06`) ONLY at surviving rows!
+            let mut seg_tc = empty_tc();
+            let mut cur_sel: Option<Vec<u32>> = None;
 
             for &tcol in &raw_text_cmp_only_cols {
                 let Some(ts) = dt.read_raw_text_slice(si, tcol).ok()? else {
@@ -6800,6 +6812,25 @@ pub fn execute_segmented(
                         Some(next)
                     }
                 };
+            }
+
+            if !non_raw_where_cols.is_empty() {
+                match cur_sel {
+                    None => {
+                        seg_tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
+                        cur_sel = eval_segment_where(&seg_tc, &non_raw_preds)?;
+                    }
+                    Some(rows) => {
+                        dt.load_columns_into_selected(
+                            si,
+                            &non_raw_where_cols,
+                            Some(&rows),
+                            &mut seg_tc,
+                        )
+                        .ok()?;
+                        cur_sel = Some(eval_segment_where_subset(&seg_tc, &non_raw_preds, rows)?);
+                    }
+                }
             }
             Some((seg_tc, cur_sel))
         };
@@ -7353,11 +7384,8 @@ pub fn execute_segmented(
         // and numeric `CountStar`/`Count`/`Sum`/`Avg` aggregates, index directly into L1-cache
         // flat slots (`0` `FxHashMap` probes, `0` per-row type-tree checks, and deduplicated
         // `SUM`/`AVG` expression evaluation across 60M rows!).
-        let dict_dims: Option<(
-            &[u32],
-            usize,
-            Option<(&[u32], usize)>,
-        )> = match key_vcols.as_slice() {
+        let dict_dims: Option<(&[u32], usize, Option<(&[u32], usize)>)> = match key_vcols.as_slice()
+        {
             [VCol::Phys(Col::Text(c0, d0))] if d0.len() < 4096 => {
                 Some((c0.as_slice(), d0.len() + 1, None))
             }
@@ -8110,7 +8138,7 @@ pub fn execute_segmented(
 
         let span = (hi_i - lo_i + 1) as usize;
         let nslots = span + 1; // last slot = NULL
-        let max_workers = if nslots > 16_384 { 4 } else { 8 };
+        let max_workers = if nslots > 65_536 { 12 } else { 20 };
         let n_workers = rayon::current_num_threads()
             .min(max_workers)
             .min(active_segs.len())
@@ -9069,7 +9097,7 @@ pub fn execute_segmented_to_table_columns(
         return Some(tc);
     }
 
-    let max_workers = if span > 16_384 { 4 } else { 8 };
+    let max_workers = if span > 65_536 { 16 } else { 24 };
     let n_workers = rayon::current_num_threads()
         .min(max_workers)
         .min(active_segs.len())
@@ -9077,7 +9105,7 @@ pub fn execute_segmented_to_table_columns(
     let chunk_len = active_segs.len().div_ceil(n_workers).max(1);
 
     // Ultra-compact 24-byte slot fast path for single float `SUM(...)` views (e.g. `TPC-H Q15` `revenue0`
-    // over `100,000` `l_suppkey`s: `4 × 2.4 MB = 9.6 MB` total instead of `229 × 17.6 MB = 4.03 GB`!).
+    // over `100,000` `l_suppkey`s: `16 × 2.4 MB = 38.4 MB` total instead of `229 × 17.6 MB = 4.03 GB`!).
     if nagg == 1 && matches!(agg_defs[0], (_, AggKind::Sum, 0, false)) {
         #[derive(Clone, Copy, Default)]
         struct SingleFloatSumSlot {
@@ -9108,9 +9136,7 @@ pub fn execute_segmented_to_table_columns(
                             if where_needed_later_vec.is_empty() {
                                 return Some((empty_tc(), None));
                             }
-                            let tc = dt
-                                .load_segment_columns(si, &where_needed_later_vec)
-                                .ok()?;
+                            let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
                             return Some((tc, None));
                         }
                         if raw_text_cmp_only_cols.is_empty() {
@@ -9230,7 +9256,8 @@ pub fn execute_segmented_to_table_columns(
                             };
                         }
                         Some((seg_tc, cur_sel))
-                    })();
+                    })(
+                    );
 
                     let Some((mut seg_tc, sel)) = where_loaded else {
                         any_err.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -9364,11 +9391,12 @@ pub fn execute_segmented_to_table_columns(
             let mut decoded: Vec<(String, Col)> = Vec::with_capacity(outs.len());
             for (oi, out_spec) in outs.iter().enumerate() {
                 let col = match out_spec {
-                    OutCol::Group(_) => Col::Int(Ints::I64(std::mem::take(&mut grp_keys)), Vec::new()),
-                    OutCol::Agg(_) => Col::Float(
-                        std::mem::take(&mut flt_vec),
-                        std::mem::take(&mut flt_nulls),
-                    ),
+                    OutCol::Group(_) => {
+                        Col::Int(Ints::I64(std::mem::take(&mut grp_keys)), Vec::new())
+                    }
+                    OutCol::Agg(_) => {
+                        Col::Float(std::mem::take(&mut flt_vec), std::mem::take(&mut flt_nulls))
+                    }
                 };
                 decoded.push((final_names[oi].clone(), col));
             }
@@ -9410,9 +9438,7 @@ pub fn execute_segmented_to_table_columns(
                         if where_needed_later_vec.is_empty() {
                             return Some((empty_tc(), None));
                         }
-                        let tc = dt
-                            .load_segment_columns(si, &where_needed_later_vec)
-                            .ok()?;
+                        let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
                         return Some((tc, None));
                     }
                     if raw_text_cmp_only_cols.is_empty() {

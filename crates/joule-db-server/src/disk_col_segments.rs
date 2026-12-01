@@ -117,7 +117,10 @@ impl FsstTable {
 /// Train a compact 2..8-byte `FSST` symbol table (`<= 254` symbols, `0xFF` escape) over `dict`
 /// and compress the dictionary arena when structured/repetitive strings yield `>= 28%` byte savings
 /// (skipping high-entropy natural-language prose in `< 50 µs` via a pilot sample check so `LIKE` scans stay zero-copy).
-fn try_fsst_compress_dict(dict: &[&str], raw_arena_bytes: usize) -> Option<(Vec<u8>, Vec<u32>, Vec<u8>)> {
+fn try_fsst_compress_dict(
+    dict: &[&str],
+    raw_arena_bytes: usize,
+) -> Option<(Vec<u8>, Vec<u32>, Vec<u8>)> {
     if raw_arena_bytes < 4_096 || dict.is_empty() {
         return None;
     }
@@ -623,7 +626,11 @@ fn encode_int_values(vals: &[i64], nulls: &[bool]) -> EncodedCol {
                             } else {
                                 (vals[idx] as i128 - lo as i128) as u64
                             };
-                            write_or_u64_le_at(bs, b_base + lane * lane_stride + byte_off, delta << sh);
+                            write_or_u64_le_at(
+                                bs,
+                                b_base + lane * lane_stride + byte_off,
+                                delta << sh,
+                            );
                         }
                     }
                 }
@@ -745,19 +752,20 @@ fn encode_float_values(vals: &[f64], nulls: &[bool]) -> EncodedCol {
     } else {
         None
     };
-    let mut payload = if let Some(alp) = alp_bytes.filter(|a| a.len().saturating_add(64) <= raw_f64_bytes) {
-        let mut p = Vec::with_capacity(null_bytes.len() + alp.len());
-        p.extend_from_slice(&null_bytes);
-        p.extend_from_slice(&alp);
-        p
-    } else {
-        let mut p = Vec::with_capacity(null_bytes.len() + raw_f64_bytes);
-        p.extend_from_slice(&null_bytes);
-        for &x in vals {
-            p.extend_from_slice(&x.to_le_bytes());
-        }
-        p
-    };
+    let mut payload =
+        if let Some(alp) = alp_bytes.filter(|a| a.len().saturating_add(64) <= raw_f64_bytes) {
+            let mut p = Vec::with_capacity(null_bytes.len() + alp.len());
+            p.extend_from_slice(&null_bytes);
+            p.extend_from_slice(&alp);
+            p
+        } else {
+            let mut p = Vec::with_capacity(null_bytes.len() + raw_f64_bytes);
+            p.extend_from_slice(&null_bytes);
+            for &x in vals {
+                p.extend_from_slice(&x.to_le_bytes());
+            }
+            p
+        };
     payload.shrink_to_fit();
     let crc32 = crc32_bytes(&payload);
     let (min_bits, max_bits) = if saw_nan {
@@ -1184,14 +1192,38 @@ fn decode_col_payload(
                                     let s7 = &bs[l7..l7 + 256];
                                     for (s, dst8) in out_blk.chunks_exact_mut(8).enumerate() {
                                         let bo = s << 1;
-                                        dst8[0] = lo.wrapping_add(u16::from_le_bytes([s0[bo], s0[bo + 1]]) as i64) as $ty;
-                                        dst8[1] = lo.wrapping_add(u16::from_le_bytes([s1[bo], s1[bo + 1]]) as i64) as $ty;
-                                        dst8[2] = lo.wrapping_add(u16::from_le_bytes([s2[bo], s2[bo + 1]]) as i64) as $ty;
-                                        dst8[3] = lo.wrapping_add(u16::from_le_bytes([s3[bo], s3[bo + 1]]) as i64) as $ty;
-                                        dst8[4] = lo.wrapping_add(u16::from_le_bytes([s4[bo], s4[bo + 1]]) as i64) as $ty;
-                                        dst8[5] = lo.wrapping_add(u16::from_le_bytes([s5[bo], s5[bo + 1]]) as i64) as $ty;
-                                        dst8[6] = lo.wrapping_add(u16::from_le_bytes([s6[bo], s6[bo + 1]]) as i64) as $ty;
-                                        dst8[7] = lo.wrapping_add(u16::from_le_bytes([s7[bo], s7[bo + 1]]) as i64) as $ty;
+                                        dst8[0] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s0[bo], s0[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[1] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s1[bo], s1[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[2] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s2[bo], s2[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[3] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s3[bo], s3[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[4] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s4[bo], s4[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[5] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s5[bo], s5[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[6] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s6[bo], s6[bo + 1]]) as i64
+                                            ) as $ty;
+                                        dst8[7] = lo
+                                            .wrapping_add(
+                                                u16::from_le_bytes([s7[bo], s7[bo + 1]]) as i64
+                                            ) as $ty;
                                     }
                                 } else {
                                     let win = lane_stride + 8;
@@ -1288,8 +1320,14 @@ fn decode_col_payload(
                                 let b = bit_pos >> 3;
                                 let s = (bit_pos & 7) as u32;
                                 let w = u64::from_le_bytes([
-                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
-                                    bs[b + 6], bs[b + 7],
+                                    bs[b],
+                                    bs[b + 1],
+                                    bs[b + 2],
+                                    bs[b + 3],
+                                    bs[b + 4],
+                                    bs[b + 5],
+                                    bs[b + 6],
+                                    bs[b + 7],
                                 ]);
                                 v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i8);
                                 bit_pos += bw;
@@ -1302,8 +1340,14 @@ fn decode_col_payload(
                                 let b = bit_pos >> 3;
                                 let s = (bit_pos & 7) as u32;
                                 let w = u64::from_le_bytes([
-                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
-                                    bs[b + 6], bs[b + 7],
+                                    bs[b],
+                                    bs[b + 1],
+                                    bs[b + 2],
+                                    bs[b + 3],
+                                    bs[b + 4],
+                                    bs[b + 5],
+                                    bs[b + 6],
+                                    bs[b + 7],
                                 ]);
                                 v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i16);
                                 bit_pos += bw;
@@ -1316,8 +1360,14 @@ fn decode_col_payload(
                                 let b = bit_pos >> 3;
                                 let s = (bit_pos & 7) as u32;
                                 let w = u64::from_le_bytes([
-                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
-                                    bs[b + 6], bs[b + 7],
+                                    bs[b],
+                                    bs[b + 1],
+                                    bs[b + 2],
+                                    bs[b + 3],
+                                    bs[b + 4],
+                                    bs[b + 5],
+                                    bs[b + 6],
+                                    bs[b + 7],
                                 ]);
                                 v.push(lo.wrapping_add(((w >> s) & mask) as i64) as i32);
                                 bit_pos += bw;
@@ -1330,8 +1380,14 @@ fn decode_col_payload(
                                 let b = bit_pos >> 3;
                                 let s = (bit_pos & 7) as u32;
                                 let w = u64::from_le_bytes([
-                                    bs[b], bs[b + 1], bs[b + 2], bs[b + 3], bs[b + 4], bs[b + 5],
-                                    bs[b + 6], bs[b + 7],
+                                    bs[b],
+                                    bs[b + 1],
+                                    bs[b + 2],
+                                    bs[b + 3],
+                                    bs[b + 4],
+                                    bs[b + 5],
+                                    bs[b + 6],
+                                    bs[b + 7],
                                 ]);
                                 v.push(lo.wrapping_add(((w >> s) & mask) as i64));
                                 bit_pos += bw;
@@ -1551,9 +1607,10 @@ fn decode_col_payload(
     }
 }
 
-/// Sparse dictionary-compacted decoder for `.jcol` `Text` slices when only a small
-/// subset of rows (`sel.len() <= 16_384`) survived `WHERE` or `ORDER BY ... LIMIT k`!
-/// Avoids allocating `100,000+` `Arc<str>` strings when only `1..1000` rows are read.
+/// Sparse row-selected decoder for `.jcol` `F64` (`ALP1`), `Int` (`JFL1` / fixed-width),
+/// and `Text` (dictionary + `FSST`) slices when `sel.len() * 4 <= seg_len` (`<= 25%` selectivity)!
+/// Avoids decoding `262,144` `ALP1` floats, `JFL1` integers, or `100,000+` `Arc<str>` strings
+/// when only `100..65,536` rows survived `WHERE` or `KeyIn` semi-join filters.
 fn decode_col_payload_selected(
     meta: &ColSliceMeta,
     seg_len: usize,
@@ -1561,17 +1618,347 @@ fn decode_col_payload_selected(
     inferred_kind: DiskColKind,
     sel: Option<&[u32]>,
 ) -> io::Result<Col> {
-    let Some(rows) = sel.filter(|s| s.len() <= 16_384) else {
+    let Some(rows) = sel.filter(|s| s.len().saturating_mul(4) <= seg_len) else {
         return decode_col_payload(meta, seg_len, raw, inferred_kind);
     };
-    if meta.kind != DiskColKind::Text {
+    if meta.kind == DiskColKind::Other {
+        return Ok(Col::Other);
+    }
+    if meta.byte_len == 0 || meta.kind == DiskColKind::AllNull {
         return decode_col_payload(meta, seg_len, raw, inferred_kind);
+    }
+    // Check fallback conditions BEFORE running `crc32_bytes(raw)` so `decode_col_payload` never hashes `raw` twice!
+    match meta.kind {
+        DiskColKind::I8 | DiskColKind::I16 | DiskColKind::I32 | DiskColKind::I64 => {
+            let null_bytes = if meta.has_nulls {
+                seg_len.div_ceil(8)
+            } else {
+                0
+            };
+            let fixed_w: usize = match meta.kind {
+                DiskColKind::I8 => 1,
+                DiskColKind::I16 => 2,
+                DiskColKind::I32 => 4,
+                _ => 8,
+            };
+            if raw.len() >= null_bytes + 4 {
+                let body = &raw[null_bytes..];
+                if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+                    return decode_col_payload(meta, seg_len, raw, inferred_kind);
+                }
+            }
+        }
+        DiskColKind::Text => {
+            if rows.len() > 32_768 {
+                return decode_col_payload(meta, seg_len, raw, inferred_kind);
+            }
+            if raw.len() >= 9 {
+                let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+                if dict_len <= rows.len().saturating_mul(2).max(64) {
+                    return decode_col_payload(meta, seg_len, raw, inferred_kind);
+                }
+            }
+        }
+        _ => {}
     }
     if meta.byte_len > 0 && crc32_bytes(raw) != meta.crc32 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "corrupt .jcol slice (CRC32 mismatch)",
         ));
+    }
+
+    match meta.kind {
+        DiskColKind::F64 => {
+            let null_bytes = if meta.has_nulls {
+                seg_len.div_ceil(8)
+            } else {
+                0
+            };
+            if raw.len() < null_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short f64 null bitmap",
+                ));
+            }
+            let nulls = if meta.has_nulls {
+                unpack_nulls(&raw[..null_bytes], seg_len)
+            } else {
+                Vec::new()
+            };
+            let body = &raw[null_bytes..];
+            let v = if body.len() < seg_len * 8 && body.starts_with(b"ALP1") {
+                let dec = AlpCodec::decode_selected(body, rows)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+                if dec.len() != seg_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ALP selected decoded length mismatch",
+                    ));
+                }
+                dec
+            } else {
+                if body.len() < seg_len * 8 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short f64 slice",
+                    ));
+                }
+                let mut v = vec![0.0f64; seg_len];
+                for &ri_u32 in rows {
+                    let ri = ri_u32 as usize;
+                    if ri < seg_len {
+                        let o = ri * 8;
+                        v[ri] = f64::from_le_bytes([
+                            body[o],
+                            body[o + 1],
+                            body[o + 2],
+                            body[o + 3],
+                            body[o + 4],
+                            body[o + 5],
+                            body[o + 6],
+                            body[o + 7],
+                        ]);
+                    }
+                }
+                v
+            };
+            return Ok(Col::Float(v, nulls));
+        }
+        DiskColKind::I8 | DiskColKind::I16 | DiskColKind::I32 | DiskColKind::I64 => {
+            let null_bytes = if meta.has_nulls {
+                seg_len.div_ceil(8)
+            } else {
+                0
+            };
+            if raw.len() < null_bytes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short int null bitmap",
+                ));
+            }
+            let body = &raw[null_bytes..];
+            let fixed_w: usize = match meta.kind {
+                DiskColKind::I8 => 1,
+                DiskColKind::I16 => 2,
+                DiskColKind::I32 => 4,
+                _ => 8,
+            };
+            // Sequential delta-FOR (`JFL2`) falls back to full vectorized prefix-sum decode
+            if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+                return decode_col_payload(meta, seg_len, raw, inferred_kind);
+            }
+            let nulls = if meta.has_nulls {
+                unpack_nulls(&raw[..null_bytes], seg_len)
+            } else {
+                Vec::new()
+            };
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
+                if body.len() < 13 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated JFL1 integer header",
+                    ));
+                }
+                let bw = body[4] as usize;
+                if bw > 56 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid JFL1 bit_width (>56)",
+                    ));
+                }
+                let lo = i64::from_le_bytes([
+                    body[5], body[6], body[7], body[8], body[9], body[10], body[11], body[12],
+                ]);
+                if bw == 0 {
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(vec![lo as i8; seg_len]),
+                        DiskColKind::I16 => Ints::I16(vec![lo as i16; seg_len]),
+                        DiskColKind::I32 => Ints::I32(vec![lo as i32; seg_len]),
+                        _ => Ints::I64(vec![lo; seg_len]),
+                    }
+                } else {
+                    let bs = &body[13..];
+                    let need = (seg_len * bw).div_ceil(8) + 8;
+                    if bs.len() < need {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short JFL1 bitstream",
+                        ));
+                    }
+                    let mask: u64 = (1u64 << bw) - 1;
+                    match meta.kind {
+                        DiskColKind::I8 => {
+                            let mut v = vec![0i8; seg_len];
+                            for &ri_u32 in rows {
+                                let ri = ri_u32 as usize;
+                                if ri < seg_len {
+                                    let bit_pos = ri * bw;
+                                    let b = bit_pos >> 3;
+                                    let s = (bit_pos & 7) as u32;
+                                    let w = u64::from_le_bytes([
+                                        bs[b],
+                                        bs[b + 1],
+                                        bs[b + 2],
+                                        bs[b + 3],
+                                        bs[b + 4],
+                                        bs[b + 5],
+                                        bs[b + 6],
+                                        bs[b + 7],
+                                    ]);
+                                    v[ri] = lo.wrapping_add(((w >> s) & mask) as i64) as i8;
+                                }
+                            }
+                            Ints::I8(v)
+                        }
+                        DiskColKind::I16 => {
+                            let mut v = vec![0i16; seg_len];
+                            for &ri_u32 in rows {
+                                let ri = ri_u32 as usize;
+                                if ri < seg_len {
+                                    let bit_pos = ri * bw;
+                                    let b = bit_pos >> 3;
+                                    let s = (bit_pos & 7) as u32;
+                                    let w = u64::from_le_bytes([
+                                        bs[b],
+                                        bs[b + 1],
+                                        bs[b + 2],
+                                        bs[b + 3],
+                                        bs[b + 4],
+                                        bs[b + 5],
+                                        bs[b + 6],
+                                        bs[b + 7],
+                                    ]);
+                                    v[ri] = lo.wrapping_add(((w >> s) & mask) as i64) as i16;
+                                }
+                            }
+                            Ints::I16(v)
+                        }
+                        DiskColKind::I32 => {
+                            let mut v = vec![0i32; seg_len];
+                            for &ri_u32 in rows {
+                                let ri = ri_u32 as usize;
+                                if ri < seg_len {
+                                    let bit_pos = ri * bw;
+                                    let b = bit_pos >> 3;
+                                    let s = (bit_pos & 7) as u32;
+                                    let w = u64::from_le_bytes([
+                                        bs[b],
+                                        bs[b + 1],
+                                        bs[b + 2],
+                                        bs[b + 3],
+                                        bs[b + 4],
+                                        bs[b + 5],
+                                        bs[b + 6],
+                                        bs[b + 7],
+                                    ]);
+                                    v[ri] = lo.wrapping_add(((w >> s) & mask) as i64) as i32;
+                                }
+                            }
+                            Ints::I32(v)
+                        }
+                        _ => {
+                            let mut v = vec![0i64; seg_len];
+                            for &ri_u32 in rows {
+                                let ri = ri_u32 as usize;
+                                if ri < seg_len {
+                                    let bit_pos = ri * bw;
+                                    let b = bit_pos >> 3;
+                                    let s = (bit_pos & 7) as u32;
+                                    let w = u64::from_le_bytes([
+                                        bs[b],
+                                        bs[b + 1],
+                                        bs[b + 2],
+                                        bs[b + 3],
+                                        bs[b + 4],
+                                        bs[b + 5],
+                                        bs[b + 6],
+                                        bs[b + 7],
+                                    ]);
+                                    v[ri] = lo.wrapping_add(((w >> s) & mask) as i64);
+                                }
+                            }
+                            Ints::I64(v)
+                        }
+                    }
+                }
+            } else {
+                if body.len() < seg_len * fixed_w {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "short fixed int slice",
+                    ));
+                }
+                match meta.kind {
+                    DiskColKind::I8 => {
+                        let mut v = vec![0i8; seg_len];
+                        for &ri_u32 in rows {
+                            let ri = ri_u32 as usize;
+                            if ri < seg_len {
+                                v[ri] = body[ri] as i8;
+                            }
+                        }
+                        Ints::I8(v)
+                    }
+                    DiskColKind::I16 => {
+                        let mut v = vec![0i16; seg_len];
+                        for &ri_u32 in rows {
+                            let ri = ri_u32 as usize;
+                            if ri < seg_len {
+                                let o = ri * 2;
+                                v[ri] = i16::from_le_bytes([body[o], body[o + 1]]);
+                            }
+                        }
+                        Ints::I16(v)
+                    }
+                    DiskColKind::I32 => {
+                        let mut v = vec![0i32; seg_len];
+                        for &ri_u32 in rows {
+                            let ri = ri_u32 as usize;
+                            if ri < seg_len {
+                                let o = ri * 4;
+                                v[ri] = i32::from_le_bytes([
+                                    body[o],
+                                    body[o + 1],
+                                    body[o + 2],
+                                    body[o + 3],
+                                ]);
+                            }
+                        }
+                        Ints::I32(v)
+                    }
+                    _ => {
+                        let mut v = vec![0i64; seg_len];
+                        for &ri_u32 in rows {
+                            let ri = ri_u32 as usize;
+                            if ri < seg_len {
+                                let o = ri * 8;
+                                v[ri] = i64::from_le_bytes([
+                                    body[o],
+                                    body[o + 1],
+                                    body[o + 2],
+                                    body[o + 3],
+                                    body[o + 4],
+                                    body[o + 5],
+                                    body[o + 6],
+                                    body[o + 7],
+                                ]);
+                            }
+                        }
+                        Ints::I64(v)
+                    }
+                }
+            };
+            return Ok(Col::Int(ints, nulls));
+        }
+        DiskColKind::AllNull => {
+            return decode_col_payload(meta, seg_len, raw, inferred_kind);
+        }
+        DiskColKind::Text | DiskColKind::Other => {}
+    }
+
+    if rows.len() > 32_768 {
+        return decode_col_payload(meta, seg_len, raw, inferred_kind);
     }
     if raw.len() < 9 {
         return Err(io::Error::new(
@@ -2366,12 +2753,28 @@ impl DiskColumnTable {
             if inferred == DiskColKind::F64
                 && let Col::Int(ints, nulls) = col
             {
-                let fvals: Vec<f64> = (0..seg_len).map(|i| ints.at(i) as f64).collect();
+                let fvals: Vec<f64> =
+                    if let Some(rows) = sel.filter(|s| s.len().saturating_mul(4) <= seg_len) {
+                        let mut fv = vec![0.0f64; seg_len];
+                        for &ri_u32 in rows {
+                            let ri = ri_u32 as usize;
+                            if ri < seg_len {
+                                fv[ri] = ints.at(ri) as f64;
+                            }
+                        }
+                        fv
+                    } else {
+                        (0..seg_len).map(|i| ints.at(i) as f64).collect()
+                    };
                 col = Col::Float(fvals, nulls);
             }
             decoded.push((cn.to_string(), col));
         }
-        target.insert_decoded_columns(seg_len, decoded);
+        if sel.is_some() {
+            target.insert_decoded_columns_no_zones(seg_len, decoded);
+        } else {
+            target.insert_decoded_columns(seg_len, decoded);
+        }
         Ok(())
     }
 

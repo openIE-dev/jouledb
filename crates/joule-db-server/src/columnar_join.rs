@@ -357,58 +357,168 @@ impl ColRel {
                 // string/float `Expr`/`CorrScalar` predicates (`Q21`, `Q09`, `Q05`, `Q07`, `Q08`, `Q03`, `Q12`),
                 // evaluate the integer semi-joins FIRST so eliminated segments/rows never `pread` or decode
                 // full `.jcol` `Text` dictionaries!
-                let has_int_lf = filters
-                    .iter()
-                    .any(|f| matches!(f, LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. }));
+                let has_int_lf = filters.iter().any(|f| {
+                    matches!(f, LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. })
+                });
                 let has_rest_lf = filters.iter().any(|f| {
                     !matches!(f, LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. })
                 });
                 let (mut tc, sel) = if has_int_lf && has_rest_lf {
                     let mut int_lfs: Vec<LocalFilter> = Vec::new();
                     let mut rest_lfs: Vec<LocalFilter> = Vec::new();
-                    let mut int_cols = HashSet::new();
                     let mut rest_cols = HashSet::new();
                     for lf in filters {
                         if matches!(
                             lf,
                             LocalFilter::KeyIn { .. } | LocalFilter::NeqExists { .. }
                         ) {
-                            lf.collect_cols(self, &mut int_cols);
                             int_lfs.push(lf.clone());
                         } else {
                             lf.collect_cols(self, &mut rest_cols);
                             rest_lfs.push(lf.clone());
                         }
                     }
-                    let int_vec: Vec<String> = int_cols.into_iter().collect();
-                    let int_refs: Vec<&str> = int_vec.iter().map(String::as_str).collect();
-                    let mut tc = dt.load_segment_columns(seg_idx, &int_refs).ok()?;
-                    let sel_1a = filter_segment_rows(&tc, &int_lfs)?;
+                    // Order integer semi-joins by ascending estimated cardinality (`Q08`: `part` `0.65%`
+                    // BEFORE `orders` `6.0%`!) so subsequent `KeyIn` columns unpack ONLY surviving rows!
+                    int_lfs.sort_by_key(|lf| match lf {
+                        LocalFilter::KeyIn {
+                            set,
+                            negated: false,
+                            ..
+                        } => (0usize, set.estimated_len()),
+                        LocalFilter::KeyIn { negated: true, .. } => (1usize, usize::MAX / 2),
+                        _ => (2usize, usize::MAX),
+                    });
+                    let mut first_cols = HashSet::new();
+                    int_lfs[0].collect_cols(self, &mut first_cols);
+                    let first_vec: Vec<String> = first_cols.into_iter().collect();
+                    let first_refs: Vec<&str> = first_vec.iter().map(String::as_str).collect();
+                    let mut tc = dt.load_segment_columns(seg_idx, &first_refs).ok()?;
+                    let mut sel_1a = filter_segment_rows(&tc, &int_lfs[..1])?;
                     if sel_1a.is_empty() {
                         return Some(None);
                     }
-                    let rest_vec: Vec<String> = rest_cols.into_iter().collect();
-                    let rest_refs: Vec<&str> = rest_vec.iter().map(String::as_str).collect();
-                    dt.load_columns_into_selected(seg_idx, &rest_refs, Some(&sel_1a), &mut tc)
-                        .ok()?;
+                    if int_lfs.len() > 1 {
+                        let mut rem_int_cols = HashSet::new();
+                        for lf in &int_lfs[1..] {
+                            lf.collect_cols(self, &mut rem_int_cols);
+                        }
+                        rem_int_cols.retain(|c| !tc.cols.contains_key(c));
+                        if !rem_int_cols.is_empty() {
+                            let rem_vec: Vec<String> = rem_int_cols.into_iter().collect();
+                            let rem_refs: Vec<&str> = rem_vec.iter().map(String::as_str).collect();
+                            dt.load_columns_into_selected(
+                                seg_idx,
+                                &rem_refs,
+                                Some(&sel_1a),
+                                &mut tc,
+                            )
+                            .ok()?;
+                        }
+                        sel_1a = filter_segment_rows_subset(&tc, &int_lfs[1..], Some(&sel_1a))?;
+                        if sel_1a.is_empty() {
+                            return Some(None);
+                        }
+                    }
+                    rest_cols.retain(|c| !tc.cols.contains_key(c));
+                    if !rest_cols.is_empty() {
+                        let rest_vec: Vec<String> = rest_cols.into_iter().collect();
+                        let rest_refs: Vec<&str> = rest_vec.iter().map(String::as_str).collect();
+                        dt.load_columns_into_selected(seg_idx, &rest_refs, Some(&sel_1a), &mut tc)
+                            .ok()?;
+                    }
                     let sel_1b = filter_segment_rows_subset(&tc, &rest_lfs, Some(&sel_1a))?;
                     if sel_1b.is_empty() {
                         return Some(None);
                     }
                     (tc, sel_1b)
-                } else {
-                    let mut fcols_set = HashSet::new();
-                    for lf in filters {
-                        lf.collect_cols(self, &mut fcols_set);
+                } else if has_int_lf && filters.len() >= 2 {
+                    let mut int_lfs: Vec<LocalFilter> = filters.to_vec();
+                    int_lfs.sort_by_key(|lf| match lf {
+                        LocalFilter::KeyIn {
+                            set,
+                            negated: false,
+                            ..
+                        } => (0usize, set.estimated_len()),
+                        LocalFilter::KeyIn { negated: true, .. } => (1usize, usize::MAX / 2),
+                        _ => (2usize, usize::MAX),
+                    });
+                    let mut first_cols = HashSet::new();
+                    int_lfs[0].collect_cols(self, &mut first_cols);
+                    let first_vec: Vec<String> = first_cols.into_iter().collect();
+                    let first_refs: Vec<&str> = first_vec.iter().map(String::as_str).collect();
+                    let mut tc = dt.load_segment_columns(seg_idx, &first_refs).ok()?;
+                    let mut sel = filter_segment_rows(&tc, &int_lfs[..1])?;
+                    if sel.is_empty() {
+                        return Some(None);
                     }
-                    let fcols_vec: Vec<String> = fcols_set.into_iter().collect();
-                    let fcols_refs: Vec<&str> = fcols_vec.iter().map(String::as_str).collect();
-                    let tc = dt.load_segment_columns(seg_idx, &fcols_refs).ok()?;
-                    let sel = filter_segment_rows(&tc, filters)?;
+                    let mut rem_cols = HashSet::new();
+                    for lf in &int_lfs[1..] {
+                        lf.collect_cols(self, &mut rem_cols);
+                    }
+                    rem_cols.retain(|c| !tc.cols.contains_key(c));
+                    if !rem_cols.is_empty() {
+                        let rem_vec: Vec<String> = rem_cols.into_iter().collect();
+                        let rem_refs: Vec<&str> = rem_vec.iter().map(String::as_str).collect();
+                        dt.load_columns_into_selected(seg_idx, &rem_refs, Some(&sel), &mut tc)
+                            .ok()?;
+                    }
+                    sel = filter_segment_rows_subset(&tc, &int_lfs[1..], Some(&sel))?;
                     if sel.is_empty() {
                         return Some(None);
                     }
                     (tc, sel)
+                } else {
+                    // Separate single-column predicates (`l_shipmode IN (...)`, `l_receiptdate >= ...` in `Q12`)
+                    // from multi-column comparisons (`l_commitdate < l_receiptdate`) so selective single-column
+                    // filters prune 95%+ of rows before reading/decoding cross-column dictionaries or `ALP1` floats!
+                    let mut single_lfs: Vec<LocalFilter> = Vec::new();
+                    let mut multi_lfs: Vec<LocalFilter> = Vec::new();
+                    let mut single_cols = HashSet::new();
+                    let mut multi_cols = HashSet::new();
+                    for lf in filters {
+                        let mut cset = HashSet::new();
+                        lf.collect_cols(self, &mut cset);
+                        if cset.len() == 1 {
+                            single_cols.extend(cset);
+                            single_lfs.push(lf.clone());
+                        } else {
+                            multi_cols.extend(cset);
+                            multi_lfs.push(lf.clone());
+                        }
+                    }
+                    if !single_lfs.is_empty() && !multi_lfs.is_empty() {
+                        multi_cols.retain(|c| !single_cols.contains(c));
+                        let s_vec: Vec<String> = single_cols.into_iter().collect();
+                        let s_refs: Vec<&str> = s_vec.iter().map(String::as_str).collect();
+                        let mut tc = dt.load_segment_columns(seg_idx, &s_refs).ok()?;
+                        let sel_s = filter_segment_rows(&tc, &single_lfs)?;
+                        if sel_s.is_empty() {
+                            return Some(None);
+                        }
+                        if !multi_cols.is_empty() {
+                            let m_vec: Vec<String> = multi_cols.into_iter().collect();
+                            let m_refs: Vec<&str> = m_vec.iter().map(String::as_str).collect();
+                            dt.load_columns_into_selected(seg_idx, &m_refs, Some(&sel_s), &mut tc)
+                                .ok()?;
+                        }
+                        let sel_m = filter_segment_rows_subset(&tc, &multi_lfs, Some(&sel_s))?;
+                        if sel_m.is_empty() {
+                            return Some(None);
+                        }
+                        (tc, sel_m)
+                    } else {
+                        let mut fcols_set = single_cols;
+                        fcols_set.extend(multi_cols);
+                        let fcols_vec: Vec<String> = fcols_set.into_iter().collect();
+                        let fcols_refs: Vec<&str> = fcols_vec.iter().map(String::as_str).collect();
+                        let tc = dt.load_segment_columns(seg_idx, &fcols_refs).ok()?;
+                        let sel = filter_segment_rows(&tc, filters)?;
+                        if sel.is_empty() {
+                            return Some(None);
+                        }
+                        (tc, sel)
+                    }
                 };
                 // 3. Stage 2: sparsely load remaining payload columns only for surviving `sel` rows!
                 dt.load_columns_into_selected(seg_idx, payload_cols, Some(&sel), &mut tc)
@@ -538,6 +648,7 @@ enum NeqSummary {
 struct DenseKeyBits {
     min_key: i64,
     max_key: i64,
+    popcnt: usize,
     words: Vec<u64>,
 }
 
@@ -547,6 +658,7 @@ impl DenseKeyBits {
             return Some(Self {
                 min_key: 1,
                 max_key: 0,
+                popcnt: 0,
                 words: Vec::new(),
             });
         }
@@ -562,13 +674,20 @@ impl DenseKeyBits {
         }
         let nwords = ((span as usize) + 64) / 64;
         let mut words = vec![0u64; nwords];
+        let mut popcnt = 0usize;
         for &k in keys {
             let bit = (k - lo) as usize;
-            words[bit >> 6] |= 1u64 << (bit & 63);
+            let mask = 1u64 << (bit & 63);
+            let w = &mut words[bit >> 6];
+            if (*w & mask) == 0 {
+                *w |= mask;
+                popcnt += 1;
+            }
         }
         Some(Self {
             min_key: lo,
             max_key: hi,
+            popcnt,
             words,
         })
     }
@@ -658,7 +777,7 @@ impl IntKeySet {
 
     fn estimated_len(&self) -> usize {
         match self {
-            IntKeySet::Dense(d) => d.words.iter().map(|w| w.count_ones() as usize).sum(),
+            IntKeySet::Dense(d) => d.popcnt,
             IntKeySet::Hash(s) => s.len(),
         }
     }
@@ -928,12 +1047,16 @@ fn query_benefits_from_columnar_join(query: &SqlQuery, amorphic: &AmorphicTableS
             .joins
             .iter()
             .all(|j| matches!(j.join_type, JoinType::Inner | JoinType::Cross))
-        && [t0.as_str(), query.joins[0].table.as_str(), query.joins[1].table.as_str()]
-            .iter()
-            .all(|&n| {
-                amorphic.disk_column_table(n).is_some()
-                    || amorphic.table_columns(n).is_some_and(|tc| tc.len >= 32)
-            })
+        && [
+            t0.as_str(),
+            query.joins[0].table.as_str(),
+            query.joins[1].table.as_str(),
+        ]
+        .iter()
+        .all(|&n| {
+            amorphic.disk_column_table(n).is_some()
+                || amorphic.table_columns(n).is_some_and(|tc| tc.len >= 32)
+        })
     {
         return true;
     }
@@ -2782,8 +2905,7 @@ impl BuiltBranch {
             let mut all_unique = true;
             for (ri, &k) in keys.iter().enumerate() {
                 let ku = k as u32;
-                let mut idx =
-                    (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize;
+                let mut idx = (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize;
                 loop {
                     let cur = slots[idx];
                     if cur == u64::MAX {
@@ -2874,9 +2996,9 @@ impl BuiltBranch {
             let mut all_unique = true;
             for (ri, &(k1, k2)) in keys.iter().enumerate() {
                 let pk = ((k1 as u64) << 32) | (k2 as u32 as u64);
-                let mut idx =
-                    ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        >> shift) as usize;
+                let mut idx = ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27))
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    >> shift) as usize;
                 loop {
                     let cur = slot_keys[idx];
                     if cur == u64::MAX {
@@ -3001,9 +3123,9 @@ impl BuiltBranch {
                     return None;
                 }
                 let pk = ((k1 as u64) << 32) | (k2 as u32 as u64);
-                let mut idx =
-                    ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27)).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-                        >> *shift) as usize;
+                let mut idx = ((pk.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (pk >> 27))
+                    .wrapping_mul(0xBF58_476D_1CE4_E5B9)
+                    >> *shift) as usize;
                 loop {
                     let cur = keys[idx];
                     if cur == u64::MAX {
@@ -3029,15 +3151,18 @@ impl BuiltBranch {
             } => {
                 let span = (*max_key - *min_key) as usize;
                 let mut words = vec![0u64; (span + 64) / 64];
+                let mut popcnt = 0usize;
                 for (i, &s) in slots.iter().enumerate() {
                     if s != u32::MAX {
                         words[i >> 6] |= 1u64 << (i & 63);
+                        popcnt += 1;
                     }
                 }
                 Some(IntKeySet::Dense(Arc::new(DenseKeyBits {
                     min_key: *min_key,
                     max_key: *max_key,
                     words,
+                    popcnt,
                 })))
             }
             BranchLookup::PackedU32Unique1 { slots, .. } => Some(IntKeySet::from_vec(
@@ -3642,61 +3767,59 @@ fn try_execute_cyclic_csr_wcoj(
     }
 
     // Build sorted compressed adjacency lists `u -> sorted Vec<(v, multiplicity)>` for an edge relation
-    let build_sorted_adj = |ri: usize,
-                            col_u: &str,
-                            col_v: &str|
-     -> Option<FxMap<i64, Vec<(i64, u64)>>> {
-        let rel = &rels[ri].rel;
-        let ru = rel.resolve_col_name(col_u)?;
-        let rv = rel.resolve_col_name(col_v)?;
-        let col_refs = [ru.as_str(), rv.as_str()];
-        let seg_pairs: Option<Vec<Vec<(i64, i64)>>> = (0..rel.num_segments())
-            .into_par_iter()
-            .map(|si| {
-                let Some((seg, sel)) =
-                    rel.load_filtered_segment(si, &col_refs, &local_filters[ri])?
-                else {
-                    return Some(Vec::new());
-                };
-                let tc = seg.tc();
-                let cu = tc.cols.get(&ru)?;
-                let cv = tc.cols.get(&rv)?;
-                let mut pairs = Vec::with_capacity(sel.len());
-                for &r in &sel {
-                    let row = r as usize;
-                    if let (BVal::Int(u), BVal::Int(v)) =
-                        (read_col_bval(cu, row), read_col_bval(cv, row))
+    let build_sorted_adj =
+        |ri: usize, col_u: &str, col_v: &str| -> Option<FxMap<i64, Vec<(i64, u64)>>> {
+            let rel = &rels[ri].rel;
+            let ru = rel.resolve_col_name(col_u)?;
+            let rv = rel.resolve_col_name(col_v)?;
+            let col_refs = [ru.as_str(), rv.as_str()];
+            let seg_pairs: Option<Vec<Vec<(i64, i64)>>> = (0..rel.num_segments())
+                .into_par_iter()
+                .map(|si| {
+                    let Some((seg, sel)) =
+                        rel.load_filtered_segment(si, &col_refs, &local_filters[ri])?
+                    else {
+                        return Some(Vec::new());
+                    };
+                    let tc = seg.tc();
+                    let cu = tc.cols.get(&ru)?;
+                    let cv = tc.cols.get(&rv)?;
+                    let mut pairs = Vec::with_capacity(sel.len());
+                    for &r in &sel {
+                        let row = r as usize;
+                        if let (BVal::Int(u), BVal::Int(v)) =
+                            (read_col_bval(cu, row), read_col_bval(cv, row))
+                        {
+                            pairs.push((u, v));
+                        }
+                    }
+                    Some(pairs)
+                })
+                .collect();
+            let mut adj_raw: FxMap<i64, Vec<i64>> = FxMap::default();
+            for chunk in seg_pairs? {
+                for (u, v) in chunk {
+                    adj_raw.entry(u).or_default().push(v);
+                }
+            }
+            let mut adj: FxMap<i64, Vec<(i64, u64)>> =
+                FxMap::with_capacity_and_hasher(adj_raw.len(), Default::default());
+            for (u, mut vs) in adj_raw {
+                vs.sort_unstable();
+                let mut dedup: Vec<(i64, u64)> = Vec::with_capacity(vs.len());
+                for v in vs {
+                    if let Some(last) = dedup.last_mut()
+                        && last.0 == v
                     {
-                        pairs.push((u, v));
+                        last.1 += 1;
+                    } else {
+                        dedup.push((v, 1));
                     }
                 }
-                Some(pairs)
-            })
-            .collect();
-        let mut adj_raw: FxMap<i64, Vec<i64>> = FxMap::default();
-        for chunk in seg_pairs? {
-            for (u, v) in chunk {
-                adj_raw.entry(u).or_default().push(v);
+                adj.insert(u, dedup);
             }
-        }
-        let mut adj: FxMap<i64, Vec<(i64, u64)>> =
-            FxMap::with_capacity_and_hasher(adj_raw.len(), Default::default());
-        for (u, mut vs) in adj_raw {
-            vs.sort_unstable();
-            let mut dedup: Vec<(i64, u64)> = Vec::with_capacity(vs.len());
-            for v in vs {
-                if let Some(last) = dedup.last_mut()
-                    && last.0 == v
-                {
-                    last.1 += 1;
-                } else {
-                    dedup.push((v, 1));
-                }
-            }
-            adj.insert(u, dedup);
-        }
-        Some(adj)
-    };
+            Some(adj)
+        };
 
     let adj01 = build_sorted_adj(0, &c0_x, &c0_y)?;
     let adj20 = build_sorted_adj(2, &c2_x, &c2_z)?; // keyed by `x`, sorted by `z`!
@@ -4757,8 +4880,7 @@ fn try_decorrelate_fused_neq_exists_pair(
 
                     let span = (hi - lo + 1) as usize;
                     let mut cand_bits = vec![0u64; span.div_ceil(64)];
-                    let mut cand_indices: Vec<u32> =
-                        Vec::with_capacity(sel_out.len() + 4);
+                    let mut cand_indices: Vec<u32> = Vec::with_capacity(sel_out.len() + 4);
                     let mut mark_idx = |idx: usize| {
                         let w = idx >> 6;
                         let m = 1u64 << (idx & 63);
@@ -5054,8 +5176,7 @@ fn try_decorrelate_fused_neq_exists_pair(
                         if let (BVal::Int(k), BVal::Int(nv)) =
                             (read_col_bval(kc, row), read_col_bval(nc, row))
                         {
-                            let sh =
-                                (((k as u64).wrapping_mul(0x517cc1b727220a95)) >> 58) as usize;
+                            let sh = (((k as u64).wrapping_mul(0x517cc1b727220a95)) >> 58) as usize;
                             shards[sh]
                                 .entry(k)
                                 .and_modify(|s| {
@@ -5108,30 +5229,31 @@ fn try_decorrelate_fused_neq_exists_pair(
         return None;
     }
 
-    let merge_shard_vec = |mut by_sh: Vec<Vec<FxMap<i64, NeqSummary>>>| -> Vec<FxMap<i64, NeqSummary>> {
-        by_sh
-            .into_par_iter()
-            .map(|mut parts| {
-                let mut merged = parts.pop().unwrap_or_default();
-                for pm in parts {
-                    for (k, v) in pm {
-                        merged
-                            .entry(k)
-                            .and_modify(|cur| match (*cur, v) {
-                                (NeqSummary::Many, _) => {}
-                                (_, NeqSummary::Many) => *cur = NeqSummary::Many,
-                                (NeqSummary::One(a), NeqSummary::One(b)) if a != b => {
-                                    *cur = NeqSummary::Many;
-                                }
-                                _ => {}
-                            })
-                            .or_insert(v);
+    let merge_shard_vec =
+        |mut by_sh: Vec<Vec<FxMap<i64, NeqSummary>>>| -> Vec<FxMap<i64, NeqSummary>> {
+            by_sh
+                .into_par_iter()
+                .map(|mut parts| {
+                    let mut merged = parts.pop().unwrap_or_default();
+                    for pm in parts {
+                        for (k, v) in pm {
+                            merged
+                                .entry(k)
+                                .and_modify(|cur| match (*cur, v) {
+                                    (NeqSummary::Many, _) => {}
+                                    (_, NeqSummary::Many) => *cur = NeqSummary::Many,
+                                    (NeqSummary::One(a), NeqSummary::One(b)) if a != b => {
+                                        *cur = NeqSummary::Many;
+                                    }
+                                    _ => {}
+                                })
+                                .or_insert(v);
+                        }
                     }
-                }
-                merged
-            })
-            .collect()
-    };
+                    merged
+                })
+                .collect()
+        };
 
     let mut by_sh_a: Vec<Vec<FxMap<i64, NeqSummary>>> = (0..NEQ_SHARDS)
         .map(|_| Vec::with_capacity(worker_pairs.len()))
@@ -7202,27 +7324,26 @@ impl FlatNumProg {
                     Col::Float(vals, nulls) if nulls.is_empty() => {
                         prog.has_float = true;
                         let sl_ptr = vals.as_ptr();
-                        let pos = if let Some(p) = f64_cols.iter().position(|s| s.as_ptr() == sl_ptr)
-                        {
-                            p
-                        } else {
-                            let p = f64_cols.len();
-                            f64_cols.push(vals.as_slice());
-                            p
-                        };
+                        let pos =
+                            if let Some(p) = f64_cols.iter().position(|s| s.as_ptr() == sl_ptr) {
+                                p
+                            } else {
+                                let p = f64_cols.len();
+                                f64_cols.push(vals.as_slice());
+                                p
+                            };
                         push(prog, FlatNumOp::ColF64(pos))
                     }
                     Col::Int(ints, nulls) if nulls.is_empty() => {
                         let ip = ints as *const Ints;
-                        let pos = if let Some(p) =
-                            i64_cols.iter().position(|x| std::ptr::eq(*x, ip))
-                        {
-                            p
-                        } else {
-                            let p = i64_cols.len();
-                            i64_cols.push(ints);
-                            p
-                        };
+                        let pos =
+                            if let Some(p) = i64_cols.iter().position(|x| std::ptr::eq(*x, ip)) {
+                                p
+                            } else {
+                                let p = i64_cols.len();
+                                i64_cols.push(ints);
+                                p
+                            };
                         push(prog, FlatNumOp::ColI64(pos))
                     }
                     _ => None,
@@ -7439,11 +7560,14 @@ impl JoinFlatNumProg {
                     Col::Float(vals, nulls) if nulls.is_empty() => {
                         prog.has_float = true;
                         let ptr = vals.as_ptr();
-                        let pos = pf64.iter().position(|s| s.as_ptr() == ptr).unwrap_or_else(|| {
-                            let p = pf64.len();
-                            pf64.push(vals.as_slice());
-                            p
-                        });
+                        let pos =
+                            pf64.iter()
+                                .position(|s| s.as_ptr() == ptr)
+                                .unwrap_or_else(|| {
+                                    let p = pf64.len();
+                                    pf64.push(vals.as_slice());
+                                    p
+                                });
                         push(prog, JoinFlatNumOp::ProbeF64(pos))
                     }
                     Col::Int(ints, nulls) if nulls.is_empty() => {
@@ -7471,11 +7595,13 @@ impl JoinFlatNumProg {
                             prog.has_float = true;
                             let ptr = vals.as_ptr();
                             let pos =
-                                bf64.iter().position(|s| s.as_ptr() == ptr).unwrap_or_else(|| {
-                                    let p = bf64.len();
-                                    bf64.push(vals.as_slice());
-                                    p
-                                });
+                                bf64.iter()
+                                    .position(|s| s.as_ptr() == ptr)
+                                    .unwrap_or_else(|| {
+                                        let p = bf64.len();
+                                        bf64.push(vals.as_slice());
+                                        p
+                                    });
                             push(prog, JoinFlatNumOp::BranchF64(bi as u8, pos))
                         }
                         Col::Int(ints, nulls) if nulls.is_empty() => {
@@ -7700,16 +7826,32 @@ fn try_compile_join_flat_aggs<'a>(
             AggOp::Count => {
                 let je = spec.arg.as_ref()?;
                 let _ = JoinFlatNumProg::compile(
-                    je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
-                    &mut bmasks, &mut pmasks,
+                    je,
+                    slot_srcs,
+                    pcols,
+                    branches,
+                    &mut pf64,
+                    &mut pi64,
+                    &mut bf64,
+                    &mut bi64,
+                    &mut bmasks,
+                    &mut pmasks,
                 )?;
                 progs.push(None);
             }
             AggOp::Sum | AggOp::Avg => {
                 let je = spec.arg.as_ref()?;
                 let p = JoinFlatNumProg::compile(
-                    je, slot_srcs, pcols, branches, &mut pf64, &mut pi64, &mut bf64, &mut bi64,
-                    &mut bmasks, &mut pmasks,
+                    je,
+                    slot_srcs,
+                    pcols,
+                    branches,
+                    &mut pf64,
+                    &mut pi64,
+                    &mut bf64,
+                    &mut bi64,
+                    &mut bmasks,
+                    &mut pmasks,
                 )?;
                 if matches!(spec.op, AggOp::Sum) && !p.has_float && !p.int_exact_in_f64 {
                     return None;
@@ -8528,8 +8670,8 @@ fn exec_bushy_plan(
     // filtered 2-key subtrees like `part ⋈ partsupp` in `Q09`) BEFORE large unfiltered branches
     // (`15M`-row `orders`) so selective `KeyIn` bitsets push into `probe_ri` and sibling branches!
     root_attachments.sort_by_key(|(r_ri, attach)| {
-        let subtree_filtered = (0..k)
-            .any(|ri| branch_owner[ri] == Some(*r_ri) && !local_filters[ri].is_empty());
+        let subtree_filtered =
+            (0..k).any(|ri| branch_owner[ri] == Some(*r_ri) && !local_filters[ri].is_empty());
         let priority = if subtree_filtered && attach.len() == 1 {
             0usize
         } else if subtree_filtered {
@@ -9094,9 +9236,8 @@ fn exec_bushy_plan(
                     let mut tuple = vec![BVal::Null; n_slots];
 
                     if ungrouped_all_unique {
-                        let flat_aggs = try_compile_join_flat_aggs(
-                            &agg_specs, &slot_srcs, &pcols, &branches,
-                        );
+                        let flat_aggs =
+                            try_compile_join_flat_aggs(&agg_specs, &slot_srcs, &pcols, &branches);
                         'uflat: for &r_u32 in &sel {
                             let r_idx = r_u32 as usize;
                             if !probe_unique_branches_flat(
@@ -9110,8 +9251,8 @@ fn exec_bushy_plan(
                             }
                             if !compiled_residuals.is_empty() {
                                 for &si_slot in &ungrouped_res_slots {
-                                    tuple[si_slot] =
-                                        slot_srcs[si_slot].read_val(r_idx, &pcols, &branches, &chosen_b);
+                                    tuple[si_slot] = slot_srcs[si_slot]
+                                        .read_val(r_idx, &pcols, &branches, &chosen_b);
                                 }
                                 for res in &compiled_residuals {
                                     if !matches!(res.eval(&tuple), BVal::Bool(true)) {
@@ -9134,8 +9275,8 @@ fn exec_bushy_plan(
                                 }
                             } else {
                                 for &si_slot in &ungrouped_agg_slots {
-                                    tuple[si_slot] =
-                                        slot_srcs[si_slot].read_val(r_idx, &pcols, &branches, &chosen_b);
+                                    tuple[si_slot] = slot_srcs[si_slot]
+                                        .read_val(r_idx, &pcols, &branches, &chosen_b);
                                 }
                                 for (ai, spec) in agg_specs.iter().enumerate() {
                                     let v = spec
@@ -9254,10 +9395,7 @@ fn exec_bushy_plan(
                             let mut tuple = vec![BVal::Null; n_slots];
 
                             let span_i128 = (hi as i128) - (lo as i128) + 1;
-                            if span_i128 > 0
-                                && span_i128 <= 2_097_152
-                                && agg_specs.len() <= 1
-                            {
+                            if span_i128 > 0 && span_i128 <= 2_097_152 && agg_specs.len() <= 1 {
                                 let span = span_i128 as usize;
                                 let mut flat = vec![CompactNumAgg::default(); span];
                                 let mut seen = if agg_specs.is_empty() {
@@ -9301,8 +9439,7 @@ fn exec_bushy_plan(
                                     }
                                 }
                                 for (idx, st0) in flat.into_iter().enumerate() {
-                                    let present = st0.cnt > 0
-                                        || (!seen.is_empty() && seen[idx]);
+                                    let present = st0.cnt > 0 || (!seen.is_empty() && seen[idx]);
                                     if !present {
                                         continue;
                                     }
@@ -9313,7 +9450,10 @@ fn exec_bushy_plan(
                                             avals[0] = st0.finalize(op0);
                                         }
                                         if let Some(ref hc) = having_compiled
-                                            && !matches!(hc.eval(&gvals, &avals), OwnedVal::Bool(true))
+                                            && !matches!(
+                                                hc.eval(&gvals, &avals),
+                                                OwnedVal::Bool(true)
+                                            )
                                         {
                                             continue;
                                         }
@@ -9364,7 +9504,10 @@ fn exec_bushy_plan(
                                             avals[1] = st_arr[1].finalize(op1);
                                         }
                                         if let Some(ref hc) = having_compiled
-                                            && !matches!(hc.eval(&gvals, &avals), OwnedVal::Bool(true))
+                                            && !matches!(
+                                                hc.eval(&gvals, &avals),
+                                                OwnedVal::Bool(true)
+                                            )
                                         {
                                             continue;
                                         }
@@ -9902,8 +10045,7 @@ fn exec_bushy_plan(
                             let (b_root_ri, ref b_attach) = root_attachments[0];
                             if let Some((_, root_col)) = b_attach.first()
                                 && let Some(ci) = branches[0].cols.iter().position(|cc| {
-                                    cc.id.0 == b_root_ri
-                                        && cc.id.1.eq_ignore_ascii_case(root_col)
+                                    cc.id.0 == b_root_ri && cc.id.1.eq_ignore_ascii_case(root_col)
                                 })
                             {
                                 pairs.push((si, ci));
@@ -10358,7 +10500,8 @@ fn exec_bushy_plan(
                         }
                     }
 
-                    let mut axes: Vec<SmallJoinAxis<'_>> = Vec::with_capacity(compiled_groups.len());
+                    let mut axes: Vec<SmallJoinAxis<'_>> =
+                        Vec::with_capacity(compiled_groups.len());
                     let mut total_buckets = 1usize;
                     let mut axes_ok = true;
                     for ge in &compiled_groups {
@@ -10381,34 +10524,37 @@ fn exec_bushy_plan(
                                 },
                                 SlotSource::Probe(pci) if n_probe_segs > 0 => {
                                     let pcol_ref = [probe_col_vec[pci].as_str()];
-                                    rels[probe_ri].rel.load_segment(0, &pcol_ref).and_then(|seg0| {
-                                        let Col::Text(_, dict0) =
-                                            seg0.tc().cols.get(&probe_col_vec[pci])?
-                                        else {
-                                            return None;
-                                        };
-                                        if dict0.is_empty() || dict0.len() > 64 {
-                                            return None;
-                                        }
-                                        let mut vmap: FxMap<Arc<str>, u16> = FxMap::default();
-                                        let mut dom: Vec<OwnedVal> =
-                                            Vec::with_capacity(dict0.len() + 1);
-                                        for s_arc in dict0 {
-                                            if !vmap.contains_key(s_arc) {
-                                                let id = dom.len() as u16;
-                                                vmap.insert(s_arc.clone(), id);
-                                                dom.push(OwnedVal::Str(s_arc.clone()));
+                                    rels[probe_ri]
+                                        .rel
+                                        .load_segment(0, &pcol_ref)
+                                        .and_then(|seg0| {
+                                            let Col::Text(_, dict0) =
+                                                seg0.tc().cols.get(&probe_col_vec[pci])?
+                                            else {
+                                                return None;
+                                            };
+                                            if dict0.is_empty() || dict0.len() > 64 {
+                                                return None;
                                             }
-                                        }
-                                        let nb = dom.len();
-                                        dom.push(OwnedVal::Null);
-                                        Some(SmallJoinAxis::ProbeSmallText {
-                                            pci,
-                                            val_to_bucket: vmap,
-                                            null_bucket: nb,
-                                            domain: dom,
+                                            let mut vmap: FxMap<Arc<str>, u16> = FxMap::default();
+                                            let mut dom: Vec<OwnedVal> =
+                                                Vec::with_capacity(dict0.len() + 1);
+                                            for s_arc in dict0 {
+                                                if !vmap.contains_key(s_arc) {
+                                                    let id = dom.len() as u16;
+                                                    vmap.insert(s_arc.clone(), id);
+                                                    dom.push(OwnedVal::Str(s_arc.clone()));
+                                                }
+                                            }
+                                            let nb = dom.len();
+                                            dom.push(OwnedVal::Null);
+                                            Some(SmallJoinAxis::ProbeSmallText {
+                                                pci,
+                                                val_to_bucket: vmap,
+                                                null_bucket: nb,
+                                                domain: dom,
+                                            })
                                         })
-                                    })
                                 }
                                 _ => None,
                             },
@@ -10605,11 +10751,8 @@ fn exec_bushy_plan(
                                                 if !map_ok {
                                                     break;
                                                 }
-                                                seg_probe_maps[ai_ax] = Some((
-                                                    codes.as_slice(),
-                                                    map_v,
-                                                    *null_bucket,
-                                                ));
+                                                seg_probe_maps[ai_ax] =
+                                                    Some((codes.as_slice(), map_v, *null_bucket));
                                             }
                                             _ => {}
                                         }
@@ -10741,7 +10884,8 @@ fn exec_bushy_plan(
                             .collect();
 
                         if !any_flat_err.load(std::sync::atomic::Ordering::Relaxed) {
-                            let mut merged_accs = vec![[CompactNumAgg::default(); 4]; total_buckets];
+                            let mut merged_accs =
+                                vec![[CompactNumAgg::default(); 4]; total_buckets];
                             let mut merged_used = vec![false; total_buckets];
                             for (w_accs, w_used) in flat_parts {
                                 if w_accs.is_empty() {
@@ -10890,11 +11034,13 @@ fn exec_bushy_plan(
                                             BVal::Null => InternedGVal::Null,
                                             BVal::Bool(b) => InternedGVal::Bool(b),
                                             BVal::Int(i) => InternedGVal::Int(i),
-                                            BVal::Float(f) => InternedGVal::FloatBits(if f == 0.0 {
-                                                0.0f64.to_bits()
-                                            } else {
-                                                f.to_bits()
-                                            }),
+                                            BVal::Float(f) => {
+                                                InternedGVal::FloatBits(if f == 0.0 {
+                                                    0.0f64.to_bits()
+                                                } else {
+                                                    f.to_bits()
+                                                })
+                                            }
                                             BVal::Str(s) => {
                                                 let sid = if let Some(&id) = smap.get(s) {
                                                     id
@@ -10954,10 +11100,8 @@ fn exec_bushy_plan(
                                             accs[ai].update(spec.op, v);
                                         }
                                     } else {
-                                        let mut accs: Vec<AggState> = agg_specs
-                                            .iter()
-                                            .map(|s| AggState::new(s.op))
-                                            .collect();
+                                        let mut accs: Vec<AggState> =
+                                            agg_specs.iter().map(|s| AggState::new(s.op)).collect();
                                         for (ai, spec) in agg_specs.iter().enumerate() {
                                             let v = spec
                                                 .arg
@@ -10989,13 +11133,13 @@ fn exec_bushy_plan(
                                                 BVal::Null => InternedGVal::Null,
                                                 BVal::Bool(b) => InternedGVal::Bool(b),
                                                 BVal::Int(i) => InternedGVal::Int(i),
-                                                BVal::Float(f) => InternedGVal::FloatBits(
-                                                    if f == 0.0 {
+                                                BVal::Float(f) => {
+                                                    InternedGVal::FloatBits(if f == 0.0 {
                                                         0.0f64.to_bits()
                                                     } else {
                                                         f.to_bits()
-                                                    },
-                                                ),
+                                                    })
+                                                }
                                                 BVal::Str(s) => {
                                                     let sid = if let Some(&id) = smap.get(s) {
                                                         id
@@ -11054,13 +11198,15 @@ fn exec_bushy_plan(
                                 InternedGVal::Bool(b) => GKeyElem::Bool(b),
                                 InternedGVal::Int(i) => GKeyElem::Int(i),
                                 InternedGVal::FloatBits(bits) => GKeyElem::FloatBits(bits),
-                                InternedGVal::StrId(sid) => GKeyElem::Str(svec[sid as usize].clone()),
+                                InternedGVal::StrId(sid) => {
+                                    GKeyElem::Str(svec[sid as usize].clone())
+                                }
                             });
                         }
                         let mut hasher = rustc_hash::FxHasher::default();
                         gk.hash(&mut hasher);
-                        let sh = ((hasher.finish().wrapping_mul(0x517c_c1b7_2722_0a95)) >> 58)
-                            as usize;
+                        let sh =
+                            ((hasher.finish().wrapping_mul(0x517c_c1b7_2722_0a95)) >> 58) as usize;
                         sh_maps[sh].insert(gk, accs);
                     }
                     for (sh, m) in sh_maps.into_iter().enumerate() {
@@ -11127,11 +11273,10 @@ fn exec_bushy_plan(
                                         }
                                         let mut hasher = rustc_hash::FxHasher::default();
                                         key_buf.hash(&mut hasher);
-                                        let sh = ((hasher
-                                            .finish()
-                                            .wrapping_mul(0x517c_c1b7_2722_0a95))
-                                            >> 58)
-                                            as usize;
+                                        let sh =
+                                            ((hasher.finish().wrapping_mul(0x517c_c1b7_2722_0a95))
+                                                >> 58)
+                                                as usize;
                                         if let Some(accs) = gshards[sh].get_mut(&key_buf) {
                                             for (ai, spec) in agg_specs.iter().enumerate() {
                                                 let v = spec

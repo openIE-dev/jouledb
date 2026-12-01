@@ -11,9 +11,7 @@
 
 use joule_db_server::mcp_transport::all_sota_tool_definitions;
 use joule_db_server::query::{QueryExecutor, QueryRequest, SimpleQueryExecutor};
-use joule_db_server::world_commit::{
-    WorldCapabilityPolicy, WorldHttpState, world_commit_router,
-};
+use joule_db_server::world_commit::{WorldCapabilityPolicy, WorldHttpState, world_commit_router};
 use joule_db_server::world_mount::{
     WorldExecReq, WorldNfsClient, ensure_world_nfs_server, exec_in_world, world_mount_router,
 };
@@ -362,7 +360,7 @@ async fn test_v021_world_webdav_rfc4918_and_exec_posix_wasi_overlay() {
     );
 
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 89);
+    assert_eq!(tools.len(), 91);
     assert!(tools.iter().any(|t| t.name == "world.mount_nfs"));
     assert!(tools.iter().any(|t| t.name == "world.exec"));
     assert!(tools.iter().any(|t| t.name == "world.webdav_info"));

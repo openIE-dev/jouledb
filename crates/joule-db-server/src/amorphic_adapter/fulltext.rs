@@ -147,7 +147,7 @@ impl AmorphicTableStorage {
         for id in &ft_ids {
             let _ = store.delete(*id);
         }
-        let _ = self.fulltext_index_count.fetch_update(
+        let _ = self.fulltext_index_count.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |c| Some(c.saturating_sub(index_ids.len())),

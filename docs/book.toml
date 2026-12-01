@@ -1,7 +1,7 @@
 [book]
-title = "JouleDB v0.29.0 (Pre-1.0 Research Preview)"
+title = "JouleDB v0.30.0 (Pre-1.0 Research Preview)"
 authors = ["David Charlot <david@openie.dev>"]
-description = "JouleDB v0.29.0 — Energy-Metered Multi-Model Database, Scholar × JouleDB COSE_Sign1 Price-Per-Distinction Receipts, WorldCommit WASI Sandboxes, 87-Tool MCP Studio, and Honest Empirical Benchmarks."
+description = "JouleDB v0.30.0 — Energy-Metered Multi-Model Database, Durable Scholar × JouleDB JMS1 + OpenIE TV + COSE_Sign1 Price-Per-Distinction Receipts, 5-Sort WorldCommit WASI Sandboxes, 91-Tool MCP Studio, and Honest Empirical Benchmarks."
 language = "en"
 src = "src"
 

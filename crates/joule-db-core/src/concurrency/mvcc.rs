@@ -684,10 +684,16 @@ pub struct MvccStore {
     commit_lock: Mutex<()>,
     /// Oldest active transaction read timestamp (for GC)
     oldest_active_ts: AtomicU64,
-    /// Garbage collection threshold (number of versions before GC runs)
+    /// Garbage collection threshold (number of multi-version chain overwrites before GC runs)
     gc_threshold: usize,
-    /// Total version count (for triggering GC)
+    /// Total version count (live + historical)
     version_count: AtomicU64,
+    /// Count of multi-version additions (`chain.len() >= 2`) since last GC
+    reclaimable_versions: AtomicU64,
+    /// Dynamic watermark on `reclaimable_versions` for next automatic GC sweep
+    next_gc_threshold: AtomicU64,
+    /// Single-flight guard ensuring concurrent writers never pile up in `run_gc`
+    gc_running: std::sync::atomic::AtomicBool,
 }
 
 impl MvccStore {
@@ -710,13 +716,18 @@ impl MvccStore {
             oldest_active_ts: AtomicU64::new(0),
             gc_threshold,
             version_count: AtomicU64::new(0),
+            reclaimable_versions: AtomicU64::new(0),
+            next_gc_threshold: AtomicU64::new(gc_threshold.max(1) as u64),
+            gc_running: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     /// Register an active transaction
     fn register_active(&self, tx_id: TxId) {
         let sh = (tx_id as usize) & (ACTIVE_TXN_SHARDS - 1);
-        let mut active = self.active_txns[sh].lock().unwrap_or_else(|p| p.into_inner());
+        let mut active = self.active_txns[sh]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         if active.insert(tx_id) {
             self.active_txn_count.fetch_add(1, Ordering::Relaxed);
         }
@@ -740,7 +751,9 @@ impl MvccStore {
     fn unregister_active(&self, tx_id: TxId) {
         let sh = (tx_id as usize) & (ACTIVE_TXN_SHARDS - 1);
         let removed = {
-            let mut active = self.active_txns[sh].lock().unwrap_or_else(|p| p.into_inner());
+            let mut active = self.active_txns[sh]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             active.remove(&tx_id)
         };
         if !removed {
@@ -760,8 +773,10 @@ impl MvccStore {
                     min_ts = min_ts.min(m);
                 }
             }
-            self.oldest_active_ts
-                .store(if min_ts == u64::MAX { 0 } else { min_ts }, Ordering::Relaxed);
+            self.oldest_active_ts.store(
+                if min_ts == u64::MAX { 0 } else { min_ts },
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -852,14 +867,18 @@ impl MvccStore {
             })?;
 
         let chain = chains.entry(key.to_vec()).or_insert_with(VersionChain::new);
+        let had_prior = !chain.is_empty();
         let version = Version::new(value, write_ts, tx_id);
         chain.add_version(version);
 
-        // Track version count for GC
-        let count = self.version_count.fetch_add(1, Ordering::Relaxed);
-        if count > self.gc_threshold as u64 {
-            drop(chains);
-            self.run_gc();
+        // Track version count; only multi-version chains (`had_prior`) create GC-reclaimable work
+        self.version_count.fetch_add(1, Ordering::Relaxed);
+        if had_prior {
+            let rec = self.reclaimable_versions.fetch_add(1, Ordering::Relaxed) + 1;
+            if rec >= self.next_gc_threshold.load(Ordering::Relaxed) {
+                drop(chains);
+                self.run_gc_internal(false);
+            }
         }
 
         Ok(())
@@ -925,13 +944,17 @@ impl MvccStore {
         }
 
         // Create new intent version (uncommitted)
+        let had_prior = !chain.is_empty();
         let version = Version::new(value, write_ts, tx_id);
         chain.add_version(version);
 
-        let count = self.version_count.fetch_add(1, Ordering::Relaxed);
-        if count > self.gc_threshold as u64 {
-            drop(chains);
-            self.run_gc();
+        self.version_count.fetch_add(1, Ordering::Relaxed);
+        if had_prior {
+            let rec = self.reclaimable_versions.fetch_add(1, Ordering::Relaxed) + 1;
+            if rec >= self.next_gc_threshold.load(Ordering::Relaxed) {
+                drop(chains);
+                self.run_gc_internal(false);
+            }
         }
 
         Ok(())
@@ -1101,30 +1124,71 @@ impl MvccStore {
         Ok(())
     }
 
-    /// Run garbage collection
+    /// Run garbage collection explicitly (`force = true`).
     fn run_gc(&self) {
-        let oldest_ts = self.oldest_active_ts.load(Ordering::Relaxed);
-        if oldest_ts == 0 {
-            return; // No active transactions
+        self.run_gc_internal(true);
+    }
+
+    /// Garbage-collect superseded committed versions older than `oldest_active_ts` (or all
+    /// superseded versions when idle). Single-flight guarded when `force == false` so
+    /// concurrent OLTP workers never serialize across all 64 shards, and dynamically
+    /// watermarks `next_gc_threshold` above pinned multi-version chains (`0` GC thrashing!).
+    fn run_gc_internal(&self, force: bool) {
+        if !force
+            && self
+                .gc_running
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return;
         }
 
+        let active_oldest = self.oldest_active_ts.load(Ordering::Acquire);
+        let cutoff_ts = if active_oldest == 0 {
+            if self.active_txn_count.load(Ordering::Acquire) == 0 {
+                TIMESTAMP_ORACLE.load(Ordering::Acquire)
+            } else {
+                if !force {
+                    self.gc_running.store(false, Ordering::Release);
+                }
+                return;
+            }
+        } else {
+            active_oldest
+        };
+
         let mut total_versions = 0u64;
+        let mut total_keys = 0u64;
         for shard in self.shards.iter() {
             if let Ok(mut chains) = shard.write() {
                 let mut empty_keys = Vec::new();
                 for (key, chain) in chains.iter_mut() {
-                    chain.gc(oldest_ts);
+                    if chain.len() > 1 || chain.versions.first().is_some_and(Version::is_tombstone)
+                    {
+                        chain.gc(cutoff_ts);
+                    }
                     if chain.is_empty() {
                         empty_keys.push(key.clone());
+                    } else {
+                        total_keys += 1;
+                        total_versions += chain.len() as u64;
                     }
-                    total_versions += chain.len() as u64;
                 }
                 for key in empty_keys {
                     chains.remove(&key);
                 }
             }
         }
+        let remaining_multi = total_versions.saturating_sub(total_keys);
+        let step = (self.gc_threshold.max(1) as u64).max(remaining_multi / 2);
         self.version_count.store(total_versions, Ordering::Relaxed);
+        self.reclaimable_versions
+            .store(remaining_multi, Ordering::Relaxed);
+        self.next_gc_threshold
+            .store(remaining_multi.saturating_add(step), Ordering::Release);
+        if !force {
+            self.gc_running.store(false, Ordering::Release);
+        }
     }
 
     /// Get a value outside of a transaction (for testing/debugging)
@@ -1845,5 +1909,21 @@ mod tests {
             ),
             "SSI must abort transaction whose scanned prefix suffered a phantom insert"
         );
+    }
+
+    #[test]
+    fn test_mvcc_gc_no_thrash_above_threshold_distinct_keys() {
+        let manager = MvccTransactionManager::with_gc_threshold(10);
+        for i in 0..100u64 {
+            let mut tx = manager.begin();
+            tx.put(&encode_record_key("history", i), b"row").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            manager.store().reclaimable_versions.load(Ordering::Relaxed),
+            0,
+            "single-version distinct key inserts must never accumulate reclaimable GC debt"
+        );
+        assert_eq!(manager.stats().key_count, 100);
     }
 }

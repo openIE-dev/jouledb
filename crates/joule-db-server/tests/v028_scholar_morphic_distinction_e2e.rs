@@ -73,14 +73,17 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, JsonValue) {
 #[tokio::test]
 async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_rest_and_mcp() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 89);
+    assert_eq!(tools.len(), 91);
     assert!(tools.iter().any(|t| t.name == "scholar.ingest_seam"));
     assert!(tools.iter().any(|t| t.name == "scholar.distinguish"));
     assert!(tools.iter().any(|t| t.name == "scholar.list_receipts"));
     assert!(tools.iter().any(|t| t.name == "scholar.verify_receipt"));
 
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.29.0"));
+    assert!(studio_html.contains("v0.30.0"));
+    assert!(studio_html.contains("91 Tools"));
+    assert!(studio_html.contains("btn-scholar-checkpoint"));
+    assert!(studio_html.contains("btn-scholar-status"));
     assert!(studio_html.contains("viewport-fit=cover"));
     assert!(studio_html.contains("data-tab=\"scholar\""));
     assert!(studio_html.contains("scholar-jouledb-ppd/1"));
@@ -457,7 +460,11 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
             ),
         ]),
     });
-    assert!(mcp_ing.error.is_none(), "mcp ingest err: {:?}", mcp_ing.error);
+    assert!(
+        mcp_ing.error.is_none(),
+        "mcp ingest err: {:?}",
+        mcp_ing.error
+    );
 
     let mcp_dist = mcp.call_tool(ToolCallRequest {
         id: "mcp-2".into(),
@@ -470,14 +477,22 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
             ("limit".into(), json!(3)),
         ]),
     });
-    assert!(mcp_dist.error.is_none(), "mcp dist err: {:?}", mcp_dist.error);
+    assert!(
+        mcp_dist.error.is_none(),
+        "mcp dist err: {:?}",
+        mcp_dist.error
+    );
 
     let mcp_list = mcp.call_tool(ToolCallRequest {
         id: "mcp-3".into(),
         tool: "scholar.list_receipts".into(),
         arguments: HashMap::new(),
     });
-    assert!(mcp_list.error.is_none(), "mcp list err: {:?}", mcp_list.error);
+    assert!(
+        mcp_list.error.is_none(),
+        "mcp list err: {:?}",
+        mcp_list.error
+    );
 
     let (st_rec_http, rec_http) = get_json(&app, "/api/v1/scholar/receipts").await;
     assert_eq!(st_rec_http, StatusCode::OK);
@@ -533,16 +548,35 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
             ),
         ]),
     });
-    assert!(five_axis_mcp.error.is_none(), "five_axis err: {:?}", five_axis_mcp.error);
+    assert!(
+        five_axis_mcp.error.is_none(),
+        "five_axis err: {:?}",
+        five_axis_mcp.error
+    );
     let fa_res = five_axis_mcp.result.expect("five_axis result");
     assert_eq!(fa_res["non_arbiter"], true);
     assert!(fa_res["states_distinguished"].as_u64().unwrap_or(0) >= 1);
-    assert!(fa_res["contradictions_surfaced_count"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        fa_res["contradictions_surfaced_count"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
     assert_eq!(fa_res["retracted_count"], 1);
-    assert!(fa_res["basin_id"].as_str().unwrap_or("").starts_with("attractor:"));
+    assert!(
+        fa_res["basin_id"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("attractor:")
+    );
     assert!(fa_res["footprint"]["hologram_bytes"].as_u64().unwrap_or(0) >= 1280);
     assert!(fa_res["footprint"]["codebook_bytes"].as_u64().unwrap_or(0) > 0);
-    assert!(fa_res["footprint"]["materialized_leaf_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(
+        fa_res["footprint"]["materialized_leaf_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
 
     let (st_fa_http, fa_http) = post_json(
         &app,
@@ -589,7 +623,10 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
     let ppd_res = mcp_ppd.result.expect("ppd result");
     assert_eq!(ppd_res["verified"], true);
     assert_eq!(ppd_res["kid"], "ed25519:e2e-v0281");
-    assert_eq!(ppd_res["provenance_label"], "Signed Provenance · Self-Checked");
+    assert_eq!(
+        ppd_res["provenance_label"],
+        "Signed Provenance · Self-Checked"
+    );
     assert_eq!(ppd_res["non_arbiter"], true);
     assert_eq!(ppd_res["unmetered"], false);
     assert!(ppd_res["measured_j"].is_null());
@@ -607,7 +644,10 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
     .await;
     assert_eq!(st_ppd_http, StatusCode::OK);
     assert_eq!(ppd_http["verified"], true);
-    assert_eq!(ppd_http["provenance_label"], "Signed Provenance · Self-Checked");
+    assert_eq!(
+        ppd_http["provenance_label"],
+        "Signed Provenance · Self-Checked"
+    );
 
     // 9. Verify v0.29.0 live RFC 9052 COSE_Sign1 (`scholar-jouledb-ppd/1`) signing, HTTP `/verify`,
     //    `/conformance`, SQL `MORPHIC VERIFY` + `SHOW SCHOLAR CONFORMANCE`, and MCP `scholar.verify_receipt`
@@ -670,5 +710,147 @@ async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_res
         tool: "scholar.verify_receipt".into(),
         arguments: HashMap::from([("cose_sign1_hex".into(), json!(live_cose_hex))]),
     });
-    assert!(mcp_ver.error.is_none(), "mcp verify err: {:?}", mcp_ver.error);
+    assert!(
+        mcp_ver.error.is_none(),
+        "mcp verify err: {:?}",
+        mcp_ver.error
+    );
+
+    // 10. Verify v0.30.0 OpenIE Research TV (`openie_tv`) WAI-1 accessibility seam, mitotic sub-basins,
+    //     5th-sort `WorldCommit` Morphic branching (`FORK/DIFF/MERGE WORLD`), & durable `JMS1` checkpoint/recovery!
+    assert!(tools.iter().any(|t| t.name == "scholar.ingest_tv_seam"));
+    assert!(tools.iter().any(|t| t.name == "scholar.checkpoint_status"));
+
+    let mcp_tv = mcp.call_tool(ToolCallRequest {
+        id: "mcp-7".into(),
+        tool: "scholar.ingest_tv_seam".into(),
+        arguments: HashMap::from([(
+            "films".into(),
+            json!([{
+                "film_id": "tv-031-reality-code-engine",
+                "study": "Reality Code Engine & JouleOS",
+                "cut": "9:16",
+                "duration_ms": 45000,
+                "voice_ensemble": "ElevenLabs Multi-Voice (Amara & Nia)",
+                "accessibility": {
+                    "wcag": "WCAG-2.2-AA",
+                    "eu_accessibility_act": true,
+                    "eu_ai_act_art50_synthetic_speech": true,
+                    "audio_description": "Vertical split-screen comparing ambient POSIX filesystems against capability-scoped WorldCommit commits.",
+                    "braille_html": "<p>Reality Code Engine compiles world invariants into deterministic sandboxes.</p>"
+                },
+                "cues": [{
+                    "t_start_ms": 1500,
+                    "t_end_ms": 7200,
+                    "speaker": "Nia",
+                    "quote": "Reality Code Engine compiles world invariants into deterministic sandboxes with Braille and AD parity."
+                }]
+            }]),
+        )]),
+    });
+    assert!(mcp_tv.error.is_none(), "mcp tv err: {:?}", mcp_tv.error);
+
+    // Fork isolated world `w_morphic_exp`, ingest a contested branch claim ONLY inside `w_morphic_exp`,
+    // verify `main` stays untouched until 5th-sort `MERGE WORLD`!
+    let main_count_before = exec_sql(&db, "SELECT * FROM sys_morphic_claims").rows.len();
+    let _ = exec_sql(&db, "FORK WORLD w_morphic_exp FROM main");
+    let _ = exec_sql(
+        &db,
+        r#"MORPHIC INGEST TV '{"film_id":"tv-branch-hypothesis","study":"Branch Hypothesis","cut":"15s","quote":"Speculative branch TV claim isolated inside w_morphic_exp before 5th-sort merge."}' IN WORLD w_morphic_exp"#,
+    );
+    assert_eq!(
+        exec_sql(&db, "SELECT * FROM sys_morphic_claims").rows.len(),
+        main_count_before,
+        "main morphic store must remain isolated from child world ingest"
+    );
+
+    let world_rt = db.world_runtime_handle();
+    let w_diff = world_rt
+        .diff_world(&db, "w_morphic_exp")
+        .expect("diff world");
+    assert_eq!(w_diff.morphic_states_added, 1);
+
+    let w_merge = world_rt
+        .merge_world(&db, "w_morphic_exp", Some("main"), false, true)
+        .expect("5th-sort merge world");
+    assert_eq!(w_merge.morphic_states_merged, 1);
+    assert_eq!(
+        exec_sql(&db, "SELECT * FROM sys_morphic_claims").rows.len(),
+        main_count_before + 1
+    );
+
+    // Ingest a dense 52-cue time-coded hotspot seminar into `main` (> MITOSIS_THRESHOLD = 48)
+    // to exercise local O(MITOSIS_THRESHOLD) mitotic sub-basin division over REST + cold JMS1 reload!
+    let mut hotspot_cues = Vec::with_capacity(52);
+    for k in 0..52u64 {
+        hotspot_cues.push(json!({
+            "seam": "hotspot_seminar",
+            "media_id": "adiabatic-clocking-symposium-2026",
+            "citation_uri": format!("https://research.openie.dev/symposium/adiabatic#t={}s", 500 + k),
+            "modality": "spoken",
+            "speaker": "Dr. K. Landauer",
+            "channel_owner": "Thermodynamic Computing Colloquium",
+            "t_start_ms": 500_000 + k * 1_000,
+            "t_end_ms": 500_800 + k * 1_000,
+            "media_duration_ms": 1_200_000,
+            "quote": "Adiabatic reversible resonant clocking recycles charge across superconducting inductor networks"
+        }));
+    }
+    let (st_hot, ing_hot) = post_json(
+        &app,
+        "/api/v1/scholar/ingest",
+        json!({
+            "seam": "claims",
+            "claims": hotspot_cues,
+        }),
+    )
+    .await;
+    assert_eq!(st_hot, StatusCode::OK);
+    assert_eq!(ing_hot["report"]["ingested_new"], 52);
+
+    // Verify `/api/v1/scholar/status`, `sys_morphic_status`, `/api/v1/scholar/checkpoint`, and cold `JMS1` reload!
+    let (st_stat, stat_json) = get_json(&app, "/api/v1/scholar/status").await;
+    assert_eq!(st_stat, StatusCode::OK);
+    assert_eq!(stat_json["durable"], true);
+    assert!(
+        stat_json["status"]["mitotic_splits_total"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert!(
+        stat_json["status"]["accessible_tv_states"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 4
+    );
+
+    let sql_stat = exec_sql(&db, "SELECT * FROM sys_morphic_status");
+    assert_eq!(sql_stat.rows.len(), 1);
+
+    let mcp_ck = mcp.call_tool(ToolCallRequest {
+        id: "mcp-8".into(),
+        tool: "scholar.checkpoint_status".into(),
+        arguments: HashMap::from([("checkpoint".into(), json!(true))]),
+    });
+    assert!(
+        mcp_ck.error.is_none(),
+        "mcp checkpoint err: {:?}",
+        mcp_ck.error
+    );
+
+    let expected_total = stat_json["status"]["total_states"].as_u64().unwrap_or(0) as usize;
+    let expected_root = stat_json["status"]["morphic_state_root_hex"]
+        .as_str()
+        .unwrap_or("")
+        .to_string();
+    drop(db);
+
+    let reopened = SimpleQueryExecutor::open(dir.path());
+    let re_stat = reopened
+        .scholar_morphic_handle()
+        .status_json()
+        .expect("reopened status");
+    assert_eq!(re_stat["status"]["total_states"], expected_total);
+    assert_eq!(re_stat["status"]["morphic_state_root_hex"], expected_root);
 }

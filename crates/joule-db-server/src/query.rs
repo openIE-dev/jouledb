@@ -672,6 +672,8 @@ impl SimpleQueryExecutor {
             Ok(wf) => self.workflow_checkpoints = Arc::new(wf),
             Err(e) => tracing::warn!("workflow checkpoints stay in memory only: {e}"),
         }
+        self.scholar_morphic =
+            Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::open_durable(p));
     }
 
     /// Shared handle to the SQL-native double-entry financial ledger.
@@ -1657,21 +1659,23 @@ fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>
 
     let find_ci = |hay: &[u8], needle_lower: &[u8]| -> Option<usize> {
         let n = needle_lower.len();
-        hay.windows(n)
-            .position(|w| w.iter().zip(needle_lower).all(|(&x, &y)| x.to_ascii_lowercase() == y))
+        hay.windows(n).position(|w| {
+            w.iter()
+                .zip(needle_lower)
+                .all(|(&x, &y)| x.to_ascii_lowercase() == y)
+        })
     };
 
-    let tail_start = if b[..7].eq_ignore_ascii_case(b"SELECT ")
-        || b[..7].eq_ignore_ascii_case(b"DELETE ")
-    {
-        find_ci(b, b" where ").map(|p| p + 7)?
-    } else if b[..7].eq_ignore_ascii_case(b"UPDATE ") {
-        find_ci(b, b" set ").map(|p| p + 5)?
-    } else if b[..7].eq_ignore_ascii_case(b"INSERT ") {
-        find_ci(b, b" values").map(|p| p + 7)?
-    } else {
-        return None;
-    };
+    let tail_start =
+        if b[..7].eq_ignore_ascii_case(b"SELECT ") || b[..7].eq_ignore_ascii_case(b"DELETE ") {
+            find_ci(b, b" where ").map(|p| p + 7)?
+        } else if b[..7].eq_ignore_ascii_case(b"UPDATE ") {
+            find_ci(b, b" set ").map(|p| p + 5)?
+        } else if b[..7].eq_ignore_ascii_case(b"INSERT ") {
+            find_ci(b, b" values").map(|p| p + 7)?
+        } else {
+            return None;
+        };
 
     let mut skel = String::with_capacity(trimmed.len() + 16);
     skel.push_str(&trimmed[..tail_start]);
@@ -1682,11 +1686,7 @@ fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>
 
     while i < b.len() {
         // Check unary negative integer literal (e.g. `(-50)`, `, -50`, `= -50`)
-        if b[i] == b'-'
-            && i + 1 < b.len()
-            && b[i + 1].is_ascii_digit()
-            && args.len() < 16
-        {
+        if b[i] == b'-' && i + 1 < b.len() && b[i + 1].is_ascii_digit() && args.len() < 16 {
             let mut p = i;
             while p > 0 && b[p - 1].is_ascii_whitespace() {
                 p -= 1;
@@ -1710,10 +1710,7 @@ fn try_extract_int_skeleton(sql: &str) -> Option<(String, Vec<serde_json::Value>
             }
         }
 
-        if b[i].is_ascii_digit()
-            && (i == 0 || !is_ident_char(b[i - 1]))
-            && args.len() < 16
-        {
+        if b[i].is_ascii_digit() && (i == 0 || !is_ident_char(b[i - 1])) && args.len() < 16 {
             let mut end = i + 1;
             while end < b.len() && b[end].is_ascii_digit() {
                 end += 1;
@@ -2665,7 +2662,9 @@ impl SimpleQueryExecutor {
                 };
                 let mut cypher_parser = joule_db_query::cypher::CypherParser::new();
                 return match cypher_parser.parse(&cypher_sql) {
-                    Ok(query) => crate::cypher_executor::execute_cypher(&query, &self.amorphic, start),
+                    Ok(query) => {
+                        crate::cypher_executor::execute_cypher(&query, &self.amorphic, start)
+                    }
                     Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
                 };
             }
@@ -2703,7 +2702,9 @@ impl SimpleQueryExecutor {
             if crate::sparql_executor::is_sparql_query(&sql) {
                 let mut sparql_parser = joule_db_query::sparql::SparqlParser::new();
                 return match sparql_parser.parse(&sql) {
-                    Ok(query) => crate::sparql_executor::execute_sparql(&query, &self.amorphic, start),
+                    Ok(query) => {
+                        crate::sparql_executor::execute_sparql(&query, &self.amorphic, start)
+                    }
                     Err(e) => Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1)),
                 };
             }
@@ -5655,9 +5656,8 @@ impl SimpleQueryExecutor {
                                 }
                             }
 
-                            let row =
-                                apply_defaults_and_validate(insert_cols, values, column_defs)
-                                    .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+                            let row = apply_defaults_and_validate(insert_cols, values, column_defs)
+                                .map_err(|e| QueryErrorResponse::execution_error(&e))?;
                             // Check PRIMARY KEY uniqueness (skipped in O(1) when table has no PK!)
                             let pk_check = if has_pk {
                                 self.amorphic.check_primary_key_unique(table_name, &row)
@@ -5681,9 +5681,11 @@ impl SimpleQueryExecutor {
 
                                     // Validate FOREIGN KEY constraints
                                     if has_fk {
-                                        self.amorphic.check_foreign_keys(table_name, &row).map_err(
-                                            |e| QueryErrorResponse::execution_error(&e.to_string()),
-                                        )?;
+                                        self.amorphic
+                                            .check_foreign_keys(table_name, &row)
+                                            .map_err(|e| {
+                                                QueryErrorResponse::execution_error(&e.to_string())
+                                            })?;
                                     }
 
                                     // No conflict — insert normally
@@ -5721,11 +5723,12 @@ impl SimpleQueryExecutor {
                                             {
                                                 json_record.insert(c.clone(), ast_value_to_json(v));
                                             }
-                                            let _ = self.amorphic.update_fulltext_indexes_on_insert(
-                                                table_name,
-                                                record_id,
-                                                &serde_json::Value::Object(json_record),
-                                            );
+                                            let _ =
+                                                self.amorphic.update_fulltext_indexes_on_insert(
+                                                    table_name,
+                                                    record_id,
+                                                    &serde_json::Value::Object(json_record),
+                                                );
                                         }
                                         record_id.to_string()
                                     };
@@ -7587,10 +7590,8 @@ impl SimpleQueryExecutor {
                     for (ri, row) in inner_resp.rows.iter().enumerate() {
                         let canonical_key = serde_json::to_string(row).unwrap_or_default();
                         zset_items.push((canonical_key, 1));
-                        let values: Vec<AstValue> = row
-                            .iter()
-                            .map(crate::json_ops::json_to_ast_value)
-                            .collect();
+                        let values: Vec<AstValue> =
+                            row.iter().map(crate::json_ops::json_to_ast_value).collect();
                         ops.push(crate::amorphic_adapter::AtomicBatchOp::Insert {
                             key_idx: ri,
                             table: mv_table.clone(),
@@ -7792,12 +7793,9 @@ impl SimpleQueryExecutor {
                             let (_, sync) = self
                                 .amorphic
                                 .apply_atomic_batch_deferred(ops)
-                                .map_err(|e| {
-                                    QueryErrorResponse::execution_error(&e.to_string())
-                                })?;
-                            sync.wait_durable().map_err(|e| {
-                                QueryErrorResponse::execution_error(&e.to_string())
-                            })?;
+                                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                            sync.wait_durable()
+                                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
                             algo_tag = "DBSP-ZSet-IncrementalDelta";
                             applied_incrementally = true;
                         }
@@ -7813,10 +7811,8 @@ impl SimpleQueryExecutor {
                         let mut ops: Vec<crate::amorphic_adapter::AtomicBatchOp> =
                             Vec::with_capacity(inner_resp.rows.len());
                         for (ri, row) in inner_resp.rows.iter().enumerate() {
-                            let values: Vec<AstValue> = row
-                                .iter()
-                                .map(crate::json_ops::json_to_ast_value)
-                                .collect();
+                            let values: Vec<AstValue> =
+                                row.iter().map(crate::json_ops::json_to_ast_value).collect();
                             ops.push(crate::amorphic_adapter::AtomicBatchOp::Insert {
                                 key_idx: ri,
                                 table: mv_table.clone(),
@@ -7837,7 +7833,10 @@ impl SimpleQueryExecutor {
 
                 let final_gen = self.amorphic.current_generation();
                 if let Ok(mut cache) = self.matview_zset_cache.lock() {
-                    cache.insert(name.to_string(), (final_gen, new_zset, inner_resp.rows.len()));
+                    cache.insert(
+                        name.to_string(),
+                        (final_gen, new_zset, inner_resp.rows.len()),
+                    );
                 }
 
                 Ok(QueryResponse {

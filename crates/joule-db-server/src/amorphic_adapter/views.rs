@@ -56,10 +56,7 @@ impl AmorphicTableStorage {
             .ingest_json(&view_json.to_string())
             .map_err(amorphic_error)?;
         let n_views = store
-            .records_equal(
-                TABLE_FIELD,
-                &AmorphicValue::String("__views__".to_string()),
-            )
+            .records_equal(TABLE_FIELD, &AmorphicValue::String("__views__".to_string()))
             .len();
         self.view_count
             .store(n_views, std::sync::atomic::Ordering::Relaxed);
@@ -90,10 +87,7 @@ impl AmorphicTableStorage {
             store.delete(id).map_err(amorphic_error)?;
         }
         let n_views = store
-            .records_equal(
-                TABLE_FIELD,
-                &AmorphicValue::String("__views__".to_string()),
-            )
+            .records_equal(TABLE_FIELD, &AmorphicValue::String("__views__".to_string()))
             .len();
         self.view_count
             .store(n_views, std::sync::atomic::Ordering::Relaxed);

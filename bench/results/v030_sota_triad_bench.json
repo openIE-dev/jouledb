@@ -1,0 +1,90 @@
+{
+  "benchmark": "jouledb_v030_sota_triad_mitotic_scholar_jms1_worldcommit",
+  "version": "0.30.0",
+  "rust_toolchain": "1.100.1",
+  "timestamp_utc": "2026-12-01T04:00:58Z",
+  "host": {
+    "node": "framework-128gb-0000",
+    "system": "Linux",
+    "machine": "x86_64",
+    "cpu_count": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "mitotic_scholar_and_tv_seam": {
+    "scholar_ask_live_https_queries": 4,
+    "scholar_ask_claims_ingested": 24,
+    "openie_radio_rss_live_https": true,
+    "openie_radio_episodes_ingested": 189,
+    "openie_radio_webvtt_files_live": 4,
+    "openie_radio_webvtt_speaker_cues_ingested": 50,
+    "openie_tv_accessible_cuts_ingested": 6,
+    "openie_tv_wcag22_eaa_eu_ai_act_art50": true,
+    "total_states_in_store": 25273,
+    "active_basins_total": 4086,
+    "mitotic_roots_split": 256,
+    "mitotic_splits_total": 256,
+    "fine_subbasins_active": 4086,
+    "frustrated_non_arbiter_basins": 21,
+    "avg_candidates_evaluated_per_query": 125.0,
+    "candidate_pruning_ratio_x": 202.18,
+    "morphic_ingest_reported_j": 374.8223
+  },
+  "jms1_nvme_durability": {
+    "format_magic": "JMS1\\x01",
+    "bytes_written": 190603080,
+    "bytes_per_state": 7541.77,
+    "checkpoint_ms": 344.9845,
+    "checkpoint_reported_j": 31.3537,
+    "cold_server_reopen_ms": 403.982,
+    "payload_blake3": "ba8d4465e3be3930d950235767b3786bf5cfebd38dd3c42100eaad2f826f51c5",
+    "morphic_state_root_before": "6395a9f36e6b6bb79773d610e371fcbb250107da73009be450517dd7f9728a76",
+    "morphic_state_root_checkpointed": "e519413758353d928c6439403ff319ecdd420e383c94a1dc71e0e414f754b62a",
+    "cold_reopen_root_verified_exact": true
+  },
+  "worldcommit_5th_sort_branch_merge": {
+    "branch_name": "tv_festival_branch",
+    "morphic_states_added_in_branch": 1,
+    "morphic_states_merged": 1,
+    "morphic_root_after_merge": "e519413758353d928c6439403ff319ecdd420e383c94a1dc71e0e414f754b62a",
+    "diff_and_merge_ms": 445.6564,
+    "non_arbiter_preserved": true
+  },
+  "featured_joint_receipt": {
+    "receipt_id": "ppd-0d2e14fad723db1f5a0f3ee1",
+    "energy_evidence": "reported_j",
+    "energy_source": "rapl-package",
+    "energy_joules": 0.005887625,
+    "states_distinguished": 8,
+    "pool_states_total": 25273,
+    "basins_probed": 16,
+    "candidates_evaluated": 143,
+    "distinction_bits": 147.692757,
+    "joules_per_state_distinguished": 0.000735953125,
+    "joules_per_distinction_bit": 3.9864006226507215e-05,
+    "non_arbiter": true,
+    "contradiction_dipoles_count": 8,
+    "receipt_blake3": "0d2e14fad723db1f5a0f3ee191e68059136aec2cfa8602d0ebda8a13a0b0d796"
+  },
+  "scale_25k_morphic_vs_relational_scan": {
+    "query_runs": 160,
+    "corpus_states": 25273,
+    "morphic_mitotic_attractor": {
+      "p50_ms": 0.4628,
+      "p95_ms": 0.8394,
+      "batch_reported_j": 7.8153,
+      "uj_per_query": 48845.82,
+      "uj_per_distinction_bit": 325.1925
+    },
+    "relational_2_index_table_scan": {
+      "ingest_reported_j": 27.1058,
+      "p50_ms": 0.6992,
+      "p95_ms": 1.3332,
+      "batch_reported_j": 22.0573,
+      "uj_per_query": 137858.41
+    },
+    "query_latency_speedup_x": 1.51,
+    "query_energy_reduction_x": 2.82,
+    "ingest_energy_reduction_x": 0.07
+  }
+}

@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.29.0.
+/// Official async .NET client for JouleDB v0.30.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.29.0";
+    public const string SdkVersion = "0.30.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -59,6 +59,15 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> ListMorphicBasinsAsync(CancellationToken ct = default)
         => await GetJsonAsync("api/v1/scholar/basins", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> IngestScholarTvSeamAsync(object payload, string? world = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/scholar/ingest", new { seam = "openie_tv", world, payload }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> CheckpointScholarAsync(CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/scholar/checkpoint", new { }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> ScholarStatusAsync(CancellationToken ct = default)
+        => await GetJsonAsync("api/v1/scholar/status", ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

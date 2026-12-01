@@ -155,6 +155,7 @@ export declare class JouleDBClient {
   ingestScholarSeam(
     seam: string,
     options?: {
+      world?: string | null;
       payload?: unknown;
       rawText?: string | null;
       mediaId?: string | null;
@@ -164,6 +165,12 @@ export declare class JouleDBClient {
       claims?: unknown[];
     }
   ): Promise<Record<string, unknown>>;
+  ingestScholarTvSeam(
+    payload: unknown,
+    options?: { world?: string | null }
+  ): Promise<Record<string, unknown>>;
+  checkpointScholar(): Promise<Record<string, unknown>>;
+  scholarStatus(): Promise<Record<string, unknown>>;
   distinguishScholar(
     queryText?: string,
     options?: {

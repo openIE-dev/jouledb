@@ -160,8 +160,14 @@ async fn test_v026_nonkidnapping_wal_and_zero_alloc_describe_portal_pgwire() {
                 for (sname, qsql) in [
                     ("s_b", "BEGIN"),
                     ("s_r", "SELECT balance FROM accounts WHERE id = $1"),
-                    ("s_u", "UPDATE accounts SET balance = balance + $1 WHERE id = $2"),
-                    ("s_i", "INSERT INTO history (seq, acct_id, delta) VALUES ($1, $2, $3)"),
+                    (
+                        "s_u",
+                        "UPDATE accounts SET balance = balance + $1 WHERE id = $2",
+                    ),
+                    (
+                        "s_i",
+                        "INSERT INTO history (seq, acct_id, delta) VALUES ($1, $2, $3)",
+                    ),
                     ("s_c", "COMMIT"),
                 ] {
                     let mut p = Vec::new();
@@ -267,7 +273,10 @@ async fn test_v026_nonkidnapping_wal_and_zero_alloc_describe_portal_pgwire() {
         let _ = srv_handle.await;
 
         let ok_txns = committed_txns.load(Ordering::Relaxed);
-        assert!(ok_txns >= 120, "expected high concurrency commits, got {ok_txns}");
+        assert!(
+            ok_txns >= 120,
+            "expected high concurrency commits, got {ok_txns}"
+        );
         expected_sum = 320 * 1000 + committed_delta.load(Ordering::Relaxed);
         expected_hist = ok_txns as i64;
 
@@ -756,7 +765,7 @@ fn build_fanout_speculative_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 89);
+    assert_eq!(tools.len(), 91);
     assert!(tools.iter().any(|t| t.name == "world.fanout_snapshot"));
     assert!(tools.iter().any(|t| t.name == "world.prune_snapshots"));
 
@@ -846,10 +855,9 @@ async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
     // Verify zero ephemeral `__jdb_fanout_*` worlds leaked into `SHOW WORLDS`!
     let worlds = exec_sql(&db, "SHOW WORLDS", vec![], None, None);
     assert!(
-        !worlds
-            .rows
-            .iter()
-            .any(|r| r[0].as_str().is_some_and(|n| n.starts_with("__jdb_fanout_"))),
+        !worlds.rows.iter().any(|r| r[0]
+            .as_str()
+            .is_some_and(|n| n.starts_with("__jdb_fanout_"))),
         "ephemeral fanout branches must be cleaned up"
     );
 
@@ -885,13 +893,7 @@ async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
     assert_eq!(fan_body["ok"], serde_json::json!(true));
     assert_eq!(fan_body["fanout"]["merged_count"], serde_json::json!(4));
 
-    let check_all8 = exec_sql(
-        &db,
-        "SELECT SUM(val) FROM fanout_slots",
-        vec![],
-        None,
-        None,
-    );
+    let check_all8 = exec_sql(&db, "SELECT SUM(val) FROM fanout_slots", vec![], None, None);
     // 100 + 101 + 102 + 103 + 104 + 105 + 106 + 107 = 828
     assert_eq!(check_all8.rows[0][0], serde_json::json!(828));
 
@@ -905,7 +907,13 @@ async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
             None,
         );
     }
-    let before_snaps = exec_sql(&db, "SELECT COUNT(*) FROM sys_world_snapshots", vec![], None, None);
+    let before_snaps = exec_sql(
+        &db,
+        "SELECT COUNT(*) FROM sys_world_snapshots",
+        vec![],
+        None,
+        None,
+    );
     assert!(before_snaps.rows[0][0].as_i64().unwrap_or(0) >= 4);
 
     let mcp = DatabaseToolHandler::new(db.clone());
@@ -916,7 +924,13 @@ async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
     });
     assert!(mcp_prune.error.is_none(), "{:?}", mcp_prune.error);
 
-    let after_snaps = exec_sql(&db, "SELECT COUNT(*) FROM sys_world_snapshots", vec![], None, None);
+    let after_snaps = exec_sql(
+        &db,
+        "SELECT COUNT(*) FROM sys_world_snapshots",
+        vec![],
+        None,
+        None,
+    );
     assert_eq!(after_snaps.rows[0][0], serde_json::json!(2));
 
     let http_prune_resp = app
@@ -931,6 +945,12 @@ async fn test_v026_wasm_snapshot_parallel_fanout_commutative_merge_and_prune() {
         .await
         .expect("http prune");
     assert_eq!(http_prune_resp.status(), StatusCode::OK);
-    let after_http_prune = exec_sql(&db, "SELECT COUNT(*) FROM sys_world_snapshots", vec![], None, None);
+    let after_http_prune = exec_sql(
+        &db,
+        "SELECT COUNT(*) FROM sys_world_snapshots",
+        vec![],
+        None,
+        None,
+    );
     assert_eq!(after_http_prune.rows[0][0], serde_json::json!(1));
 }

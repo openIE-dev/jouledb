@@ -1381,6 +1381,14 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "scholar.verify_receipt",
             "Verify an RFC 9052 COSE_Sign1 (Ed25519, scholar-jouledb-ppd/1) PricePerDistinctionReceipt envelope and enforce non_arbiter = true",
         ),
+        (
+            "scholar.ingest_tv_seam",
+            "Ingest OpenIE Research TV (155 plain-language films, 9:16/16:9 cuts, WCAG 2.2 AA, EU AI Act Art. 50 synthetic speech, Audio Description, Braille HTML, Easy Read) into main or a WorldCommit branch",
+        ),
+        (
+            "scholar.checkpoint_status",
+            "Atomically checkpoint (JMS1 + BLAKE3) or inspect mitotic sub-basin, accessibility, and 5th-sort WorldCommit status of the Scholar × JouleDB Morphic store (sys_morphic_status)",
+        ),
     ] {
         tools.push(plain_tool(
             name,

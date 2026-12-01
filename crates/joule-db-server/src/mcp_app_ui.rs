@@ -52,7 +52,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
-<title>JouleDB Studio — MCP App (v0.29.0)</title>
+<title>JouleDB Studio — MCP App (v0.30.0)</title>
 <style>
   :root {
     --bg-primary: var(--color-background-primary, #0d1117);
@@ -360,7 +360,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <div class="brand">
       <span class="brand-dot"></span>
       <span>JouleDB Studio</span>
-      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.29.0</span>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.30.0 &middot; 91 Tools</span>
     </div>
     <div class="badges">
       <span class="badge" id="badge-rows">0 rows</span>
@@ -442,11 +442,13 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       <input class="filter-input" id="scholar-query" type="text" value="ambient superconductivity flux pinning" placeholder="Morphic distinction query..." style="flex:1 1 200px;width:auto" />
       <button class="btn primary" id="btn-scholar-distinguish">Distinguish</button>
       <button class="btn" id="btn-scholar-receipts">COSE Receipts</button>
+      <button class="btn" id="btn-scholar-status">Morphic Status</button>
+      <button class="btn" id="btn-scholar-checkpoint">JMS1 Checkpoint</button>
       <button class="btn" id="btn-scholar-conformance">Golden Vector</button>
       <button class="btn" id="btn-world-tournaments">World Tournaments</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary)">
-      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Opposing stances surface side-by-side in <code>ContradictionDipole</code>s without suppression.
+      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Durable <code>JMS1\x01</code> mitotic attractors, <code>OpenIE TV</code> accessible cuts, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
     </div>
   </div>
 
@@ -858,6 +860,18 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     switchTab("sql");
     executeSql(sql);
   });
+  document.getElementById("btn-scholar-status").addEventListener("click", function() {
+    var sql = "SHOW MORPHIC STATUS";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
+  document.getElementById("btn-scholar-checkpoint").addEventListener("click", function() {
+    var sql = "MORPHIC CHECKPOINT";
+    document.getElementById("sql-input").value = sql;
+    switchTab("sql");
+    executeSql(sql);
+  });
   document.getElementById("btn-scholar-conformance").addEventListener("click", function() {
     var sql = "SHOW SCHOLAR CONFORMANCE";
     document.getElementById("sql-input").value = sql;
@@ -962,7 +976,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   // Perform `ui/initialize` handshake
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "JouleDB Studio", version: "0.29.0" },
+    appInfo: { name: "JouleDB Studio", version: "0.30.0" },
     appCapabilities: {}
   }).then(function(initRes) {
     if (initRes) {

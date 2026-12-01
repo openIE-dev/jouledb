@@ -35,11 +35,18 @@ use crate::knowledge::grounded::{encode_audio_frame, encode_image_patch, encode_
 use crate::unsilo::SemanticHologram10K;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const HOLO_WORDS: usize = 160; // 10,240 bits = 1,280 bytes
-const MAX_BASINS: usize = 256; // 8-bit deformable attractor manifold (16 KiB total L1 sketches)
+const MAX_BASINS: usize = 256; // 8-bit coarse deformable attractor manifold (16 KiB total L1 sketches)
+/// Local mitotic division threshold: when a root basin (`0..255`) exceeds `MITOSIS_THRESHOLD`
+/// members, it divides locally into up to `16` fine sub-basins (`256 + (root << 4) + nibble`)
+/// without re-indexing any of the other 255 basins (`O(1)` local deformation, `0` global rebuild).
+pub const MITOSIS_THRESHOLD: usize = 48;
+/// Magic header for durable NVMe `JMS1` morphic snapshots (`JMS1\x01\x00\x00\x00`).
+pub const JMS1_MAGIC: &[u8; 8] = b"JMS1\x01\x00\x00\x00";
 const BASIN_POTENTIAL_DIM: usize = 256;
 /// Landauer bit-erasure floor at room temperature (T = 300 K): k_B * T * ln(2) ~= 2.871e-21 J/bit.
 pub const LANDAUER_300K_J_PER_BIT: f64 = 2.871_096e-21;
@@ -182,6 +189,12 @@ pub struct MorphicStateObject {
     pub polarity: AssertionPolarity,
     pub verification_mask: String,
     pub upstream_source_blake3: Option<String>,
+    #[serde(default)]
+    pub spectral_features: Vec<f32>,
+    #[serde(default)]
+    pub visual_features: Vec<f32>,
+    #[serde(default)]
+    pub sensor_readings: Vec<f32>,
     pub spatial_xyz: Option<[f32; 3]>,
     pub pmest: PmestFacets,
     /// Topic-locus `10,240`-bit hologram ($\Pi_0$ semantic/carrier invariant).
@@ -200,9 +213,39 @@ pub struct MorphicStateObject {
     /// $H_{\text{state}} = \text{Bundle}(H_{\text{sem}}, \Pi_{41}(H_{\text{time}}), \Pi_{83}(H_{\text{media}}), \Pi_{127}(H_{\text{space}}))$.
     #[serde(skip)]
     pub composite_hv: SemanticHologram10K,
+    /// Sorted 64-bit hashes of salient tokens for zero-allocation L1 query scoring.
+    #[serde(skip)]
+    pub token_hashes: Vec<u64>,
     /// Compact 64-byte (`512`-bit) content shingle sketch for sub-microsecond L1 resonance filtering.
     pub carrier_sketch: [u64; 8],
     pub ingested_at_ms: u64,
+}
+
+impl MorphicStateObject {
+    /// Convert back to canonical `MorphicClaimInput` for bit-exact CoW world merge / replay.
+    #[must_use]
+    pub fn to_claim_input(&self) -> MorphicClaimInput {
+        MorphicClaimInput {
+            seam: self.seam.clone(),
+            media_id: self.media_id.clone(),
+            citation_uri: self.citation_uri.clone(),
+            modality: self.modality,
+            speaker: self.speaker.clone(),
+            channel_owner: self.channel_owner.clone(),
+            t_start_ms: self.t_start_ms,
+            t_end_ms: self.t_end_ms,
+            media_duration_ms: self.media_duration_ms,
+            quote: self.quote.clone(),
+            statement: self.statement.clone(),
+            upstream_source_blake3: self.upstream_source_blake3.clone(),
+            verification_mask: Some(self.verification_mask.clone()),
+            spectral_features: self.spectral_features.clone(),
+            visual_features: self.visual_features.clone(),
+            sensor_readings: self.sensor_readings.clone(),
+            spatial_xyz: self.spatial_xyz,
+            pmest: Some(self.pmest.clone()),
+        }
+    }
 }
 
 /// Locally deformable attractor basin in Hamming space (`0` B-trees, `0` posting lists).
@@ -250,14 +293,22 @@ impl DeformableAttractorBasin {
         if self.potential.is_empty() {
             return 0.0;
         }
-        let sum: u64 = self.potential.iter().map(|&v| v.unsigned_abs() as u64).sum();
+        let sum: u64 = self
+            .potential
+            .iter()
+            .map(|&v| v.unsigned_abs() as u64)
+            .sum();
         (sum as f64) / (self.potential.len() as f64)
     }
 
     fn deform_with(&mut self, state_idx: usize, state: &MorphicStateObject) {
         self.member_indices.push(state_idx);
         self.total_deformations += 1;
-        for (dst, &src) in self.carrier_sketch.iter_mut().zip(state.carrier_sketch.iter()) {
+        for (dst, &src) in self
+            .carrier_sketch
+            .iter_mut()
+            .zip(state.carrier_sketch.iter())
+        {
             *dst |= src;
         }
         match state.polarity {
@@ -265,9 +316,11 @@ impl DeformableAttractorBasin {
             AssertionPolarity::NegativeOrFalsifying => self.negative_count += 1,
             AssertionPolarity::ContestedOrRetracted => self.contested_count += 1,
         }
-        let total = (self.affirmative_count + self.negative_count + self.contested_count).max(1) as f64;
+        let total =
+            (self.affirmative_count + self.negative_count + self.contested_count).max(1) as f64;
         let minority_opposition = (self.negative_count + self.contested_count)
-            .min(self.affirmative_count.max(self.contested_count)) as f64;
+            .min(self.affirmative_count.max(self.contested_count))
+            as f64;
         // Spin-glass frustration: 0.0 when all claims align, approaches 1.0 under balanced 50/50 dipole tension.
         self.frustration_index = ((2.0 * minority_opposition) / total)
             .max(if self.contested_count > 0 { 0.35 } else { 0.0 })
@@ -279,7 +332,9 @@ impl DeformableAttractorBasin {
             let b_idx = (i * 11) % 64;
             let bit_on = ((state.locus_hv.words[w_idx] >> b_idx) & 1) == 1;
             let delta: i16 = if bit_on { 1 } else { -1 };
-            self.potential[i] = self.potential[i].saturating_add(delta).clamp(-32_000, 32_000);
+            self.potential[i] = self.potential[i]
+                .saturating_add(delta)
+                .clamp(-32_000, 32_000);
         }
 
         // Incrementally update the 10,240-bit centroid in-place via 3-way bitwise majority (`0` heap allocs!):
@@ -456,11 +511,53 @@ pub struct SeamIngestReport {
     pub sample_content_cids: Vec<String>,
 }
 
+/// Durable & mitotic status snapshot of `DeformableAttractorStore` (`sys_morphic_status`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorphicStoreStatus {
+    pub total_states: usize,
+    pub active_basins: usize,
+    pub coarse_roots_active: usize,
+    pub mitotic_roots_split: usize,
+    pub mitotic_splits_total: u64,
+    pub frustrated_basins: usize,
+    pub receipts_total: usize,
+    pub accessible_tv_states: usize,
+    pub eu_ai_act_art50_states: usize,
+    pub morphic_state_root_hex: String,
+    pub receipt_merkle_root_hex: String,
+}
+
+/// Result of 5th-sort algebraic `MERGE WORLD` over content-addressed Morphic Memory (`non_arbiter = true`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorphicWorldMergeReport {
+    pub source_states_total: usize,
+    pub merged_new_states: usize,
+    pub deduplicated_existing: usize,
+    pub target_states_after: usize,
+    pub target_morphic_root_hex: String,
+    pub non_arbiter: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Jms1PersistedHeader {
+    states: Vec<MorphicStateObject>,
+    receipts: Vec<PricePerDistinctionReceipt>,
+    receipt_leaves_blake3: Vec<[u8; 32]>,
+}
+
 /// The content-native, locally deformable Attractor & Price-per-Distinction store.
+#[derive(Clone)]
 pub struct DeformableAttractorStore {
     states: Vec<MorphicStateObject>,
     cid_to_idx: HashMap<String, usize>,
     basins: BTreeMap<u16, DeformableAttractorBasin>,
+    /// Coarse 8-bit (`0..255`) L1 union sketches (`16 KiB` fixed) + centroid prototypes for `O(256)` Stage 1 pruning.
+    coarse_sketches: Box<[[u64; 8]; MAX_BASINS]>,
+    coarse_centroids: Vec<SemanticHologram10K>,
+    coarse_counts: [u32; MAX_BASINS],
+    /// Coarse roots (`0..255`) that exceeded `MITOSIS_THRESHOLD` and divided into fine sub-basins `256 + (root << 4) + nibble`.
+    mitotic_roots: BTreeSet<u16>,
+    mitotic_splits_total: u64,
     receipts: Vec<PricePerDistinctionReceipt>,
     receipt_leaves_blake3: Vec<[u8; 32]>,
 }
@@ -477,6 +574,15 @@ impl DeformableAttractorStore {
             states: Vec::new(),
             cid_to_idx: HashMap::new(),
             basins: BTreeMap::new(),
+            coarse_sketches: Box::new([[0u64; 8]; MAX_BASINS]),
+            coarse_centroids: (0..MAX_BASINS)
+                .map(|_| SemanticHologram10K {
+                    words: vec![0u64; HOLO_WORDS],
+                })
+                .collect(),
+            coarse_counts: [0u32; MAX_BASINS],
+            mitotic_roots: BTreeSet::new(),
+            mitotic_splits_total: 0,
             receipts: Vec::new(),
             receipt_leaves_blake3: Vec::new(),
         }
@@ -490,12 +596,329 @@ impl DeformableAttractorStore {
         self.basins.len()
     }
 
+    pub fn mitotic_splits_total(&self) -> u64 {
+        self.mitotic_splits_total
+    }
+
     pub fn states(&self) -> &[MorphicStateObject] {
         &self.states
     }
 
     pub fn receipts(&self) -> &[PricePerDistinctionReceipt] {
         &self.receipts
+    }
+
+    /// Deterministic `BLAKE3` Merkle/set digest over all sorted `cid:blake3:<hex>` identities.
+    /// Invariant to insertion order (`A ∪ B == B ∪ A`), powering 5th-sort `WorldCommit` roots!
+    #[must_use]
+    pub fn morphic_state_root_hex(&self) -> String {
+        if self.cid_to_idx.is_empty() {
+            return blake3::hash(b"jouledb.empty_morphic_world_root.v1")
+                .to_hex()
+                .to_string();
+        }
+        let mut cids: Vec<&str> = self.cid_to_idx.keys().map(String::as_str).collect();
+        cids.sort_unstable();
+        let mut h = blake3::Hasher::new();
+        h.update(b"jouledb.morphic_world_root.v1\0");
+        h.update(&(cids.len() as u64).to_le_bytes());
+        for cid in cids {
+            h.update(cid.as_bytes());
+            h.update(b"\0");
+        }
+        h.finalize().to_hex().to_string()
+    }
+
+    /// Snapshot runtime, mitotic, accessibility, and cryptographic status (`GET /api/v1/scholar/status`).
+    #[must_use]
+    pub fn status_snapshot(&self) -> MorphicStoreStatus {
+        let coarse_roots_active = self.coarse_counts.iter().filter(|&&c| c > 0).count();
+        let frustrated_basins = self
+            .basins
+            .values()
+            .filter(|b| b.frustration_index > 0.0)
+            .count();
+        let accessible_tv_states = self
+            .states
+            .iter()
+            .filter(|s| {
+                s.seam == "openie_tv"
+                    || s.pmest.matter.iter().any(|m| {
+                        m.starts_with("wcag:") || m == "braille_html" || m == "audio_description"
+                    })
+            })
+            .count();
+        let eu_ai_act_art50_states = self
+            .states
+            .iter()
+            .filter(|s| {
+                s.pmest
+                    .matter
+                    .iter()
+                    .any(|m| m == "eu_ai_act:art50_synthetic_speech")
+            })
+            .count();
+        MorphicStoreStatus {
+            total_states: self.states.len(),
+            active_basins: self.basins.len(),
+            coarse_roots_active,
+            mitotic_roots_split: self.mitotic_roots.len(),
+            mitotic_splits_total: self.mitotic_splits_total,
+            frustrated_basins,
+            receipts_total: self.receipts.len(),
+            accessible_tv_states,
+            eu_ai_act_art50_states,
+            morphic_state_root_hex: self.morphic_state_root_hex(),
+            receipt_merkle_root_hex: compute_blake3_merkle_root(&self.receipt_leaves_blake3),
+        }
+    }
+
+    /// Commutative content-addressed set-union merge for 5th-sort `MERGE WORLD` (`non_arbiter = true`).
+    /// Never overwrites or adjudicates opposing claims: every novel `cid:blake3:<hex>` is preserved!
+    pub fn merge_from(&mut self, other: &Self) -> MorphicWorldMergeReport {
+        let mut merged_new = 0usize;
+        let mut dedup = 0usize;
+        for st in &other.states {
+            if self.cid_to_idx.contains_key(&st.content_cid) {
+                dedup += 1;
+            } else {
+                let (_, is_new, _) = self.ingest_state(st.to_claim_input());
+                if is_new {
+                    merged_new += 1;
+                } else {
+                    dedup += 1;
+                }
+            }
+        }
+        MorphicWorldMergeReport {
+            source_states_total: other.states.len(),
+            merged_new_states: merged_new,
+            deduplicated_existing: dedup,
+            target_states_after: self.states.len(),
+            target_morphic_root_hex: self.morphic_state_root_hex(),
+            non_arbiter: true,
+        }
+    }
+
+    /// Atomically checkpoint the entire `DeformableAttractorStore` (including precomputed 4-axis
+    /// `10,240`-bit VSA holograms and `PricePerDistinctionReceipt` Merkle leaves) into a `BLAKE3`-verified
+    /// `JMS1\x01` NVMe snapshot file via write-temp + `sync_all` + `rename`.
+    pub fn save_jms1_file(&self, path: &Path) -> Result<u64, String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
+        }
+        let header = Jms1PersistedHeader {
+            states: self.states.clone(),
+            receipts: self.receipts.clone(),
+            receipt_leaves_blake3: self.receipt_leaves_blake3.clone(),
+        };
+        let json_bytes = serde_json::to_vec(&header)
+            .map_err(|e| format!("JMS1 header serialize failed: {e}"))?;
+
+        // Pack 5 × 160 u64 words (6,400 bytes/state) of precomputed holograms so reload is O(N) memcpy!
+        let holo_bytes_len = self.states.len().saturating_mul(5 * HOLO_WORDS * 8);
+        let mut payload = Vec::with_capacity(8 + json_bytes.len() + holo_bytes_len);
+        payload.extend_from_slice(&(json_bytes.len() as u64).to_le_bytes());
+        payload.extend_from_slice(&json_bytes);
+        for st in &self.states {
+            for hv in [
+                &st.locus_hv,
+                &st.temporal_hv,
+                &st.media_hv,
+                &st.spatial_hv,
+                &st.composite_hv,
+            ] {
+                for i in 0..HOLO_WORDS {
+                    let w = hv.words.get(i).copied().unwrap_or(0);
+                    payload.extend_from_slice(&w.to_le_bytes());
+                }
+            }
+        }
+
+        let digest = blake3::hash(&payload);
+        let mut out = Vec::with_capacity(8 + 8 + 32 + payload.len());
+        out.extend_from_slice(JMS1_MAGIC);
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(digest.as_bytes());
+        out.extend_from_slice(&payload);
+
+        let tmp_path = path.with_extension("jms1.tmp");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("JMS1 open tmp failed: {e}"))?;
+            f.write_all(&out)
+                .map_err(|e| format!("JMS1 write failed: {e}"))?;
+            f.sync_all()
+                .map_err(|e| format!("JMS1 fsync failed: {e}"))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("JMS1 atomic rename failed: {e}"))?;
+        Ok(out.len() as u64)
+    }
+
+    /// Load and cryptographically verify a `BLAKE3`-authenticated `JMS1\x01` NVMe snapshot file,
+    /// reconstructing all mitotic attractor basins and sorted token hashes in `O(N)` without re-encoding VSA!
+    pub fn load_jms1_file(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read(path).map_err(|e| format!("JMS1 read failed: {e}"))?;
+        if raw.len() < 48 {
+            return Err("JMS1 truncated header (< 48 bytes)".to_string());
+        }
+        if &raw[..8] != JMS1_MAGIC {
+            return Err("JMS1 magic mismatch".to_string());
+        }
+        let mut len_buf = [0u8; 8];
+        len_buf.copy_from_slice(&raw[8..16]);
+        let payload_len = u64::from_le_bytes(len_buf) as usize;
+        if raw.len() != 48usize.saturating_add(payload_len) {
+            return Err("JMS1 payload length mismatch".to_string());
+        }
+        let expected_hash = &raw[16..48];
+        let payload = &raw[48..];
+        let actual_hash = blake3::hash(payload);
+        if actual_hash.as_bytes() != expected_hash {
+            return Err(
+                "JMS1 BLAKE3 integrity verification failed (corrupted or tampered snapshot)"
+                    .to_string(),
+            );
+        }
+        if payload.len() < 8 {
+            return Err("JMS1 missing JSON length prefix".to_string());
+        }
+        let mut jlen_buf = [0u8; 8];
+        jlen_buf.copy_from_slice(&payload[..8]);
+        let json_len = u64::from_le_bytes(jlen_buf) as usize;
+        if payload.len() < 8usize.saturating_add(json_len) {
+            return Err("JMS1 truncated JSON header".to_string());
+        }
+        let header: Jms1PersistedHeader = serde_json::from_slice(&payload[8..8 + json_len])
+            .map_err(|e| format!("JMS1 JSON decode failed: {e}"))?;
+
+        let holo_slice = &payload[8 + json_len..];
+        let expected_holo_bytes = header.states.len().saturating_mul(5 * HOLO_WORDS * 8);
+        if holo_slice.len() != expected_holo_bytes {
+            return Err("JMS1 packed hologram section size mismatch".to_string());
+        }
+
+        let mut store = Self::new();
+        store.receipts = header.receipts;
+        store.receipt_leaves_blake3 = header.receipt_leaves_blake3;
+
+        let mut cursor = 0usize;
+        let read_hv = |buf: &[u8], cur: &mut usize| -> SemanticHologram10K {
+            let mut words = Vec::with_capacity(HOLO_WORDS);
+            for _ in 0..HOLO_WORDS {
+                let mut wb = [0u8; 8];
+                wb.copy_from_slice(&buf[*cur..*cur + 8]);
+                *cur += 8;
+                words.push(u64::from_le_bytes(wb));
+            }
+            SemanticHologram10K { words }
+        };
+
+        for mut st in header.states {
+            st.locus_hv = read_hv(holo_slice, &mut cursor);
+            st.temporal_hv = read_hv(holo_slice, &mut cursor);
+            st.media_hv = read_hv(holo_slice, &mut cursor);
+            st.spatial_hv = read_hv(holo_slice, &mut cursor);
+            st.composite_hv = read_hv(holo_slice, &mut cursor);
+            let combined_text = if st.statement.is_empty() || st.statement == st.quote {
+                st.quote.clone()
+            } else if st.quote.is_empty() {
+                st.statement.clone()
+            } else {
+                format!("{} {}", st.statement, st.quote)
+            };
+            st.token_hashes = compute_sorted_token_hashes(&combined_text);
+            store.insert_prebuilt_state(st);
+        }
+        Ok(store)
+    }
+
+    fn insert_prebuilt_state(&mut self, mut obj: MorphicStateObject) -> u16 {
+        let routing_hv = if obj.quote.trim().is_empty() && obj.statement.trim().is_empty() {
+            &obj.media_hv
+        } else {
+            &obj.locus_hv
+        };
+        let coarse_root = compute_attractor_basin_id(routing_hv);
+        let c_idx = (coarse_root as usize) % MAX_BASINS;
+        for (dst, &src) in self.coarse_sketches[c_idx]
+            .iter_mut()
+            .zip(obj.carrier_sketch.iter())
+        {
+            *dst |= src;
+        }
+        self.coarse_counts[c_idx] = self.coarse_counts[c_idx].saturating_add(1);
+        if self.coarse_counts[c_idx] == 1 {
+            self.coarse_centroids[c_idx] = obj.composite_hv.clone();
+        } else {
+            for ((cw, &aw), &bw) in self.coarse_centroids[c_idx]
+                .words
+                .iter_mut()
+                .zip(obj.composite_hv.words.iter())
+                .zip(obj.locus_hv.words.iter())
+            {
+                let old = *cw;
+                *cw = (old & aw) | (aw & bw) | (old & bw);
+            }
+        }
+
+        let target_basin = if self.mitotic_roots.contains(&coarse_root) {
+            let nibble = compute_fine_subbasin_nibble(routing_hv);
+            256u16 + (coarse_root << 4) + nibble
+        } else {
+            coarse_root
+        };
+        obj.basin_id = target_basin;
+
+        let idx = self.states.len();
+        self.cid_to_idx.insert(obj.content_cid.clone(), idx);
+        let should_split = {
+            let basin = self
+                .basins
+                .entry(target_basin)
+                .or_insert_with(|| DeformableAttractorBasin::new(target_basin));
+            basin.deform_with(idx, &obj);
+            target_basin < 256 && basin.member_indices.len() > MITOSIS_THRESHOLD
+        };
+        self.states.push(obj);
+
+        if should_split {
+            self.perform_local_mitosis(coarse_root);
+            return self.states[idx].basin_id;
+        }
+        target_basin
+    }
+
+    /// Locally divide a saturated coarse basin (`0..255`) into up to `16` fine mitotic sub-basins
+    /// (`256 + (root << 4) + nibble`) in `O(MITOSIS_THRESHOLD)` without touching any other basin!
+    fn perform_local_mitosis(&mut self, coarse_root: u16) {
+        let Some(old_basin) = self.basins.remove(&coarse_root) else {
+            return;
+        };
+        self.mitotic_roots.insert(coarse_root);
+        self.mitotic_splits_total = self.mitotic_splits_total.saturating_add(1);
+        for m_idx in old_basin.member_indices {
+            let nibble = {
+                let st = &self.states[m_idx];
+                let routing_hv = if st.quote.trim().is_empty() && st.statement.trim().is_empty() {
+                    &st.media_hv
+                } else {
+                    &st.locus_hv
+                };
+                compute_fine_subbasin_nibble(routing_hv)
+            };
+            let child_id = 256u16 + (coarse_root << 4) + nibble;
+            self.states[m_idx].basin_id = child_id;
+            let st_ref = &self.states[m_idx];
+            let child = self
+                .basins
+                .entry(child_id)
+                .or_insert_with(|| DeformableAttractorBasin::new(child_id));
+            child.deform_with(m_idx, st_ref);
+        }
     }
 
     pub fn basin_summaries(&self) -> Vec<BasinSummary> {
@@ -559,11 +982,8 @@ impl DeformableAttractorStore {
             &input.visual_features,
             &input.sensor_readings,
         );
-        let spatial_hv = encode_spatial_and_root(
-            &input.media_id,
-            &input.channel_owner,
-            input.spatial_xyz,
-        );
+        let spatial_hv =
+            encode_spatial_and_root(&input.media_id, &input.channel_owner, input.spatial_xyz);
 
         let composite_hv = SemanticHologram10K::bundle(&[
             locus_hv.clone(),
@@ -579,15 +999,6 @@ impl DeformableAttractorStore {
             &input.spectral_features,
             &input.sensor_readings,
         );
-
-        // Self-organizing 8-bit Attractor Basin address from the primary invariant carrier
-        // (semantic locus if verbal, otherwise native media carrier — zero manual tags!).
-        let routing_hv = if combined_text.trim().is_empty() {
-            &media_hv
-        } else {
-            &locus_hv
-        };
-        let basin_id = compute_attractor_basin_id(routing_hv);
 
         let mask_str = input
             .verification_mask
@@ -610,10 +1021,11 @@ impl DeformableAttractorStore {
         } else {
             input.statement
         };
+        let token_hashes = compute_sorted_token_hashes(&combined_text);
 
         let obj = MorphicStateObject {
             content_cid: content_cid.clone(),
-            basin_id,
+            basin_id: 0,
             seam: input.seam,
             media_id: input.media_id,
             citation_uri: input.citation_uri,
@@ -628,6 +1040,9 @@ impl DeformableAttractorStore {
             polarity,
             verification_mask: mask_str,
             upstream_source_blake3: input.upstream_source_blake3,
+            spectral_features: input.spectral_features,
+            visual_features: input.visual_features,
+            sensor_readings: input.sensor_readings,
             spatial_xyz: input.spatial_xyz,
             pmest,
             locus_hv,
@@ -635,19 +1050,13 @@ impl DeformableAttractorStore {
             media_hv,
             spatial_hv,
             composite_hv,
+            token_hashes,
             carrier_sketch,
             ingested_at_ms: now_epoch_ms(),
         };
 
-        let idx = self.states.len();
-        self.cid_to_idx.insert(content_cid.clone(), idx);
-        let basin = self
-            .basins
-            .entry(basin_id)
-            .or_insert_with(|| DeformableAttractorBasin::new(basin_id));
-        basin.deform_with(idx, &obj);
-        self.states.push(obj);
-        (content_cid, true, basin_id)
+        let assigned_basin = self.insert_prebuilt_state(obj);
+        (content_cid, true, assigned_basin)
     }
 
     /// Execute a multi-axis morphic distinction query and emit a Merkle-chained
@@ -753,67 +1162,115 @@ impl DeformableAttractorStore {
         );
         let q_sketch_bits: u32 = q_sketch.iter().map(|w| w.count_ones()).sum();
         let q_tokens = extract_salient_tokens(&query.query_text);
+        let q_token_hashes: Vec<u64> = q_tokens.iter().map(|t| fnv1a_token_hash(t)).collect();
 
-        // Stage 1: Score all active deformable attractor basins in L1 cache (`<= 256` basins,
-        // `64 B` sketch + `1,280 B` centroid each — zero secondary index lookups!).
-        let primary_basin_hint = q_sem_hv
-            .as_ref()
-            .or(q_media_hv.as_ref())
-            .map(compute_attractor_basin_id);
+        // Stage 1: Two-level L1 Attractor Pruning (`<= 256` coarse roots in `16 KiB` L1 cache,
+        // expanding ONLY mitotic child sub-basins `256 + (root << 4) + nibble` for winning roots!).
+        let routing_hint_hv = q_sem_hv.as_ref().or(q_media_hv.as_ref());
+        let primary_basin_hint = routing_hint_hv.map(compute_attractor_basin_id);
+        let fine_nibble_hint = routing_hint_hv.map(compute_fine_subbasin_nibble);
 
-        let mut basin_scores: Vec<(u16, f64)> = self
-            .basins
-            .values()
-            .map(|b| {
-                let sketch_overlap: u32 = b
-                    .carrier_sketch
-                    .iter()
-                    .zip(q_sketch.iter())
-                    .map(|(&bw, &qw)| (bw & qw).count_ones())
-                    .sum();
-                let sketch_recall = if q_sketch_bits > 0 {
-                    (sketch_overlap as f64) / (q_sketch_bits as f64)
-                } else {
-                    0.0
-                };
-                let centroid_res = if active_parts.is_empty() {
-                    0.5
-                } else {
-                    b.centroid_hv.resonance(&q_composite_hv)
-                };
-                let hamming_bonus = match primary_basin_hint {
-                    Some(hb) => {
-                        let hd = (hb ^ b.basin_id).count_ones();
-                        if hd == 0 {
-                            0.25
-                        } else if hd == 1 {
-                            0.12
+        let mut coarse_scores: Vec<(u16, f64)> = Vec::with_capacity(MAX_BASINS);
+        for c_idx in 0..MAX_BASINS {
+            if self.coarse_counts[c_idx] == 0 {
+                continue;
+            }
+            let root_id = c_idx as u16;
+            let sketch_overlap: u32 = self.coarse_sketches[c_idx]
+                .iter()
+                .zip(q_sketch.iter())
+                .map(|(&bw, &qw)| (bw & qw).count_ones())
+                .sum();
+            let sketch_recall = if q_sketch_bits > 0 {
+                (sketch_overlap as f64) / (q_sketch_bits as f64)
+            } else {
+                0.0
+            };
+            let centroid_res = if active_parts.is_empty() {
+                0.5
+            } else {
+                self.coarse_centroids[c_idx].resonance(&q_composite_hv)
+            };
+            let hamming_bonus = match primary_basin_hint {
+                Some(hb) => {
+                    let hd = (hb ^ root_id).count_ones();
+                    if hd == 0 {
+                        0.25
+                    } else if hd == 1 {
+                        0.12
+                    } else {
+                        0.0
+                    }
+                }
+                None => 0.0,
+            };
+            coarse_scores.push((
+                root_id,
+                0.60 * sketch_recall + 0.40 * centroid_res + hamming_bonus,
+            ));
+        }
+        coarse_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut selected_basins: Vec<u16> = Vec::with_capacity(max_basins * 2);
+        for &(root_id, _) in coarse_scores.iter().take(max_basins) {
+            if self.mitotic_roots.contains(&root_id) {
+                let child_start = 256u16 + (root_id << 4);
+                let child_end = child_start + 15;
+                let mut child_scores: Vec<(u16, f64)> = self
+                    .basins
+                    .range(child_start..=child_end)
+                    .map(|(&cid, cb)| {
+                        let ov: u32 = cb
+                            .carrier_sketch
+                            .iter()
+                            .zip(q_sketch.iter())
+                            .map(|(&bw, &qw)| (bw & qw).count_ones())
+                            .sum();
+                        let sr = if q_sketch_bits > 0 {
+                            (ov as f64) / (q_sketch_bits as f64)
                         } else {
                             0.0
-                        }
-                    }
-                    None => 0.0,
-                };
-                (
-                    b.basin_id,
-                    0.60 * sketch_recall + 0.40 * centroid_res + hamming_bonus,
-                )
-            })
-            .collect();
-        basin_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-        let selected_basins: Vec<u16> = basin_scores
-            .iter()
-            .take(max_basins)
-            .map(|(bid, _)| *bid)
-            .collect();
+                        };
+                        let cr = if active_parts.is_empty() {
+                            0.5
+                        } else {
+                            cb.centroid_hv.resonance(&q_composite_hv)
+                        };
+                        let nib_bonus = match fine_nibble_hint {
+                            Some(nh) => {
+                                let nib = cid - child_start;
+                                let nd = (nh ^ nib).count_ones();
+                                if nd == 0 {
+                                    0.20
+                                } else if nd == 1 {
+                                    0.08
+                                } else {
+                                    0.0
+                                }
+                            }
+                            None => 0.0,
+                        };
+                        (cid, 0.65 * sr + 0.35 * cr + nib_bonus)
+                    })
+                    .collect();
+                child_scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                for (cid, _) in child_scores.into_iter().take(2) {
+                    selected_basins.push(cid);
+                }
+            } else {
+                selected_basins.push(root_id);
+            }
+        }
 
         // Stage 2: Evaluate candidates inside the entered attractor valleys across all active axes.
         let mut candidates_evaluated = 0usize;
         let mut scored_hits: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::new();
+        let pure_text_sketch_gate =
+            has_text && !has_time && !has_media && !has_space && q_sketch_bits >= 4;
 
         for bid in &selected_basins {
             if let Some(basin) = self.basins.get(bid) {
+                let dense_basin = basin.member_indices.len() > 16;
                 for &s_idx in &basin.member_indices {
                     let st = &self.states[s_idx];
                     if let Some(req_mod) = query.modality_filter
@@ -821,24 +1278,27 @@ impl DeformableAttractorStore {
                     {
                         continue;
                     }
+                    let sketch_ov: u32 = st
+                        .carrier_sketch
+                        .iter()
+                        .zip(q_sketch.iter())
+                        .map(|(&sw, &qw)| (sw & qw).count_ones())
+                        .sum();
+                    if pure_text_sketch_gate && dense_basin && sketch_ov == 0 {
+                        continue;
+                    }
                     candidates_evaluated += 1;
 
                     let sem_res = match q_sem_hv {
                         Some(ref qh) => {
                             let holo_r = st.locus_hv.resonance(qh);
-                            let sketch_ov: u32 = st
-                                .carrier_sketch
-                                .iter()
-                                .zip(q_sketch.iter())
-                                .map(|(&sw, &qw)| (sw & qw).count_ones())
-                                .sum();
                             let sketch_r = if q_sketch_bits > 0 {
                                 (sketch_ov as f64) / (q_sketch_bits as f64)
                             } else {
                                 0.0
                             };
                             let tok_r = if sketch_ov > 0 {
-                                token_overlap_fraction(&q_tokens, &st.quote, &st.statement)
+                                fast_token_hash_overlap(&q_token_hashes, &st.token_hashes)
                             } else {
                                 0.0
                             };
@@ -936,30 +1396,31 @@ impl DeformableAttractorStore {
         }
 
         let elapsed_us = t0.elapsed().as_secs_f64() * 1_000_000.0;
-        let native_floor_pj = attractor.native_floor_picojoules()
+        let native_floor_pj = attractor
+            .native_floor_picojoules()
             .saturating_mul((candidates_evaluated.max(1)) as u64);
 
         // Strictly segregate hardware `reported_j` from op-count `est_j`!
-        let (energy_joules, energy_pj, energy_evidence, energy_source) = match hardware_energy_sample
-        {
-            Some((j, src)) if j > 0.0 => {
-                let pj = (j * 1e12).round().max(1.0) as u64;
-                (j, pj, "reported_j".to_string(), src.to_string())
-            }
-            _ => {
-                // Analytical XNOR+POPCNT + L1 basin scan model (~650 pJ per 10,240-bit candidate + 250 nJ dispatch)
-                let modeled_pj = 250_000u64
-                    .saturating_add((self.basins.len() as u64).saturating_mul(120))
-                    .saturating_add((candidates_evaluated as u64).saturating_mul(650));
-                let modeled_j = (modeled_pj as f64) * 1e-12;
-                (
-                    modeled_j,
-                    modeled_pj,
-                    "est_j".to_string(),
-                    "amorphic_popcnt_analytical".to_string(),
-                )
-            }
-        };
+        let (energy_joules, energy_pj, energy_evidence, energy_source) =
+            match hardware_energy_sample {
+                Some((j, src)) if j > 0.0 => {
+                    let pj = (j * 1e12).round().max(1.0) as u64;
+                    (j, pj, "reported_j".to_string(), src.to_string())
+                }
+                _ => {
+                    // Analytical XNOR+POPCNT + L1 basin scan model (~650 pJ per 10,240-bit candidate + 250 nJ dispatch)
+                    let modeled_pj = 250_000u64
+                        .saturating_add((self.basins.len() as u64).saturating_mul(120))
+                        .saturating_add((candidates_evaluated as u64).saturating_mul(650));
+                    let modeled_j = (modeled_pj as f64) * 1e-12;
+                    (
+                        modeled_j,
+                        modeled_pj,
+                        "est_j".to_string(),
+                        "amorphic_popcnt_analytical".to_string(),
+                    )
+                }
+            };
 
         let j_per_state = if k_distinguished > 0 {
             energy_joules / (k_distinguished as f64)
@@ -1084,25 +1545,34 @@ impl DeformableAttractorStore {
             &query.spectral_probe,
             &query.sensor_probe,
         );
-        let mut basin_scores: Vec<(u16, u32)> = self
-            .basins
-            .values()
-            .map(|b| {
-                let ov: u32 = b
-                    .carrier_sketch
-                    .iter()
-                    .zip(q_sketch.iter())
-                    .map(|(&bw, &qw)| (bw & qw).count_ones())
-                    .sum();
-                (b.basin_id, ov)
-            })
-            .collect();
-        basin_scores.sort_by(|a, b| b.1.cmp(&a.1));
+        let fine_hint = compute_fine_subbasin_nibble(&q_hv);
+        let mut coarse_scores: Vec<(u16, u32)> = Vec::with_capacity(MAX_BASINS);
+        for c_idx in 0..MAX_BASINS {
+            if self.coarse_counts[c_idx] == 0 {
+                continue;
+            }
+            let ov: u32 = self.coarse_sketches[c_idx]
+                .iter()
+                .zip(q_sketch.iter())
+                .map(|(&bw, &qw)| (bw & qw).count_ones())
+                .sum();
+            coarse_scores.push((c_idx as u16, ov));
+        }
+        coarse_scores.sort_by(|a, b| b.1.cmp(&a.1));
         let mut acc = 0u64;
-        for (bid, _) in basin_scores.into_iter().take(max_basins) {
-            if let Some(basin) = self.basins.get(&bid) {
+        for (root_id, _) in coarse_scores.into_iter().take(max_basins) {
+            if self.mitotic_roots.contains(&root_id) {
+                let child_id = 256u16 + (root_id << 4) + fine_hint;
+                if let Some(basin) = self.basins.get(&child_id) {
+                    acc = acc.wrapping_add((basin.centroid_hv.resonance(&q_hv) * 1024.0) as u64);
+                    for &s_idx in basin.member_indices.iter().take(16) {
+                        let st = &self.states[s_idx];
+                        acc = acc.wrapping_add((st.locus_hv.resonance(&q_hv) * 1024.0) as u64);
+                    }
+                }
+            } else if let Some(basin) = self.basins.get(&root_id) {
                 acc = acc.wrapping_add((basin.centroid_hv.resonance(&q_hv) * 1024.0) as u64);
-                for &s_idx in &basin.member_indices {
+                for &s_idx in basin.member_indices.iter().take(16) {
                     let st = &self.states[s_idx];
                     acc = acc.wrapping_add((st.locus_hv.resonance(&q_hv) * 1024.0) as u64);
                 }
@@ -1116,6 +1586,7 @@ impl DeformableAttractorStore {
         scored_hits: &[(usize, f64, f64, f64, f64, f64)],
     ) -> Vec<ContradictionDipole> {
         // Collect candidate indices from top hits plus any opposing-polarity neighbors in their basins
+        // (including mitotic sibling sub-basins under the same coarse 8-bit topic root!).
         let mut pool_indices: Vec<usize> = scored_hits.iter().map(|t| t.0).collect();
         for &(s_idx, _, _, _, _, _) in scored_hits {
             let bid = self.states[s_idx].basin_id;
@@ -1125,6 +1596,24 @@ impl DeformableAttractorStore {
                 for &m_idx in basin.member_indices.iter().take(16) {
                     if !pool_indices.contains(&m_idx) {
                         pool_indices.push(m_idx);
+                    }
+                }
+            }
+            if bid >= 256 {
+                let root = coarse_root_of(bid);
+                let c_start = 256u16 + (root << 4);
+                for (_, sib) in self.basins.range(c_start..=c_start + 15) {
+                    if sib.frustration_index > 0.0
+                        || (sib.affirmative_count > 0
+                            && (sib.negative_count + sib.contested_count) > 0)
+                        || sib.negative_count > 0
+                        || sib.contested_count > 0
+                    {
+                        for &m_idx in sib.member_indices.iter().take(6) {
+                            if !pool_indices.contains(&m_idx) {
+                                pool_indices.push(m_idx);
+                            }
+                        }
                     }
                 }
             }
@@ -1152,7 +1641,7 @@ impl DeformableAttractorStore {
                     continue;
                 }
                 let locus_res = a.locus_hv.resonance(&b.locus_hv);
-                let shared_basin = a.basin_id == b.basin_id;
+                let shared_basin = coarse_root_of(a.basin_id) == coarse_root_of(b.basin_id);
                 if shared_basin || locus_res >= 0.545 {
                     let comp_res = a.composite_hv.resonance(&b.composite_hv);
                     dipoles.push(ContradictionDipole {
@@ -1214,7 +1703,12 @@ impl DeformableAttractorStore {
                 .get("citation")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
-                .unwrap_or_else(|| format!("https://scholar.askdavidc.ai/m/{media_id}#t={}s", t_start_ms / 1000));
+                .unwrap_or_else(|| {
+                    format!(
+                        "https://scholar.askdavidc.ai/m/{media_id}#t={}s",
+                        t_start_ms / 1000
+                    )
+                });
             let quote = hit
                 .get("quote")
                 .and_then(|v| v.as_str())
@@ -1294,7 +1788,8 @@ impl DeformableAttractorStore {
         let mut deduplicated = 0usize;
         let mut sample_cids = Vec::new();
 
-        let channel_title = extract_xml_tag(rss_xml, "title").unwrap_or_else(|| "Podcast Feed".to_string());
+        let channel_title =
+            extract_xml_tag(rss_xml, "title").unwrap_or_else(|| "Podcast Feed".to_string());
         let mut rest = rss_xml;
         while let Some(item_start) = rest.find("<item>") {
             let after_item = &rest[item_start + 6..];
@@ -1354,7 +1849,10 @@ impl DeformableAttractorStore {
                     upstream_source_blake3: None,
                     verification_mask: Some("rss_enclosure".to_string()),
                     spectral_features: if enclosure_bytes > 0.0 {
-                        vec![enclosure_bytes / 1_000_000.0, (duration_ms as f32) / 60_000.0]
+                        vec![
+                            enclosure_bytes / 1_000_000.0,
+                            (duration_ms as f32) / 60_000.0,
+                        ]
                     } else {
                         Vec::new()
                     },
@@ -1456,7 +1954,11 @@ impl DeformableAttractorStore {
                 let raw_cue = cue_lines.join(" ");
                 let (speaker, clean_quote) = parse_vtt_voice_tag(&raw_cue, channel_owner);
                 if !clean_quote.is_empty() {
-                    let cite = format!("{}#t={:.2}s", base_media_uri.trim_end_matches('/'), (ts_ms as f64) / 1000.0);
+                    let cite = format!(
+                        "{}#t={:.2}s",
+                        base_media_uri.trim_end_matches('/'),
+                        (ts_ms as f64) / 1000.0
+                    );
                     let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
                         seam: "webvtt_captions".to_string(),
                         media_id: media_id.to_string(),
@@ -1507,7 +2009,10 @@ impl DeformableAttractorStore {
         let cid_num = payload.get("cid").and_then(|v| v.as_u64()).unwrap_or(0);
         let owner = payload
             .get("owner")
-            .and_then(|o| o.as_str().or_else(|| o.get("name").and_then(|n| n.as_str())))
+            .and_then(|o| {
+                o.as_str()
+                    .or_else(|| o.get("name").and_then(|n| n.as_str()))
+            })
             .or_else(|| payload.get("uploader").and_then(|v| v.as_str()))
             .unwrap_or("bilibili_creator");
         let duration_ms = payload
@@ -1541,7 +2046,10 @@ impl DeformableAttractorStore {
 
         for cue in body {
             let from_s = cue.get("from").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let to_s = cue.get("to").and_then(|v| v.as_f64()).unwrap_or(from_s + 3.0);
+            let to_s = cue
+                .get("to")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(from_s + 3.0);
             let content = cue
                 .get("content")
                 .and_then(|v| v.as_str())
@@ -1552,7 +2060,10 @@ impl DeformableAttractorStore {
             }
             let ts_ms = (from_s.max(0.0) * 1_000.0).round() as u64;
             let te_ms = (to_s.max(from_s) * 1_000.0).round() as u64;
-            let cite = format!("https://www.bilibili.com/video/{bvid}?t={:.2}", from_s.max(0.0));
+            let cite = format!(
+                "https://www.bilibili.com/video/{bvid}?t={:.2}",
+                from_s.max(0.0)
+            );
             let speaker = cue
                 .get("speaker")
                 .and_then(|v| v.as_str())
@@ -1590,6 +2101,327 @@ impl DeformableAttractorStore {
         }
 
         self.make_ingest_report("bilibili_wild", ingested_new, deduplicated, sample_cids)
+    }
+
+    /// Map an `OpenIE Research TV` (`https://research.openie.dev/tv/`, `155` plain-language films,
+    /// `15s` / `45s` / `90s` / `3min` / `9:16` vertical cuts) & `WAI-1` Accessibility seam
+    /// (`WCAG 2.2 AA`, `EU Accessibility Act 2025`, `EU AI Act Art. 50` synthetic-speech disclosure,
+    /// `WebVTT`, `Audio Description [AD]`, `Braille HTML`, `Easy Read`) onto content-addressed
+    /// multi-modal morphic states (`Video` + `Audio` AD + `Written` Braille/Easy-Read).
+    pub fn ingest_openie_tv_seam_json(&mut self, payload: &JsonValue) -> SeamIngestReport {
+        let mut ingested_new = 0usize;
+        let mut deduplicated = 0usize;
+        let mut sample_cids = Vec::new();
+
+        let single_vec;
+        let films: &[JsonValue] = if let Some(arr) = payload.get("films").and_then(|v| v.as_array())
+        {
+            arr.as_slice()
+        } else if let Some(arr) = payload.as_array() {
+            arr.as_slice()
+        } else {
+            single_vec = vec![payload.clone()];
+            single_vec.as_slice()
+        };
+
+        for film in films {
+            let film_id = film
+                .get("film_id")
+                .or_else(|| film.get("media_id"))
+                .or_else(|| film.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("openie-tv-film");
+            let study = film
+                .get("study")
+                .or_else(|| film.get("study_topic"))
+                .or_else(|| film.get("topic"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("OpenIE Research Study");
+            let cut = film
+                .get("cut")
+                .or_else(|| film.get("format"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("90s");
+            let aspect = film.get("aspect_ratio").and_then(|v| v.as_str()).unwrap_or(
+                if cut.contains("9:16") || cut.contains("vertical") || cut.contains("tiktok") {
+                    "9:16"
+                } else {
+                    "16:9"
+                },
+            );
+            let aspect_val: f32 = if aspect == "9:16" { 0.5625 } else { 1.7778 };
+            let duration_ms =
+                film.get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(match cut {
+                        "15s" => 15_000,
+                        "45s" => 45_000,
+                        "3min" => 180_000,
+                        _ => 90_000,
+                    });
+            let base_uri = film
+                .get("url")
+                .or_else(|| film.get("citation_uri"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("https://research.openie.dev/tv/{film_id}"));
+            let owner = film
+                .get("channel_owner")
+                .and_then(|v| v.as_str())
+                .unwrap_or("OpenIE Research TV");
+            let voice = film
+                .get("voice_ensemble")
+                .or_else(|| film.get("speaker"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("OpenIE Multi-Voice Ensemble");
+
+            let acc = film.get("accessibility");
+            let wcag = acc
+                .and_then(|a| a.get("wcag").and_then(|v| v.as_str()))
+                .unwrap_or("WCAG-2.2-AA");
+            let eaa = acc
+                .and_then(|a| a.get("eu_accessibility_act").and_then(|v| v.as_bool()))
+                .unwrap_or(true);
+            let art50 = acc
+                .and_then(|a| {
+                    a.get("eu_ai_act_art50_synthetic_speech")
+                        .or_else(|| a.get("eu_ai_act_art50"))
+                        .and_then(|v| v.as_bool())
+                })
+                .unwrap_or(true);
+
+            let mut base_matter = vec![
+                "medium:video".to_string(),
+                format!("cut:{cut}"),
+                format!("aspect:{aspect}"),
+                format!("wcag:{}", wcag.to_ascii_lowercase()),
+            ];
+            if eaa {
+                base_matter.push("eaa:2025".to_string());
+            }
+            if art50 {
+                base_matter.push("eu_ai_act:art50_synthetic_speech".to_string());
+            }
+
+            let media_key = format!("{film_id}:{cut}");
+            let empty_cues = Vec::new();
+            let cues = film
+                .get("cues")
+                .and_then(|v| v.as_array())
+                .unwrap_or(&empty_cues);
+
+            if cues.is_empty() {
+                let summary = film
+                    .get("summary")
+                    .or_else(|| film.get("quote"))
+                    .or_else(|| film.get("title"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if !summary.is_empty() {
+                    let pmest = PmestFacets {
+                        personality: vec![study.to_string(), voice.to_string()],
+                        matter: base_matter.clone(),
+                        energy: Vec::new(),
+                        space: vec!["research.openie.dev/tv".to_string()],
+                        time: vec!["t_ms:0".to_string()],
+                    };
+                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                        seam: "openie_tv".to_string(),
+                        media_id: media_key.clone(),
+                        citation_uri: format!("{base_uri}#t=0.00s"),
+                        modality: MorphicModality::Video,
+                        speaker: voice.to_string(),
+                        channel_owner: owner.to_string(),
+                        t_start_ms: 0,
+                        t_end_ms: duration_ms,
+                        media_duration_ms: duration_ms,
+                        quote: summary.to_string(),
+                        statement: summary.to_string(),
+                        upstream_source_blake3: None,
+                        verification_mask: Some("verified_openie_tv_wai1".to_string()),
+                        spectral_features: Vec::new(),
+                        visual_features: vec![aspect_val, (duration_ms as f32) / 1000.0],
+                        sensor_readings: Vec::new(),
+                        spatial_xyz: None,
+                        pmest: Some(pmest),
+                    });
+                    if is_new {
+                        ingested_new += 1;
+                    } else {
+                        deduplicated += 1;
+                    }
+                    if sample_cids.len() < 5 {
+                        sample_cids.push(cid);
+                    }
+                }
+            } else {
+                for cue in cues {
+                    let ts_ms = cue.get("t_start_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let te_ms = cue
+                        .get("t_end_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(ts_ms + 3_000)
+                        .max(ts_ms + 500);
+                    let quote = cue
+                        .get("quote")
+                        .or_else(|| cue.get("text"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    if quote.is_empty() {
+                        continue;
+                    }
+                    let cue_speaker = cue.get("speaker").and_then(|v| v.as_str()).unwrap_or(voice);
+                    let mut vis: Vec<f32> = cue
+                        .get("visual_dct")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if vis.is_empty() {
+                        vis.push(aspect_val);
+                        vis.push((ts_ms as f32) / (duration_ms.max(1) as f32));
+                    }
+                    let mask = cue
+                        .get("verification_mask")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("verified_openie_tv_wai1");
+                    let pmest = PmestFacets {
+                        personality: vec![study.to_string(), cue_speaker.to_string()],
+                        matter: base_matter.clone(),
+                        energy: Vec::new(),
+                        space: vec!["research.openie.dev/tv".to_string()],
+                        time: vec![format!("t_ms:{ts_ms}")],
+                    };
+                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                        seam: "openie_tv".to_string(),
+                        media_id: media_key.clone(),
+                        citation_uri: format!("{base_uri}#t={:.2}s", (ts_ms as f64) / 1000.0),
+                        modality: MorphicModality::Video,
+                        speaker: cue_speaker.to_string(),
+                        channel_owner: owner.to_string(),
+                        t_start_ms: ts_ms,
+                        t_end_ms: te_ms,
+                        media_duration_ms: duration_ms,
+                        quote: quote.to_string(),
+                        statement: quote.to_string(),
+                        upstream_source_blake3: None,
+                        verification_mask: Some(mask.to_string()),
+                        spectral_features: Vec::new(),
+                        visual_features: vis,
+                        sensor_readings: Vec::new(),
+                        spatial_xyz: None,
+                        pmest: Some(pmest),
+                    });
+                    if is_new {
+                        ingested_new += 1;
+                    } else {
+                        deduplicated += 1;
+                    }
+                    if sample_cids.len() < 5 {
+                        sample_cids.push(cid);
+                    }
+                }
+            }
+
+            // Ingest companion Audio Description (`AD`) and Braille HTML / Easy Read accessibility tracks if present!
+            if let Some(acc_obj) = acc {
+                if let Some(ad_text) = acc_obj
+                    .get("audio_description")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut m = base_matter.clone();
+                    m.push("audio_description".to_string());
+                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                        seam: "openie_tv".to_string(),
+                        media_id: format!("{media_key}:ad"),
+                        citation_uri: format!("{base_uri}?track=ad"),
+                        modality: MorphicModality::Audio,
+                        speaker: format!("{voice} (AD)"),
+                        channel_owner: owner.to_string(),
+                        t_start_ms: 0,
+                        t_end_ms: duration_ms,
+                        media_duration_ms: duration_ms,
+                        quote: ad_text.to_string(),
+                        statement: ad_text.to_string(),
+                        upstream_source_blake3: None,
+                        verification_mask: Some("verified_openie_tv_ad".to_string()),
+                        spectral_features: vec![0.42, aspect_val],
+                        visual_features: Vec::new(),
+                        sensor_readings: Vec::new(),
+                        spatial_xyz: None,
+                        pmest: Some(PmestFacets {
+                            personality: vec![study.to_string()],
+                            matter: m,
+                            energy: Vec::new(),
+                            space: vec!["research.openie.dev/tv".to_string()],
+                            time: vec!["t_ms:0".to_string()],
+                        }),
+                    });
+                    if is_new {
+                        ingested_new += 1;
+                    } else {
+                        deduplicated += 1;
+                    }
+                    if sample_cids.len() < 5 {
+                        sample_cids.push(cid);
+                    }
+                }
+                if let Some(br_text) = acc_obj
+                    .get("braille_html")
+                    .or_else(|| acc_obj.get("easy_read"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let mut m = base_matter.clone();
+                    m.push("braille_html".to_string());
+                    m.push("easy_read".to_string());
+                    let (cid, is_new, _) = self.ingest_state(MorphicClaimInput {
+                        seam: "openie_tv".to_string(),
+                        media_id: format!("{media_key}:braille"),
+                        citation_uri: format!("{base_uri}?track=braille"),
+                        modality: MorphicModality::Written,
+                        speaker: owner.to_string(),
+                        channel_owner: owner.to_string(),
+                        t_start_ms: 0,
+                        t_end_ms: duration_ms,
+                        media_duration_ms: duration_ms,
+                        quote: br_text.to_string(),
+                        statement: br_text.to_string(),
+                        upstream_source_blake3: None,
+                        verification_mask: Some("verified_openie_tv_braille".to_string()),
+                        spectral_features: Vec::new(),
+                        visual_features: Vec::new(),
+                        sensor_readings: Vec::new(),
+                        spatial_xyz: None,
+                        pmest: Some(PmestFacets {
+                            personality: vec![study.to_string()],
+                            matter: m,
+                            energy: Vec::new(),
+                            space: vec!["research.openie.dev/tv".to_string()],
+                            time: vec!["t_ms:0".to_string()],
+                        }),
+                    });
+                    if is_new {
+                        ingested_new += 1;
+                    } else {
+                        deduplicated += 1;
+                    }
+                    if sample_cids.len() < 5 {
+                        sample_cids.push(cid);
+                    }
+                }
+            }
+        }
+
+        self.make_ingest_report("openie_tv", ingested_new, deduplicated, sample_cids)
     }
 
     fn make_ingest_report(
@@ -1661,11 +2493,51 @@ fn permute_words(hv: &SemanticHologram10K, word_shift: usize, bit_rot: u32) -> S
 fn is_stopword(tok: &str) -> bool {
     matches!(
         tok,
-        "the" | "and" | "for" | "that" | "this" | "with" | "from" | "are" | "was" | "were"
-            | "have" | "has" | "had" | "not" | "but" | "you" | "our" | "their" | "they"
-            | "into" | "about" | "what" | "when" | "where" | "which" | "while" | "there"
-            | "than" | "then" | "them" | "these" | "those" | "does" | "did" | "can" | "will"
-            | "just" | "very" | "more" | "most" | "some" | "such" | "only" | "also" | "been"
+        "the"
+            | "and"
+            | "for"
+            | "that"
+            | "this"
+            | "with"
+            | "from"
+            | "are"
+            | "was"
+            | "were"
+            | "have"
+            | "has"
+            | "had"
+            | "not"
+            | "but"
+            | "you"
+            | "our"
+            | "their"
+            | "they"
+            | "into"
+            | "about"
+            | "what"
+            | "when"
+            | "where"
+            | "which"
+            | "while"
+            | "there"
+            | "than"
+            | "then"
+            | "them"
+            | "these"
+            | "those"
+            | "does"
+            | "did"
+            | "can"
+            | "will"
+            | "just"
+            | "very"
+            | "more"
+            | "most"
+            | "some"
+            | "such"
+            | "only"
+            | "also"
+            | "been"
     )
 }
 
@@ -1706,7 +2578,11 @@ fn encode_semantic_waveform(text: &str) -> SemanticHologram10K {
     SemanticHologram10K::bundle(&parts)
 }
 
-fn encode_multiscale_temporal(t_start_ms: u64, t_end_ms: u64, duration_ms: u64) -> SemanticHologram10K {
+fn encode_multiscale_temporal(
+    t_start_ms: u64,
+    t_end_ms: u64,
+    duration_ms: u64,
+) -> SemanticHologram10K {
     let mid_ms = t_start_ms.saturating_add(t_end_ms.saturating_sub(t_start_ms) / 2);
     let minute_bucket = mid_ms / 60_000;
     let five_sec_bucket = mid_ms / 5_000;
@@ -1783,7 +2659,9 @@ fn encode_spatial_and_root(
 ) -> SemanticHologram10K {
     let mut parts = Vec::with_capacity(3);
     if !media_id.is_empty() {
-        parts.push(SemanticHologram10K::from_symbol(&format!("root:{media_id}")));
+        parts.push(SemanticHologram10K::from_symbol(&format!(
+            "root:{media_id}"
+        )));
     }
     if !channel_owner.is_empty() {
         parts.push(SemanticHologram10K::from_symbol(&format!(
@@ -1854,6 +2732,60 @@ fn compute_attractor_basin_id(hv: &SemanticHologram10K) -> u16 {
     sig
 }
 
+fn compute_fine_subbasin_nibble(hv: &SemanticHologram10K) -> u16 {
+    // 4-bit orthogonal LSH nibble (`0..15`) used when a coarse basin divides mitotically (`256 + (root << 4) + nib`)
+    let mut nib = 0u16;
+    if hv.words.len() >= HOLO_WORDS {
+        for band in 0..4usize {
+            let w1 = hv.words[band * 37 + 7];
+            let w2 = hv.words[band * 37 + 23].rotate_left(29);
+            if ((w1 ^ w2).count_ones() & 1) == 1 {
+                nib |= 1u16 << band;
+            }
+        }
+    }
+    nib
+}
+
+#[inline]
+fn coarse_root_of(basin_id: u16) -> u16 {
+    if basin_id >= 256 {
+        (basin_id - 256) >> 4
+    } else {
+        basin_id
+    }
+}
+
+#[inline]
+fn fnv1a_token_hash(tok_lower: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in tok_lower.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+fn compute_sorted_token_hashes(text: &str) -> Vec<u64> {
+    let toks = extract_salient_tokens(text);
+    let mut hashes: Vec<u64> = toks.iter().map(|t| fnv1a_token_hash(t)).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    hashes
+}
+
+#[inline]
+fn fast_token_hash_overlap(q_hashes: &[u64], doc_sorted_hashes: &[u64]) -> f64 {
+    if q_hashes.is_empty() || doc_sorted_hashes.is_empty() {
+        return 0.0;
+    }
+    let hits = q_hashes
+        .iter()
+        .filter(|qh| doc_sorted_hashes.binary_search(qh).is_ok())
+        .count();
+    (hits as f64) / (q_hashes.len() as f64)
+}
+
 fn detect_assertion_polarity(text: &str, mask: &str) -> AssertionPolarity {
     let low_mask = mask.to_ascii_lowercase();
     if low_mask.contains("contest") || low_mask.contains("retract") || low_mask.contains("dispute")
@@ -1901,52 +2833,11 @@ fn select_attractor_kind(
     }
 }
 
-fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if hb.len() < nb.len() {
-        return false;
-    }
-    let first = nb[0];
-    let first_up = first.to_ascii_uppercase();
-    let end = hb.len() - nb.len();
-    let mut i = 0usize;
-    while i <= end {
-        let b0 = hb[i];
-        if (b0 == first || b0 == first_up)
-            && hb[i..i + nb.len()]
-                .iter()
-                .zip(nb.iter())
-                .all(|(&h, &n)| h.to_ascii_lowercase() == n)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
-fn token_overlap_fraction(q_tokens: &[String], quote: &str, statement: &str) -> f64 {
-    if q_tokens.is_empty() {
-        return 0.0;
-    }
-    let same = quote == statement || statement.is_empty();
-    let hits = q_tokens
-        .iter()
-        .filter(|t| {
-            let nl = t.as_str();
-            contains_ascii_ci(quote, nl) || (!same && contains_ascii_ci(statement, nl))
-        })
-        .count();
-    (hits as f64) / (q_tokens.len() as f64)
-}
-
 fn compute_blake3_merkle_root(leaves: &[[u8; 32]]) -> String {
     if leaves.is_empty() {
-        return blake3::hash(b"jouledb.empty_distinction_merkle").to_hex().to_string();
+        return blake3::hash(b"jouledb.empty_distinction_merkle")
+            .to_hex()
+            .to_string();
     }
     let mut layer: Vec<[u8; 32]> = leaves.to_vec();
     while layer.len() > 1 {
@@ -1954,7 +2845,11 @@ fn compute_blake3_merkle_root(leaves: &[[u8; 32]]) -> String {
         let mut i = 0usize;
         while i < layer.len() {
             let left = layer[i];
-            let right = if i + 1 < layer.len() { layer[i + 1] } else { left };
+            let right = if i + 1 < layer.len() {
+                layer[i + 1]
+            } else {
+                left
+            };
             let mut h = blake3::Hasher::new();
             h.update(&[0x01]);
             h.update(&left);
@@ -2135,7 +3030,8 @@ mod tests {
 
         let out = store.distinguish(
             &MorphicDistinctionQuery {
-                query_text: "Wasmtime fuel ticks DRAM row activations socket joules diverged".into(),
+                query_text: "Wasmtime fuel ticks DRAM row activations socket joules diverged"
+                    .into(),
                 limit: Some(5),
                 ..Default::default()
             },
@@ -2195,7 +3091,9 @@ mod tests {
 
         let out = store.distinguish(
             &MorphicDistinctionQuery {
-                query_text: "deterministic instruction fuel counters measure hardware energy WebAssembly".into(),
+                query_text:
+                    "deterministic instruction fuel counters measure hardware energy WebAssembly"
+                        .into(),
                 limit: Some(5),
                 ..Default::default()
             },
@@ -2251,5 +3149,145 @@ mod tests {
         }));
         assert_eq!(bili_rep.ingested_new, 1);
         assert_eq!(store.state_count(), 3);
+    }
+
+    #[test]
+    fn mitotic_subbasins_jms1_durability_openie_tv_and_5th_sort_merge() {
+        let mut store = DeformableAttractorStore::new();
+
+        // 1. Ingest OpenIE Research TV accessible film (`9:16` vertical + AD + Braille HTML + EU AI Act Art. 50)
+        let tv_rep = store.ingest_openie_tv_seam_json(&json!({
+            "films": [{
+                "film_id": "tv-019-metered-commit-gates",
+                "study": "Metered Commit Gates & Landauer Bounds",
+                "cut": "9:16",
+                "duration_ms": 45_000,
+                "voice_ensemble": "ElevenLabs Multi-Voice (Amara & Devon)",
+                "accessibility": {
+                    "wcag": "WCAG-2.2-AA",
+                    "eu_accessibility_act": true,
+                    "eu_ai_act_art50_synthetic_speech": true,
+                    "audio_description": "Animated diagram showing a 5-sort BLAKE3 WorldCommit DAG gating side effects behind joule receipts.",
+                    "braille_html": "<article data-wai='braille'>Metered commit gates bind code, SQL, ledger, outbox, and morphic claims.</article>"
+                },
+                "cues": [
+                    {
+                        "t_start_ms": 2_000,
+                        "t_end_ms": 8_500,
+                        "speaker": "Amara",
+                        "quote": "Metered commit gates replace silent policy refusals with cryptographic joule receipts.",
+                        "visual_dct": [0.5625, 0.88, 0.31, 0.12]
+                    },
+                    {
+                        "t_start_ms": 9_000,
+                        "t_end_ms": 15_000,
+                        "speaker": "Critic Panel",
+                        "quote": "Metered commit gates cannot prevent uncalibrated software estimates from drifting without hardware shunts.",
+                        "visual_dct": [0.5625, 0.84, 0.29, 0.15]
+                    }
+                ]
+            }]
+        }));
+        assert_eq!(tv_rep.ingested_new, 4); // 2 video cues + 1 AD audio + 1 Braille written
+
+        // 2. Drive local mitosis in a hot topic locus (> MITOSIS_THRESHOLD = 48 states)
+        for i in 0..64u64 {
+            store.ingest_state(MorphicClaimInput {
+                seam: "scholar_commons".to_string(),
+                media_id: format!("mitosis-lecture-{i}"),
+                citation_uri: format!("https://scholar.askdavidc.ai/c/{i}#t=10s"),
+                modality: MorphicModality::Spoken,
+                speaker: format!("Researcher {i}"),
+                channel_owner: "OpenIE Commons".to_string(),
+                t_start_ms: 10_000 + i * 100,
+                t_end_ms: 14_000 + i * 100,
+                media_duration_ms: 600_000,
+                quote: format!(
+                    "Hyperdimensional attractor mitosis keeps local subbasin resonance sharp variant {i}"
+                ),
+                statement: String::new(),
+                upstream_source_blake3: None,
+                verification_mask: Some("verified_verbatim".to_string()),
+                spectral_features: Vec::new(),
+                visual_features: Vec::new(),
+                sensor_readings: Vec::new(),
+                spatial_xyz: None,
+                pmest: None,
+            });
+        }
+        let st_before = store.status_snapshot();
+        assert!(st_before.mitotic_splits_total >= 1);
+        assert_eq!(st_before.accessible_tv_states, 4);
+        assert_eq!(st_before.eu_ai_act_art50_states, 4);
+
+        let dist = store.distinguish(
+            &MorphicDistinctionQuery {
+                query_text: "Metered commit gates cryptographic joule receipts hardware shunts"
+                    .to_string(),
+                limit: Some(6),
+                ..Default::default()
+            },
+            Some((0.0021, "rapl-package")),
+        );
+        assert!(!dist.hits.is_empty());
+        assert!(dist.receipt.non_arbiter);
+        assert!(dist.receipt.contradiction_dipoles_count >= 1);
+
+        // 3. Durable JMS1 save + BLAKE3 verification + reload + tamper rejection
+        let tmp_dir =
+            std::env::temp_dir().join(format!("jouledb-jms1-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let snap_path = tmp_dir.join("morphic_distinction.jms1");
+        let bytes_written = store.save_jms1_file(&snap_path).expect("save JMS1");
+        assert!(bytes_written > 48);
+
+        let reloaded = DeformableAttractorStore::load_jms1_file(&snap_path).expect("load JMS1");
+        let st_after = reloaded.status_snapshot();
+        assert_eq!(st_after.total_states, st_before.total_states);
+        assert_eq!(
+            st_after.morphic_state_root_hex,
+            st_before.morphic_state_root_hex
+        );
+        assert_eq!(reloaded.receipts().len(), 1);
+
+        let mut tampered = std::fs::read(&snap_path).expect("read JMS1");
+        let last_idx = tampered.len() - 1;
+        tampered[last_idx] ^= 0xFF;
+        let bad_path = tmp_dir.join("tampered.jms1");
+        std::fs::write(&bad_path, &tampered).expect("write tampered");
+        assert!(DeformableAttractorStore::load_jms1_file(&bad_path).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // 4. 5th-sort WorldCommit commutative set-union merge (`A ∪ B == B ∪ A`, `non_arbiter = true`)
+        let mut branch_world = reloaded.clone();
+        branch_world.ingest_state(MorphicClaimInput {
+            seam: "scholar_commons".to_string(),
+            media_id: "branch-counter-claim".to_string(),
+            citation_uri: "https://scholar.askdavidc.ai/c/branch#t=5s".to_string(),
+            modality: MorphicModality::Spoken,
+            speaker: "Dr. Branch Counter".to_string(),
+            channel_owner: "Independent Lab".to_string(),
+            t_start_ms: 5_000,
+            t_end_ms: 9_000,
+            media_duration_ms: 120_000,
+            quote: "Counterfactual branch hypothesis preserved without overwriting main."
+                .to_string(),
+            statement: String::new(),
+            upstream_source_blake3: None,
+            verification_mask: Some("contested".to_string()),
+            spectral_features: Vec::new(),
+            visual_features: Vec::new(),
+            sensor_readings: Vec::new(),
+            spatial_xyz: None,
+            pmest: None,
+        });
+        let mut target_main = reloaded;
+        let merge_rep = target_main.merge_from(&branch_world);
+        assert!(merge_rep.non_arbiter);
+        assert_eq!(merge_rep.merged_new_states, 1);
+        assert_eq!(
+            merge_rep.target_morphic_root_hex,
+            branch_world.morphic_state_root_hex()
+        );
     }
 }

@@ -8,10 +8,10 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.29.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.30.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.29.0";
+    public static final String VERSION = "0.30.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -80,6 +80,21 @@ public final class JouleDbClient {
 
     public String listMorphicBasinsRawJson() throws IOException, InterruptedException {
         return getJson("/api/v1/scholar/basins");
+    }
+
+    public String ingestScholarTvSeamRawJson(String rawPayloadJson, String world) throws IOException, InterruptedException {
+        if (world == null || world.isEmpty()) {
+            return postJson("/api/v1/scholar/ingest", "{\"seam\":\"openie_tv\",\"raw_text\":\"" + escapeJson(rawPayloadJson) + "\"}");
+        }
+        return postJson("/api/v1/scholar/ingest", "{\"seam\":\"openie_tv\",\"world\":\"" + escapeJson(world) + "\",\"raw_text\":\"" + escapeJson(rawPayloadJson) + "\"}");
+    }
+
+    public String checkpointScholarRawJson() throws IOException, InterruptedException {
+        return postJson("/api/v1/scholar/checkpoint", "{}");
+    }
+
+    public String scholarStatusRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/scholar/status");
     }
 
     private static String escapeJson(String s) {

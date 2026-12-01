@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.29.0
+ * @openie/jouledb v0.30.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.29.0";
+export const VERSION = "0.30.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -267,10 +267,11 @@ export class JouleDBClient {
     return this._request("GET", "/api/v1/worlds/tournaments");
   }
 
-  /** Ingest Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore. */
+  /** Ingest Scholar /api/ask JSON, OpenIE Research TV JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore. */
   async ingestScholarSeam(seam, options = {}) {
     return this._request("POST", "/api/v1/scholar/ingest", {
       seam,
+      world: options.world ?? null,
       payload: options.payload ?? null,
       raw_text: options.rawText ?? null,
       media_id: options.mediaId ?? null,
@@ -279,6 +280,25 @@ export class JouleDBClient {
       media_duration_ms: options.mediaDurationMs ?? null,
       claims: options.claims ?? [],
     });
+  }
+
+  /** Ingest OpenIE Research TV (WAI-1) accessible film cuts (WCAG 2.2 AA, EU AI Act Art. 50, Audio Description, Braille HTML). */
+  async ingestScholarTvSeam(payload, options = {}) {
+    return this._request("POST", "/api/v1/scholar/ingest", {
+      seam: "openie_tv",
+      world: options.world ?? null,
+      payload,
+    });
+  }
+
+  /** Atomically persist all DeformableAttractorStore states, 10,240-bit VSA holograms, and Merkle leaves into a BLAKE3-verified JMS1 NVMe snapshot. */
+  async checkpointScholar() {
+    return this._request("POST", "/api/v1/scholar/checkpoint", {});
+  }
+
+  /** Inspect durable JMS1 snapshot status, mitotic sub-basin division counts, WCAG/EU AI Act Art. 50 counts, and 5th-sort morphic_state_root_hex. */
+  async scholarStatus() {
+    return this._request("GET", "/api/v1/scholar/status");
   }
 
   /** Execute a metered 4-axis Morphic Distinction query, surfacing non-arbiter ContradictionDipoles and a PricePerDistinctionReceipt. */

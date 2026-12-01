@@ -253,13 +253,7 @@ async fn test_v027_hot_deferred_secondary_indexes_coalescing_and_read_your_write
         assert_eq!(r_hcnt.rows[0][0], serde_json::json!(expected_hist_cnt));
 
         // Verify `DELETE` after `HOT` insert/update works cleanly and updates counts
-        exec_sql(
-            &db,
-            "DELETE FROM history WHERE seq = 0",
-            vec![],
-            None,
-            None,
-        );
+        exec_sql(&db, "DELETE FROM history WHERE seq = 0", vec![], None, None);
         let r_hcnt2 = exec_sql(&db, "SELECT COUNT(*) FROM history", vec![], None, None);
         assert_eq!(r_hcnt2.rows[0][0], serde_json::json!(expected_hist_cnt - 1));
     }
@@ -381,11 +375,7 @@ fn test_v027_flat_vcol_prog_q01_dict_groupby_and_case_mask_join() {
         )
         .expect("part batch");
         let _ = db
-            .bulk_insert_arrow(
-                "part",
-                &["p_partkey".into(), "p_type".into()],
-                &[batch],
-            )
+            .bulk_insert_arrow("part", &["p_partkey".into(), "p_type".into()], &[batch])
             .expect("part arrow")
             .expect("part load");
     }
@@ -604,11 +594,7 @@ fn test_v027_flat_vcol_prog_q01_dict_groupby_and_case_mask_join() {
         None,
     );
     assert_eq!(r_q01.rows.len(), 6);
-    let tot_cnt: i64 = r_q01
-        .rows
-        .iter()
-        .map(|r| r[9].as_i64().expect("cnt"))
-        .sum();
+    let tot_cnt: i64 = r_q01.rows.iter().map(|r| r[9].as_i64().expect("cnt")).sum();
     assert_eq!(tot_cnt, n_li as i64);
 
     // 2. Verify `Q06` ungrouped `FlatVColF64Prog`
@@ -859,7 +845,7 @@ fn build_tournament_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v027_world_tournament_snapshot_pareto_sql_rest_mcp_and_virtual_table() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 89);
+    assert_eq!(tools.len(), 91);
     assert!(tools.iter().any(|t| t.name == "world.tournament_snapshot"));
     assert!(tools.iter().any(|t| t.name == "world.list_tournaments"));
 

@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.29.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.30.0.
 package jouledb
 
 import (
@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-const Version = "0.29.0"
+const Version = "0.30.0"
 
-// Client connects to a JouleDB v0.29.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.30.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -181,5 +181,30 @@ func (c *Client) ListDistinctionReceipts(ctx context.Context) (map[string]any, e
 func (c *Client) ListMorphicBasins(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/basins", nil, &out)
+	return out, err
+}
+
+// IngestScholarTvSeam ingests OpenIE Research TV (WAI-1) accessible film cuts (WCAG 2.2 AA, EU AI Act Art. 50, AD, Braille HTML).
+func (c *Client) IngestScholarTvSeam(ctx context.Context, payload any, world string) (map[string]any, error) {
+	body := map[string]any{"seam": "openie_tv", "payload": payload}
+	if world != "" {
+		body["world"] = world
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scholar/ingest", body, &out)
+	return out, err
+}
+
+// CheckpointScholar atomically persists all DeformableAttractorStore states & holograms into a BLAKE3-verified JMS1 NVMe snapshot.
+func (c *Client) CheckpointScholar(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/scholar/checkpoint", map[string]any{}, &out)
+	return out, err
+}
+
+// ScholarStatus inspects durable JMS1 snapshot status, mitotic sub-basin division counts, and 5th-sort morphic_state_root_hex.
+func (c *Client) ScholarStatus(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/status", nil, &out)
 	return out, err
 }

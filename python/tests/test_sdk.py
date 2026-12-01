@@ -234,6 +234,21 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/scholar/status":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "durable": True,
+                            "status": {
+                                "total_states": 25000,
+                                "mitotic_splits_total": 256,
+                                "accessible_tv_states": 4,
+                                "morphic_state_root_hex": "ab" * 32,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
@@ -256,6 +271,26 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                             "measured_j": None,
                             "reported_j": 0.00028,
                             "est_j": 7.2e-10,
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/scholar/ingest":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "world": body.get("world") or "main",
+                            "report": {"seam": body["seam"], "ingested_new": 2},
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/scholar/checkpoint":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "durable": True,
+                            "bytes_written": 16400,
                         }
                     ).encode("utf-8")
                 )
@@ -295,7 +330,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.29.0"
+        assert jouledb.__version__ == "0.30.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -309,6 +344,16 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         sc = conn.scholar_conformance()
         assert sc["self_verified"] is True
         assert sc["cose_byte_len"] == 579
+
+        tv = conn.ingest_scholar_tv_seam({"film_id": "tv-01", "cut": "90s"}, world="w1")
+        assert tv["world"] == "w1"
+        assert tv["report"]["seam"] == "openie_tv"
+
+        ck = conn.checkpoint_scholar()
+        assert ck["durable"] is True
+
+        st = conn.scholar_status()
+        assert st["status"]["mitotic_splits_total"] == 256
 
         m = conn.distinguish_morphic_claims("flux pinning", top_k=4)
         assert m["non_arbiter"] is True

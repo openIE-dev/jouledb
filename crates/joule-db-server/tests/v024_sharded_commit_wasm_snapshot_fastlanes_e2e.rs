@@ -7,7 +7,7 @@
 //! 3. `JFL2` 8-Lane SIMD-Interleaved `1,024`-Value `FastLanes` `.jcol` Unpacking + Cold Reopen
 //!    + 5-Hop Cyclic Equivalence-Class `KeyIn` Semi-Join Pushdown (`TPC-H Q05` Topology)
 
-use arrow::array::{Int16Array, Int32Array, Int64Array, Int8Array};
+use arrow::array::{Int8Array, Int16Array, Int32Array, Int64Array};
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use joule_db_server::financial_ledger::{AccountFlags, CreateLedgerAccountReq};
@@ -608,7 +608,7 @@ fn build_snapshot_resumable_agent_wasm() -> Vec<u8> {
 
 #[test]
 fn test_content_addressed_wasm_snapshot_fork_and_resume_world() {
-    assert_eq!(all_sota_tool_definitions().len(), 89);
+    assert_eq!(all_sota_tool_definitions().len(), 91);
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(SimpleQueryExecutor::open(dir.path()));
 
@@ -659,13 +659,7 @@ fn test_content_addressed_wasm_snapshot_fork_and_resume_world() {
         None,
     );
 
-    exec_sql(
-        &db,
-        "FORK WORLD 'w_parent' FROM 'main'",
-        vec![],
-        None,
-        None,
-    );
+    exec_sql(&db, "FORK WORLD 'w_parent' FROM 'main'", vec![], None, None);
     let world_rt = db.world_runtime_handle();
     world_rt
         .grant_capability(
@@ -702,7 +696,10 @@ fn test_content_addressed_wasm_snapshot_fork_and_resume_world() {
     assert_eq!(rec1.exit_code, 77);
     assert!(!rec1.resumed_from_snapshot);
     let snap_id = rec1.snapshot_id.clone().expect("must capture snap-... ID");
-    assert!(snap_id.starts_with("snap-"), "unexpected snap_id: {snap_id}");
+    assert!(
+        snap_id.starts_with("snap-"),
+        "unexpected snap_id: {snap_id}"
+    );
 
     // 2. Introspect `sys_world_snapshots` (8th live virtual table!) and `SHOW WORLD SNAPSHOTS`
     let sys_snaps = exec_sql(
@@ -788,8 +785,14 @@ fn test_content_addressed_wasm_snapshot_fork_and_resume_world() {
         None,
     );
     assert_eq!(main_post.rows.len(), 2);
-    assert_eq!(main_post.rows[0], vec![serde_json::json!(1), serde_json::json!("pre_snapshot")]);
-    assert_eq!(main_post.rows[1], vec![serde_json::json!(2), serde_json::json!("resumed_ok")]);
+    assert_eq!(
+        main_post.rows[0],
+        vec![serde_json::json!(1), serde_json::json!("pre_snapshot")]
+    );
+    assert_eq!(
+        main_post.rows[1],
+        vec![serde_json::json!(2), serde_json::json!("resumed_ok")]
+    );
     // 250 (pre-snapshot) + 150 (resumed) == 400 minor units!
     assert_eq!(net_bal("agent_wallet"), 400);
     assert_eq!(net_bal("treasury"), 99_600);
@@ -882,7 +885,10 @@ fn test_jfl2_8lane_simd_fastlanes_and_q05_multihop_keyin() {
             }
         }
     }
-    assert!(saw_jfl2, "expected JFL2 8-lane interleaved magic in .jcol segment");
+    assert!(
+        saw_jfl2,
+        "expected JFL2 8-lane interleaved magic in .jcol segment"
+    );
     let raw_equiv = n * (8 + 1 + 4 + 8 + 2);
     assert!(
         total_jcol_bytes * 3 < raw_equiv,

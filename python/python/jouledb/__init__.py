@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.29.0"
+__version__ = "0.30.0"
 
 
 class JouleDBError(RuntimeError):
@@ -996,13 +996,15 @@ class Connection:
         channel_owner: Optional[str] = None,
         media_duration_ms: Optional[int] = None,
         claims: Optional[List[Dict[str, Any]]] = None,
+        world: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Ingest Scholar /api/ask JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore."""
+        """Ingest Scholar /api/ask JSON, OpenIE Research TV JSON, Podcasting 2.0 RSS XML, WebVTT cues, Bilibili subtitle JSON, or multi-modal claims into the DeformableAttractorStore."""
         return self._json_request(
             "POST",
             "/api/v1/scholar/ingest",
             {
                 "seam": seam,
+                "world": world,
                 "payload": payload,
                 "raw_text": raw_text,
                 "media_id": media_id,
@@ -1012,6 +1014,30 @@ class Connection:
                 "claims": claims or [],
             },
         )
+
+    def ingest_scholar_tv_seam(
+        self,
+        payload: Any,
+        world: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Ingest OpenIE Research TV (WAI-1) accessible film cuts (WCAG 2.2 AA, EU AI Act Art. 50, Audio Description, Braille HTML) into the durable DeformableAttractorStore."""
+        return self._json_request(
+            "POST",
+            "/api/v1/scholar/ingest",
+            {
+                "seam": "openie_tv",
+                "world": world,
+                "payload": payload,
+            },
+        )
+
+    def checkpoint_scholar(self) -> Dict[str, Any]:
+        """Atomically persist all DeformableAttractorStore states, 10,240-bit VSA holograms, and Merkle leaves into a BLAKE3-verified JMS1 NVMe snapshot."""
+        return self._json_request("POST", "/api/v1/scholar/checkpoint", {})
+
+    def scholar_status(self) -> Dict[str, Any]:
+        """Inspect durable JMS1 snapshot status, mitotic sub-basin division counts, WCAG/EU AI Act Art. 50 counts, and 5th-sort morphic_state_root_hex."""
+        return self._json_request("GET", "/api/v1/scholar/status")
 
     def distinguish_scholar(
         self,

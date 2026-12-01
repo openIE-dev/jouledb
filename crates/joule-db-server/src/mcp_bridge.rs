@@ -821,6 +821,8 @@ impl DatabaseToolHandler {
             "morphic.distinguish_claims" => self.handle_morphic_distinguish_claims(&request),
             "ledger.verify_ppd_receipt" => self.handle_ledger_verify_ppd_receipt(&request),
             "scholar.verify_receipt" => self.handle_scholar_verify_receipt(&request),
+            "scholar.ingest_tv_seam" => self.handle_scholar_ingest_tv_seam(&request),
+            "scholar.checkpoint_status" => self.handle_scholar_checkpoint_status(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2124,11 +2126,7 @@ impl DatabaseToolHandler {
         else {
             return Self::missing(&request.id, "missing required parameter: snapshot_id");
         };
-        let Some(score_sql) = request
-            .arguments
-            .get("score_sql")
-            .and_then(|v| v.as_str())
-        else {
+        let Some(score_sql) = request.arguments.get("score_sql").and_then(|v| v.as_str()) else {
             return Self::missing(&request.id, "missing required parameter: score_sql");
         };
         let mut sql = format!(
@@ -2173,10 +2171,7 @@ impl DatabaseToolHandler {
             ));
         }
         if let Some(tgt) = request.arguments.get("merge_into").and_then(|v| v.as_str()) {
-            sql.push_str(&format!(
-                " MERGE WINNER INTO '{}'",
-                tgt.replace('\'', "''")
-            ));
+            sql.push_str(&format!(" MERGE WINNER INTO '{}'", tgt.replace('\'', "''")));
         }
         if request
             .arguments
@@ -2213,21 +2208,92 @@ impl DatabaseToolHandler {
             "podcast_rss" | "rss" => "RSS",
             "webvtt" | "vtt" => "WEBVTT",
             "bilibili" | "bilibili_wild" => "BILIBILI",
+            "openie_tv" | "tv" | "wai_tv" => "OPENIE_TV",
             "state" | "claim" | "claims" => "CLAIMS",
             _ => "SCHOLAR",
         };
-        let raw_payload = if let Some(txt) = request.arguments.get("raw_text").and_then(|v| v.as_str()) {
-            txt.to_string()
-        } else if let Some(p) = request.arguments.get("payload") {
-            p.to_string()
-        } else {
-            return Self::missing(&request.id, "missing required parameter: payload or raw_text");
-        };
-        let sql = format!(
+        let raw_payload =
+            if let Some(txt) = request.arguments.get("raw_text").and_then(|v| v.as_str()) {
+                txt.to_string()
+            } else if let Some(p) = request.arguments.get("payload") {
+                p.to_string()
+            } else {
+                return Self::missing(
+                    &request.id,
+                    "missing required parameter: payload or raw_text",
+                );
+            };
+        let mut sql = format!(
             "MORPHIC INGEST {kind_kw} '{}'",
             raw_payload.replace('\'', "''")
         );
+        if let Some(w) = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            sql.push_str(&format!(" IN WORLD {}", w.replace('\'', "")));
+        }
         self.query_sql(&request.id, sql)
+    }
+
+    fn handle_scholar_ingest_tv_seam(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(payload) = request
+            .arguments
+            .get("payload")
+            .or_else(|| request.arguments.get("films"))
+        else {
+            return Self::missing(
+                &request.id,
+                "missing required parameter: payload (or films)",
+            );
+        };
+        let normalized = if request.arguments.contains_key("films")
+            && !request.arguments.contains_key("payload")
+        {
+            serde_json::json!({ "films": payload })
+        } else {
+            payload.clone()
+        };
+        let mut sql = format!(
+            "MORPHIC INGEST OPENIE_TV '{}'",
+            normalized.to_string().replace('\'', "''")
+        );
+        if let Some(w) = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            sql.push_str(&format!(" IN WORLD {}", w.replace('\'', "")));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_scholar_checkpoint_status(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let do_checkpoint = request
+            .arguments
+            .get("checkpoint")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if do_checkpoint {
+            if let Some(p) = request
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.query_sql(
+                    &request.id,
+                    format!("MORPHIC CHECKPOINT '{}'", p.replace('\'', "''")),
+                )
+            } else {
+                self.query_sql(&request.id, "MORPHIC CHECKPOINT".to_string())
+            }
+        } else {
+            self.query_sql(&request.id, "SHOW MORPHIC STATUS".to_string())
+        }
     }
 
     fn handle_scholar_distinguish(&self, request: &ToolCallRequest) -> ToolCallResponse {
@@ -2239,10 +2305,7 @@ impl DatabaseToolHandler {
         else {
             return Self::missing(&request.id, "missing required parameter: query_text");
         };
-        let mut sql = format!(
-            "MORPHIC DISTINGUISH '{}'",
-            query_text.replace('\'', "''")
-        );
+        let mut sql = format!("MORPHIC DISTINGUISH '{}'", query_text.replace('\'', "''"));
         if let Some(lim) = request.arguments.get("limit").and_then(|v| v.as_u64()) {
             sql.push_str(&format!(" LIMIT {lim}"));
         }
@@ -2261,8 +2324,8 @@ impl DatabaseToolHandler {
     }
 
     fn handle_morphic_distinguish_claims(&self, request: &ToolCallRequest) -> ToolCallResponse {
-        let args_val = serde_json::to_value(&request.arguments)
-            .unwrap_or_else(|_| serde_json::json!({}));
+        let args_val =
+            serde_json::to_value(&request.arguments).unwrap_or_else(|_| serde_json::json!({}));
         match crate::scholar_morphic_routes::execute_five_axis_distinguish_claims(
             &self.five_axis_claims,
             &args_val,

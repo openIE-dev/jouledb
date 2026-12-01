@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.29.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.30.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.29.0"
+#define JOULEDB_SDK_VERSION "0.30.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -192,6 +192,24 @@ static inline int jouledb_scholar_conformance_local(
     size_t out_cap
 ) {
     return jouledb_http_get_local(port, "/api/v1/scholar/conformance", out_buf, out_cap);
+}
+
+/* Fetches durable JMS1 snapshot status, mitotic sub-basin counts, and morphic_state_root_hex from 127.0.0.1:`port`. */
+static inline int jouledb_scholar_status_local(
+    unsigned short port,
+    char *out_buf,
+    size_t out_cap
+) {
+    return jouledb_http_get_local(port, "/api/v1/scholar/status", out_buf, out_cap);
+}
+
+/* Atomically checkpoints DeformableAttractorStore into a BLAKE3-verified JMS1 NVMe snapshot on 127.0.0.1:`port`. */
+static inline int jouledb_scholar_checkpoint_local(
+    unsigned short port,
+    char *out_buf,
+    size_t out_cap
+) {
+    return jouledb_http_post_local(port, "/api/v1/scholar/checkpoint", "{}", out_buf, out_cap);
 }
 
 #ifdef __cplusplus

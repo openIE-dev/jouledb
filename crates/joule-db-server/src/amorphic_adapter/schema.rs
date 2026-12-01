@@ -269,7 +269,8 @@ impl AmorphicTableStorage {
         }
         let has_pending = guard.pending_holograms() > 0;
         if guard.pending_secondary_indexes() > 0 {
-            self.store.mark_sec_pending();
+            self.store
+                .mark_sec_pending_mask(table_sec_bit(SCHEMA_TABLE) | table_sec_bit(table));
         }
         drop(guard);
 

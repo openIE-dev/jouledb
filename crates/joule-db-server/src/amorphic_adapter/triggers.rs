@@ -103,7 +103,7 @@ impl AmorphicTableStorage {
         for id in &trigger_ids {
             let _ = store.delete(*id);
         }
-        let _ = self.trigger_count.fetch_update(
+        let _ = self.trigger_count.try_update(
             std::sync::atomic::Ordering::Relaxed,
             std::sync::atomic::Ordering::Relaxed,
             |c| Some(c.saturating_sub(trigger_ids.len())),
