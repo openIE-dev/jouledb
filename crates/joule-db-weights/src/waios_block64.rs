@@ -2729,4 +2729,92 @@ mod tests {
         sec5[48..56].copy_from_slice(&0xd9ef_8d00_e30e_c0f1u64.to_le_bytes());
         assert_eq!(crc32_ieee(&sec5), 0x5112_f236);
     }
+
+    #[test]
+    fn weightdb_slot_k_qcm6490_adreno_vulkan_hvx_skel_ospi_4stage_vela_j28_6et_quorum_h59_exact() {
+        let fnv1a = |bytes: &[u8]| -> u64 {
+            let mut h = 0xCBF2_9CE4_8422_2325u64;
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01B3);
+            }
+            h
+        };
+        let crc32_ieee = |data: &[u8]| -> u32 {
+            let mut crc = 0xFFFF_FFFFu32;
+            for &b in data {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+                }
+            }
+            !crc
+        };
+
+        // 1. 8-Way Principal-Mode-Frozen Cross-Vendor (`QCM6490` 4-Engine + `Alif E7` 4-Stage OSPI0 Vela) Slot K Quorum (`dist_k = 320`, `WAIOSWCK`)!
+        let crc_d = 0x6391_7259u32;
+        let dig_d = 0xfef7_8cac_002e_30b3u64;
+        let crc_k = 0xfe9e_932fu32;
+        let dig_k = 0xa2f9_430a_3307_b060u64;
+        let mut wck = [0u8; 48];
+        wck[0..8].copy_from_slice(b"WAIOSWCK");
+        wck[8..12].copy_from_slice(&19u32.to_le_bytes());
+        wck[12..16].copy_from_slice(&20u32.to_le_bytes());
+        wck[16..20].copy_from_slice(&8u32.to_le_bytes());
+        wck[20..24].copy_from_slice(&crc_k.to_le_bytes());
+        wck[24..32].copy_from_slice(&dig_k.to_le_bytes());
+        wck[32..40].copy_from_slice(&dig_d.to_le_bytes());
+        wck[40..48].copy_from_slice(&320u64.to_le_bytes());
+        let wck_dig = fnv1a(&wck);
+        assert_eq!(wck_dig, 0x9677_384b_f784_b1dd);
+
+        // 2. Fifteenth Zero-Write Gate WAIOSADG (Qualcomm QCM6490 Adreno 643 Vulkan + HVX WHV9 Skel 0-Hop 0x88C3)!
+        let mram3_dig = 0x89cb_f9df_109d_1fa3u64;
+        let mut adg = [0u8; 56];
+        adg[0..8].copy_from_slice(b"WAIOSADG");
+        adg[8..12].copy_from_slice(&0x0FFFu32.to_le_bytes());
+        adg[12..16].copy_from_slice(&0x5143_0643u32.to_le_bytes());
+        adg[16..20].copy_from_slice(&0x5748_5639u32.to_le_bytes());
+        adg[20..24].copy_from_slice(&crc_k.to_le_bytes());
+        adg[24..32].copy_from_slice(&dig_k.to_le_bytes());
+        adg[32..40].copy_from_slice(&0x6d52_0770_6e36_77a6u64.to_le_bytes());
+        adg[40..48].copy_from_slice(&0x1e9f_9003_cb71_54ccu64.to_le_bytes());
+        adg[48..56].copy_from_slice(&mram3_dig.to_le_bytes());
+        let adr_dig = fnv1a(&adg);
+        assert_eq!(adr_dig, 0xb2b6_09f9_b55c_b8f3);
+
+        // 3. Sixteenth Zero-Write Gate WAIOSOSG (Alif DK-E7 4-Stage OSPI0->MRAM->SRAM0->SRAM1 Vela + J28 6-ET 0x88C4)!
+        let mut osg = [0u8; 56];
+        osg[0..8].copy_from_slice(b"WAIOSOSG");
+        osg[8..12].copy_from_slice(&0x3F3Fu32.to_le_bytes());
+        osg[12..16].copy_from_slice(&0xA000_0000u32.to_le_bytes());
+        osg[16..20].copy_from_slice(&((11u32 << 16) | 4736u32).to_le_bytes());
+        osg[20..24].copy_from_slice(&0x3fd5_3948u32.to_le_bytes());
+        osg[24..32].copy_from_slice(&dig_k.to_le_bytes());
+        osg[32..40].copy_from_slice(&0x6d52_0770_6e36_77a6u64.to_le_bytes());
+        osg[40..48].copy_from_slice(&0xb4ad_4e28_24b1_ca1bu64.to_le_bytes());
+        osg[48..56].copy_from_slice(&adr_dig.to_le_bytes());
+        assert_eq!(fnv1a(&osg), 0x6fb1_4388_462d_8da5);
+
+        // 4. Cold-Reboot S5 WAIOSRB2 with XMSS Leaf=1 (0xb1fb_c40a_3998_d529) -> 0xc447_d644!
+        let smmu_dig = 0x3461_e98c_d769_99feu64;
+        let vm4_dig = 0x29ab_356e_69f5_963au64;
+        let mig_dig = 0x0a72_8baa_fa23_27c2u64;
+        let rhm6_dig = 0x9656_39e1_7f5b_79ffu64;
+        let rvm1_dig = 0x764f_d96c_5ce9_ea6cu64;
+        let rb_tri_vm_xor = smmu_dig ^ (vm4_dig ^ mig_dig ^ rhm6_dig) ^ rvm1_dig;
+        assert_eq!(rb_tri_vm_xor, 0xf7a1_b7c5_670d_bb95);
+
+        let mut sec5 = [0u8; 56];
+        sec5[0..8].copy_from_slice(b"WAIOSRB2");
+        sec5[8..16].copy_from_slice(&dig_d.to_le_bytes());
+        sec5[16..24].copy_from_slice(&0x6cb9_6681_66f1_482bu64.to_le_bytes());
+        sec5[24..28].copy_from_slice(&crc_d.to_le_bytes());
+        sec5[28..32].copy_from_slice(&0x002a_2a2au32.to_le_bytes());
+        sec5[32..40].copy_from_slice(&rb_tri_vm_xor.to_le_bytes());
+        sec5[40..48].copy_from_slice(&128u64.to_le_bytes());
+        sec5[48..56].copy_from_slice(&0xb1fb_c40a_3998_d529u64.to_le_bytes());
+        assert_eq!(crc32_ieee(&sec5), 0xc447_d644);
+    }
 }
