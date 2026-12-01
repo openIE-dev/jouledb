@@ -521,7 +521,7 @@ impl FinancialLedger {
     /// Extract newly created accounts and newly committed transfer journal entries since a world fork.
     pub fn world_delta_since(
         &self,
-        base_account_ids: & std::collections::HashSet<String>,
+        base_account_ids: &std::collections::HashSet<String>,
         base_transfer_len: usize,
     ) -> (Vec<LedgerAccount>, Vec<LedgerTransferRecord>) {
         match self.inner.lock() {

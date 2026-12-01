@@ -222,6 +222,63 @@ export declare class JouleDBClient {
     coseSign1Hex: string,
     verifyingKeyHex: string
   ): Promise<Record<string, unknown>>;
+  putWorldChunkedBlob(
+    world: string,
+    path: string,
+    options?: {
+      contentUtf8?: string | null;
+      contentBase64?: string | null;
+      logicalSize?: number | null;
+      sparseExtentsBase64?: [number, string][];
+      strategy?: string;
+      fixedChunkBytes?: number | null;
+      actor?: string;
+      unmergeable?: boolean | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  readWorldBlobRange(
+    world: string,
+    path: string,
+    offset?: number,
+    len?: number
+  ): Promise<Record<string, unknown>>;
+  lockWorldAsset(
+    world: string,
+    path: string,
+    options?: { actor?: string; ttlMs?: number | null }
+  ): Promise<Record<string, unknown>>;
+  unlockWorldAsset(
+    world: string,
+    path: string,
+    force?: boolean
+  ): Promise<Record<string, unknown>>;
+  obliterateWorldAsset(
+    world: string,
+    selector: string,
+    options?: { dryRun?: boolean; force?: boolean }
+  ): Promise<Record<string, unknown>>;
+  setWorldView(world: string, rules?: string[]): Promise<Record<string, unknown>>;
+  addWorldLink(
+    world: string,
+    mountPrefix: string,
+    targetWorld: string,
+    options?: { sourcePrefix?: string; pinnedCommitId?: string | null; autoFollow?: boolean }
+  ): Promise<Record<string, unknown>>;
+  addWorldLayer(
+    world: string,
+    mountPrefix: string,
+    sourceWorld: string,
+    options?: { sourcePrefix?: string; priority?: number }
+  ): Promise<Record<string, unknown>>;
+  forkPartitionCopyOnRead(
+    srcPartition: string,
+    dstPartition: string,
+    authorizedPartitions?: string[]
+  ): Promise<Record<string, unknown>>;
+  ingestLoreSeam(
+    world: string,
+    packet: Record<string, unknown>
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

@@ -71,7 +71,6 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.3.4",
  "getrandom 0.4.3",
  "once_cell",
  "serde",
@@ -804,9 +803,9 @@ dependencies = [
 
 [[package]]
 name = "blake3"
-version = "1.8.8"
+version = "1.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "64c0e36294adc8db531500e3f2b8ec75c4af9177271e9c6d33f93609d56e57cd"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
 dependencies = [
  "arrayvec",
  "cc",
@@ -1633,7 +1632,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2596,7 +2595,7 @@ dependencies = [
  "ed25519",
  "rand_core 0.10.1",
  "serde",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "subtle",
  "zeroize",
@@ -3622,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "inv-auth"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3640,7 +3639,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-test",
@@ -3650,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "inv-crypto"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "aws-lc-rs",
  "base32",
@@ -3667,7 +3666,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
  "tokio-test",
@@ -3678,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "inv-energy"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3694,7 +3693,7 @@ dependencies = [
  "scraper",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sysinfo",
  "thiserror 2.0.21",
  "tokio",
@@ -3704,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "inv-energy-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "thiserror 2.0.21",
@@ -3712,11 +3711,11 @@ dependencies = [
 
 [[package]]
 name = "inv-hdc-core"
-version = "0.30.0"
+version = "0.31.0"
 
 [[package]]
 name = "inv-identity"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -3725,13 +3724,13 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "inv-mcp-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3740,7 +3739,7 @@ dependencies = [
 
 [[package]]
 name = "inv-pqcrypto"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "ed25519-dalek",
  "fips204",
@@ -3749,7 +3748,7 @@ dependencies = [
  "rand 0.10.4",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "x25519-dalek",
  "zeroize",
@@ -3757,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "inv-telemetry"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3770,14 +3769,14 @@ dependencies = [
 
 [[package]]
 name = "inv-vm-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "base32",
  "bytes",
  "chrono",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio-test",
  "uuid",
@@ -3928,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "joule-ane-rt"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "block2",
  "half",
@@ -3940,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-amorphic"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3967,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-branch"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3975,14 +3974,14 @@ dependencies = [
  "joule-db-core",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "joule-db-browser"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4012,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-c"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "joule-db-core",
  "joule-db-local",
@@ -4022,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-client"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4032,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "aes-gcm",
  "dashmap",
@@ -4048,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-crdt"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4057,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-domains"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "bincode",
  "criterion",
@@ -4070,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-edge"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "ahash 0.8.15",
  "aligned",
@@ -4083,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-energy"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "core-foundation 0.10.1",
@@ -4099,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-features"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "joule-db-core",
  "serde",
@@ -4111,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-gpu"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "bytemuck",
  "joule-db-core",
@@ -4125,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-hdc"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -4143,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-langgraph"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "joule-db-amorphic",
@@ -4157,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-ledger"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "axum",
  "blake3",
@@ -4167,7 +4166,7 @@ dependencies = [
  "hex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4177,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-local"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "crc32fast",
  "fs2",
@@ -4198,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-odbc"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -4207,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-query"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -4222,7 +4221,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "stacker",
  "tempfile",
  "thiserror 2.0.21",
@@ -4231,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-server"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4301,7 +4300,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "sigql",
  "smol_str",
  "snap",
@@ -4326,14 +4325,14 @@ dependencies = [
 
 [[package]]
 name = "joule-db-ternary"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "joule-db-viz"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4343,20 +4342,20 @@ dependencies = [
 
 [[package]]
 name = "joule-db-weights"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "joule-db-core",
  "memmap2",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "zstd",
 ]
 
 [[package]]
 name = "joule-energy"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "joule-db-energy",
@@ -4369,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "joule-energy-rt"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -4380,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "joule-metal-rt"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "metal",
  "thiserror 2.0.21",
@@ -4388,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "joule-runtime"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4402,7 +4401,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4411,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "jouledb-cli"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4436,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "jpb-core"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "chrono",
  "ciborium",
@@ -4474,7 +4473,7 @@ dependencies = [
  "rsa",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "simple_asn1",
  "zeroize",
@@ -4482,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "jwp"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -5428,7 +5427,7 @@ dependencies = [
  "elliptic-curve",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -5442,7 +5441,7 @@ dependencies = [
  "fiat-crypto",
  "primefield",
  "primeorder",
- "sha2 0.11.2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -6483,7 +6482,7 @@ dependencies = [
  "pkcs1",
  "pkcs8",
  "rand_core 0.10.1",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "signature",
  "spki",
  "zeroize",
@@ -6957,9 +6956,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
@@ -7036,7 +7035,7 @@ dependencies = [
 
 [[package]]
 name = "sigql"
-version = "0.30.0"
+version = "0.31.0"
 dependencies = [
  "approx",
  "arrow",
@@ -7386,7 +7385,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -9130,7 +9129,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
- "sha2 0.11.2",
+ "sha2 0.11.3",
  "socket2",
  "thiserror 2.0.21",
  "time",

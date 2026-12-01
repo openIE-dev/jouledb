@@ -325,12 +325,52 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/worlds/w1/blobs":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "receipt": {
+                                "world": "w1",
+                                "path": body["path"],
+                                "strategy": "fastcdc_64k",
+                                "hole_spans": 1,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/worlds/w1/locks":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "lock": {
+                                "lock_id": "slock-000001",
+                                "scope_name": "default",
+                                "path": body["path"],
+                                "unmergeable": True,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/worlds/partitions/fork":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "partition_transfer": {
+                                "mode": "copy_on_read_snapshot_fork",
+                                "payload_bytes_copied": 0,
+                            },
+                        }
+                    ).encode("utf-8")
+                )
 
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.30.0"
+        assert jouledb.__version__ == "0.31.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -358,6 +398,13 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         m = conn.distinguish_morphic_claims("flux pinning", top_k=4)
         assert m["non_arbiter"] is True
         assert m["footprint"]["hologram_bytes"] == 1280
+
+        blob = conn.world_put_chunked_blob("w1", "/assets/hero.uasset", content_utf8="UE5", logical_size=1048576)
+        assert blob["receipt"]["strategy"] == "fastcdc_64k"
+        lk = conn.world_lock_asset("w1", "/assets/hero.uasset")
+        assert lk["lock"]["unmergeable"] is True
+        pf = conn.world_partition_fork("tenant_a", "tenant_b")
+        assert pf["partition_transfer"]["payload_bytes_copied"] == 0
     finally:
         srv.shutdown()
         srv.server_close()

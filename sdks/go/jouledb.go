@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.30.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.31.0.
 package jouledb
 
 import (
@@ -8,13 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
 
-const Version = "0.30.0"
+const Version = "0.31.0"
 
-// Client connects to a JouleDB v0.30.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.31.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -206,5 +207,70 @@ func (c *Client) CheckpointScholar(ctx context.Context) (map[string]any, error) 
 func (c *Client) ScholarStatus(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/scholar/status", nil, &out)
+	return out, err
+}
+
+// PutWorldChunkedBlob ingests a FastCDC / Fixed-chunk binary or zero-Hole sparse blob into WorldCommit CAS.
+func (c *Client) PutWorldChunkedBlob(ctx context.Context, world, path, contentUTF8, contentBase64 string, logicalSize uint64, strategy string) (map[string]any, error) {
+	if strategy == "" {
+		strategy = "fastcdc"
+	}
+	body := map[string]any{
+		"path":     path,
+		"strategy": strategy,
+	}
+	if contentUTF8 != "" {
+		body["content_utf8"] = contentUTF8
+	}
+	if contentBase64 != "" {
+		body["content_base64"] = contentBase64
+	}
+	if logicalSize > 0 {
+		body["logical_size"] = logicalSize
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/"+url.PathEscape(world)+"/blobs", body, &out)
+	return out, err
+}
+
+// ReadWorldBlobRange executes an O(log N) sparse byte-range read without materializing untouched chunks or zero Holes.
+func (c *Client) ReadWorldBlobRange(ctx context.Context, world, path string, offset uint64, length int) (map[string]any, error) {
+	q := fmt.Sprintf("?path=%s&offset=%d&len=%d", url.QueryEscape(path), offset, length)
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/blobs/range"+q, nil, &out)
+	return out, err
+}
+
+// LockWorldAsset acquires a causal SuccessorLock (LEP 2026-06-19 ChainLatest check) on an unmergeable binary asset.
+func (c *Client) LockWorldAsset(ctx context.Context, world, path, actor string) (map[string]any, error) {
+	if actor == "" {
+		actor = "go-sdk"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/"+url.PathEscape(world)+"/locks", map[string]any{
+		"path":  path,
+		"actor": actor,
+	}, &out)
+	return out, err
+}
+
+// ObliterateWorldAsset executes crash-safe two-phase GDPR / secret fragment OBLITERATE.
+func (c *Client) ObliterateWorldAsset(ctx context.Context, world, selector string, dryRun, force bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/"+url.PathEscape(world)+"/obliterate", map[string]any{
+		"selector": selector,
+		"dry_run":  dryRun,
+		"force":    force,
+	}, &out)
+	return out, err
+}
+
+// ForkPartitionCopyOnRead executes an O(1) snapshot-isolated Copy-on-Read 16-byte multi-tenant Partition fork.
+func (c *Client) ForkPartitionCopyOnRead(ctx context.Context, srcPartition, dstPartition string) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/partitions/fork", map[string]any{
+		"src_partition": srcPartition,
+		"dst_partition": dstPartition,
+	}, &out)
 	return out, err
 }

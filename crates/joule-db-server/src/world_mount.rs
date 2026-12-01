@@ -744,19 +744,23 @@ fn stat_world_node(world_rt: &WorldRuntime, world: &str, norm_path: &str) -> Opt
             mtime_ms: now_ms(),
         });
     }
-    if let Ok(Some(st)) = world_rt.agentfs().stat_file(world, norm_path) {
+    if world_rt.lore().is_path_in_view(world, norm_path)
+        && let Some((logical_size, mtime_ms)) = world_rt.stat_effective_file(world, norm_path)
+    {
         return Some(VfsNodeAttr {
             is_dir: false,
-            size: st.size_bytes as u64,
+            size: logical_size,
             fileid,
             fsid,
-            mtime_ms: st.modified_at_ms,
+            mtime_ms,
         });
     }
-    // Check if `norm_path` is an implicit parent directory of any VFS file or explicit subdir
+    // Check if `norm_path` is an implicit parent directory of any effective VFS/Lore/Link/Layer file or explicit subdir
     let prefix = format!("{norm_path}/");
-    if let Ok(files) = world_rt.agentfs().list_files(world, norm_path)
-        && files.iter().any(|f| f.path.starts_with(&prefix))
+    if world_rt
+        .list_effective_paths(world, true)
+        .iter()
+        .any(|p| p.starts_with(&prefix))
     {
         return Some(VfsNodeAttr {
             is_dir: true,
@@ -809,7 +813,8 @@ fn check_nfs_cap(world_rt: &WorldRuntime, world: &str, path: &str) -> Result<Str
                         .is_some_and(|rest| rest.starts_with('/'))
             })
         });
-        if is_ancestor_of_allowed && stat_world_node(world_rt, world, &norm).is_some_and(|a| a.is_dir)
+        if is_ancestor_of_allowed
+            && stat_world_node(world_rt, world, &norm).is_some_and(|a| a.is_dir)
         {
             return Ok(norm);
         }
@@ -817,7 +822,11 @@ fn check_nfs_cap(world_rt: &WorldRuntime, world: &str, path: &str) -> Result<Str
     Err(NFS3ERR_ACCES)
 }
 
-fn list_direct_children(world_rt: &WorldRuntime, world: &str, dir_path: &str) -> Vec<(String, String)> {
+fn list_direct_children(
+    world_rt: &WorldRuntime,
+    world: &str,
+    dir_path: &str,
+) -> Vec<(String, String)> {
     let mut children: BTreeMap<String, String> = BTreeMap::new();
     let prefix = if dir_path == "/" {
         "/".to_string()
@@ -825,21 +834,19 @@ fn list_direct_children(world_rt: &WorldRuntime, world: &str, dir_path: &str) ->
         format!("{dir_path}/")
     };
 
-    if let Ok(files) = world_rt.agentfs().list_files(world, dir_path) {
-        for f in files {
-            if let Some(rest) = f.path.strip_prefix(&prefix)
-                && !rest.is_empty()
-            {
-                let name = rest.split('/').next().unwrap_or("");
-                if !name.is_empty() {
-                    let full = if dir_path == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{dir_path}/{name}")
-                    };
-                    if check_nfs_cap(world_rt, world, &full).is_ok() {
-                        children.entry(name.to_string()).or_insert(full);
-                    }
+    for epath in world_rt.list_effective_paths(world, true) {
+        if let Some(rest) = epath.strip_prefix(&prefix)
+            && !rest.is_empty()
+        {
+            let name = rest.split('/').next().unwrap_or("");
+            if !name.is_empty() {
+                let full = if dir_path == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{dir_path}/{name}")
+                };
+                if check_nfs_cap(world_rt, world, &full).is_ok() {
+                    children.entry(name.to_string()).or_insert(full);
                 }
             }
         }
@@ -1043,12 +1050,12 @@ fn handle_nfs_v3(
             w.buf
         }
         6 => {
-            // READ
+            // READ ($O(\log N)$ sparse fragment range read — never materializes untouched MB/GB or zero holes!)
             let Some(fh) = r.opaque() else {
                 w.u32(NFS3ERR_INVAL);
                 return w.buf;
             };
-            let offset = r.u64().unwrap_or(0) as usize;
+            let offset = r.u64().unwrap_or(0);
             let count = r.u32().unwrap_or(65536) as usize;
             let Some((world, _, path)) = world_rt.mount_registry().decode_fh(fh) else {
                 w.u32(NFS3ERR_STALE);
@@ -1060,18 +1067,15 @@ fn handle_nfs_v3(
                 w.bool(false);
                 return w.buf;
             }
-            match world_rt.read_vfs_bytes(&world, &path) {
-                Ok(Some(bytes)) => {
+            match world_rt.read_effective_range(&world, &path, offset, count) {
+                Ok(Some((slice, total_size))) => {
                     let attr = stat_world_node(world_rt, &world, &path);
-                    let start = offset.min(bytes.len());
-                    let end = start.saturating_add(count).min(bytes.len());
-                    let slice = &bytes[start..end];
-                    let eof = end >= bytes.len();
+                    let eof = offset.saturating_add(slice.len() as u64) >= total_size;
                     w.u32(NFS3_OK);
                     write_post_op_attr(&mut w, attr.as_ref());
                     w.u32(slice.len() as u32);
                     w.bool(eof);
-                    w.opaque(slice);
+                    w.opaque(&slice);
                 }
                 Ok(None) => {
                     let code = if stat_world_node(world_rt, &world, &path).is_some_and(|a| a.is_dir)
@@ -1177,7 +1181,10 @@ fn handle_nfs_v3(
                     .is_some()
             {
                 w.u32(NFS3ERR_EXIST);
-                write_wcc_data(&mut w, stat_world_node(world_rt, &world, &dir_path).as_ref());
+                write_wcc_data(
+                    &mut w,
+                    stat_world_node(world_rt, &world, &dir_path).as_ref(),
+                );
                 return w.buf;
             }
             match world_rt.write_vfs_bytes(&world, &child_path, &[], "nfsv3") {
@@ -1223,7 +1230,9 @@ fn handle_nfs_v3(
                 write_wcc_data(&mut w, None);
                 return w.buf;
             }
-            world_rt.mount_registry().add_explicit_dir(&world, &child_path);
+            world_rt
+                .mount_registry()
+                .add_explicit_dir(&world, &child_path);
             let cfh = world_rt.mount_registry().encode_fh(&world, &child_path);
             let cattr = stat_world_node(world_rt, &world, &child_path);
             let dattr = stat_world_node(world_rt, &world, &dir_path);
@@ -1262,7 +1271,10 @@ fn handle_nfs_v3(
                 }
                 Ok(false) => {
                     w.u32(NFS3ERR_NOENT);
-                    write_wcc_data(&mut w, stat_world_node(world_rt, &world, &dir_path).as_ref());
+                    write_wcc_data(
+                        &mut w,
+                        stat_world_node(world_rt, &world, &dir_path).as_ref(),
+                    );
                 }
                 Err(_) => {
                     w.u32(NFS3ERR_ACCES);
@@ -1298,12 +1310,20 @@ fn handle_nfs_v3(
             }
             if !list_direct_children(world_rt, &world, &child_path).is_empty() {
                 w.u32(NFS3ERR_NOTEMPTY);
-                write_wcc_data(&mut w, stat_world_node(world_rt, &world, &dir_path).as_ref());
+                write_wcc_data(
+                    &mut w,
+                    stat_world_node(world_rt, &world, &dir_path).as_ref(),
+                );
                 return w.buf;
             }
-            let _ = world_rt.mount_registry().remove_explicit_dir(&world, &child_path);
+            let _ = world_rt
+                .mount_registry()
+                .remove_explicit_dir(&world, &child_path);
             w.u32(NFS3_OK);
-            write_wcc_data(&mut w, stat_world_node(world_rt, &world, &dir_path).as_ref());
+            write_wcc_data(
+                &mut w,
+                stat_world_node(world_rt, &world, &dir_path).as_ref(),
+            );
             w.buf
         }
         14 => {
@@ -1555,7 +1575,13 @@ impl WorldNfsClient {
         })
     }
 
-    async fn rpc_call(&mut self, prog: u32, vers: u32, proc_num: u32, args: &[u8]) -> Result<Vec<u8>, String> {
+    async fn rpc_call(
+        &mut self,
+        prog: u32,
+        vers: u32,
+        proc_num: u32,
+        args: &[u8],
+    ) -> Result<Vec<u8>, String> {
         let xid = self.next_xid;
         self.next_xid = self.next_xid.wrapping_add(1);
         let mut call = XdrWriter::with_capacity(64 + args.len());
@@ -1646,7 +1672,12 @@ impl WorldNfsClient {
         Ok((NFS3_OK, fh))
     }
 
-    pub async fn read_file(&mut self, fh: &[u8], offset: u64, count: u32) -> Result<(u32, Vec<u8>), String> {
+    pub async fn read_file(
+        &mut self,
+        fh: &[u8],
+        offset: u64,
+        count: u32,
+    ) -> Result<(u32, Vec<u8>), String> {
         let mut a = XdrWriter::with_capacity(64);
         a.opaque(fh);
         a.u64(offset);
@@ -1828,21 +1859,13 @@ pub fn exec_in_world_with_executor(
             req.program.as_str()
         };
         let norm_wasm = world_rt.check_vfs_capability(world, wasm_vfs_path)?;
-        let bytes = world_rt
-            .read_vfs_bytes(world, &norm_wasm)?
-            .ok_or_else(|| {
-                QueryErrorResponse::execution_error(&format!(
-                    "WASI module '{norm_wasm}' not found in world '{world}'"
-                ))
-            })?;
+        let bytes = world_rt.read_vfs_bytes(world, &norm_wasm)?.ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!(
+                "WASI module '{norm_wasm}' not found in world '{world}'"
+            ))
+        })?;
         return crate::wasi_vm::execute_wasi_module_with_executor(
-            world_rt,
-            executor,
-            world,
-            &norm_wasm,
-            &bytes,
-            req,
-            t0,
+            world_rt, executor, world, &norm_wasm, &bytes, req, t0,
         );
     }
 
@@ -1857,18 +1880,17 @@ pub fn exec_in_world_with_executor(
     let tmp_sub = guard.0.join(".jdb_tmp");
     let _ = std::fs::create_dir_all(&tmp_sub);
 
-    // 1. Project ONLY capability-permitted VFS files into `guard.0`
+    // 1. Project ONLY capability-permitted & `.lore/view`-visible effective files (including `WorldLayer`s and `WorldLink`s!) into `guard.0`
     let mut pre_hashes: BTreeMap<String, blake3::Hash> = BTreeMap::new();
-    let all_stats = world_rt
-        .agentfs()
-        .list_files(world, "/")
-        .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
-    for st in all_stats {
-        if world_rt.check_vfs_capability(world, &st.path).is_err() {
+    for eff_path in world_rt.list_effective_paths(world, true) {
+        if world_rt.check_vfs_capability(world, &eff_path).is_err() {
             continue;
         }
-        if let Some(bytes) = world_rt.read_vfs_bytes(world, &st.path)? {
-            let rel = st.path.trim_start_matches('/');
+        if let Some((sz, _)) = world_rt.stat_effective_file(world, &eff_path)
+            && sz <= 64 * 1024 * 1024
+            && let Some(bytes) = world_rt.read_vfs_bytes(world, &eff_path)?
+        {
+            let rel = eff_path.trim_start_matches('/');
             if rel.is_empty() || rel.contains("..") {
                 continue;
             }
@@ -1879,7 +1901,7 @@ pub fn exec_in_world_with_executor(
             std::fs::write(&host_p, &bytes).map_err(|e| {
                 QueryErrorResponse::execution_error(&format!("sandbox project failed: {e}"))
             })?;
-            pre_hashes.insert(st.path, blake3::hash(&bytes));
+            pre_hashes.insert(eff_path, blake3::hash(&bytes));
         }
     }
     let files_projected = pre_hashes.len();
@@ -1976,9 +1998,9 @@ pub fn exec_in_world_with_executor(
         }
     }
 
-    let out = child
-        .wait_with_output()
-        .map_err(|e| QueryErrorResponse::execution_error(&format!("WORLD EXEC output error: {e}")))?;
+    let out = child.wait_with_output().map_err(|e| {
+        QueryErrorResponse::execution_error(&format!("WORLD EXEC output error: {e}"))
+    })?;
     let exit_code = out.status.code().unwrap_or(-1);
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
@@ -2100,9 +2122,7 @@ pub fn resume_snapshot_in_world(
         )));
     }
     let snap = world_rt.get_wasm_snapshot(snapshot_id).ok_or_else(|| {
-        QueryErrorResponse::execution_error(&format!(
-            "Wasm snapshot '{snapshot_id}' not found"
-        ))
+        QueryErrorResponse::execution_error(&format!("Wasm snapshot '{snapshot_id}' not found"))
     })?;
     let t0 = Instant::now();
     world_rt
@@ -2706,7 +2726,8 @@ pub fn world_mount_router(state: WorldHttpState) -> Router {
                     let vfs_p = format!("/{}", path.trim_start_matches('/'));
                     handle_webdav_request(&st.world_rt, &world, &vfs_p, method, &headers, body)
                 },
-            ),
+            )
+            .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
         )
         .with_state(state)
 }
@@ -2828,16 +2849,77 @@ fn handle_webdav_request(
             if world_rt.check_vfs_capability(world, &norm_path).is_err() {
                 return StatusCode::FORBIDDEN.into_response();
             }
+            let Some((total_size, _)) = world_rt.stat_effective_file(world, &norm_path) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            if m_str == "HEAD" {
+                let mut resp = Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_LENGTH, total_size.to_string())
+                    .header(header::ACCEPT_RANGES, "bytes")
+                    .body(Body::empty())
+                    .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                dav_headers(&mut resp, world);
+                return resp;
+            }
+            // RFC 9110 `Range: bytes=start-end` -> $O(\log N)$ sparse range read (`206 Partial Content`)!
+            if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+                && let Some(spec) = range_hdr.trim().strip_prefix("bytes=")
+                && let Some((s_str, e_str)) = spec.split_once('-')
+                && let Ok(r_start) = s_str.trim().parse::<u64>()
+            {
+                if r_start >= total_size {
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                        .body(Body::empty())
+                        .unwrap_or_else(|_| StatusCode::RANGE_NOT_SATISFIABLE.into_response());
+                }
+                let r_end = if e_str.trim().is_empty() {
+                    total_size - 1
+                } else {
+                    e_str
+                        .trim()
+                        .parse::<u64>()
+                        .unwrap_or(total_size - 1)
+                        .min(total_size - 1)
+                };
+                if r_end >= r_start {
+                    let req_len = (r_end - r_start + 1) as usize;
+                    return match world_rt.read_effective_range(world, &norm_path, r_start, req_len)
+                    {
+                        Ok(Some((slice, _))) => {
+                            let actual_end = r_start + slice.len().saturating_sub(1) as u64;
+                            let mut resp = Response::builder()
+                                .status(StatusCode::PARTIAL_CONTENT)
+                                .header(header::ACCEPT_RANGES, "bytes")
+                                .header(
+                                    header::CONTENT_RANGE,
+                                    format!("bytes {r_start}-{actual_end}/{total_size}"),
+                                )
+                                .header(header::CONTENT_LENGTH, slice.len().to_string())
+                                .body(Body::from(slice))
+                                .unwrap_or_else(|_| {
+                                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                                });
+                            dav_headers(&mut resp, world);
+                            resp
+                        }
+                        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+                        Err(_) => StatusCode::FORBIDDEN.into_response(),
+                    };
+                }
+            }
             match world_rt.read_vfs_bytes(world, &norm_path) {
                 Ok(Some(bytes)) => {
                     let etag = format!("\"{}\"", &blake3::hash(&bytes).to_hex()[..16]);
                     let len = bytes.len();
-                    let payload = if m_str == "HEAD" { Vec::new() } else { bytes };
                     let mut resp = Response::builder()
                         .status(StatusCode::OK)
+                        .header(header::ACCEPT_RANGES, "bytes")
                         .header(header::CONTENT_LENGTH, len.to_string())
                         .header(header::ETAG, etag)
-                        .body(Body::from(payload))
+                        .body(Body::from(bytes))
                         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
                     dav_headers(&mut resp, world);
                     resp
@@ -2876,7 +2958,10 @@ fn handle_webdav_request(
             match world_rt.delete_vfs_file(world, &norm_path) {
                 Ok(true) => StatusCode::NO_CONTENT.into_response(),
                 Ok(false) => {
-                    if world_rt.mount_registry().remove_explicit_dir(world, &norm_path) {
+                    if world_rt
+                        .mount_registry()
+                        .remove_explicit_dir(world, &norm_path)
+                    {
                         StatusCode::NO_CONTENT.into_response()
                     } else {
                         StatusCode::NOT_FOUND.into_response()
@@ -2889,7 +2974,9 @@ fn handle_webdav_request(
             if world_rt.check_vfs_capability(world, &norm_path).is_err() {
                 return StatusCode::FORBIDDEN.into_response();
             }
-            world_rt.mount_registry().add_explicit_dir(world, &norm_path);
+            world_rt
+                .mount_registry()
+                .add_explicit_dir(world, &norm_path);
             let mut resp = StatusCode::CREATED.into_response();
             dav_headers(&mut resp, world);
             resp

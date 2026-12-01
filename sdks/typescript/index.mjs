@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.30.0
+ * @openie/jouledb v0.31.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.30.0";
+export const VERSION = "0.31.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -108,7 +108,7 @@ export class JouleDBClient {
     return this._request("POST", "/api/v1/bench/v1_powerhouse", {});
   }
 
-  /** Fork an atomic WorldCommit workspace unifying VFS + OCI + SQL + FinancialLedger + OpLog. */
+  /** Fork an atomic WorldCommit workspace unifying VFS + Lore Binary CAS + OCI + SQL + FinancialLedger + Morphic + OpLog. */
   async forkWorld(name, options = {}) {
     return this._request("POST", "/api/v1/worlds/fork", {
       name,
@@ -116,6 +116,8 @@ export class JouleDBClient {
       oci_image: options.ociImage ?? null,
       energy_budget_uj: options.energyBudgetUj ?? null,
       guardrails_strict: options.guardrailsStrict ?? false,
+      scope: options.scope ?? null,
+      partition_id: options.partitionId ?? null,
     });
   }
 
@@ -375,6 +377,93 @@ export class JouleDBClient {
   /** Snake_case alias for verifyPpdReceipt. */
   async verify_ppd_receipt(coseSign1Hex, verifyingKeyHex) {
     return this.verifyPpdReceipt(coseSign1Hex, verifyingKeyHex);
+  }
+
+  /** Ingest a FastCDC / Fixed-chunk binary or zero-Hole sparse blob into WorldCommit CAS. */
+  async putWorldChunkedBlob(world, path, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/blobs`, {
+      path,
+      content_utf8: options.contentUtf8 ?? null,
+      content_base64: options.contentBase64 ?? null,
+      logical_size: options.logicalSize ?? null,
+      sparse_extents_base64: options.sparseExtentsBase64 ?? [],
+      strategy: options.strategy ?? "fastcdc",
+      fixed_chunk_bytes: options.fixedChunkBytes ?? null,
+      actor: options.actor ?? "ts-sdk",
+      unmergeable: options.unmergeable ?? null,
+    });
+  }
+
+  /** Execute an O(log N) sparse byte-range read without materializing untouched chunks or zero Holes. */
+  async readWorldBlobRange(world, path, offset = 0, len = 4096) {
+    const qs = `path=${encodeURIComponent(path)}&offset=${offset}&len=${len}`;
+    return this._request("GET", `/api/v1/worlds/${encodeURIComponent(world)}/blobs/range?${qs}`);
+  }
+
+  /** Acquire a causal SuccessorLock (LEP 2026-06-19 ChainLatest check) on an unmergeable binary asset. */
+  async lockWorldAsset(world, path, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/locks`, {
+      path,
+      actor: options.actor ?? "ts-sdk",
+      ttl_ms: options.ttlMs ?? null,
+    });
+  }
+
+  /** Release a causal SuccessorLock on a WorldCommit asset. */
+  async unlockWorldAsset(world, path, force = false) {
+    return this._request("DELETE", `/api/v1/worlds/${encodeURIComponent(world)}/locks`, {
+      path,
+      force,
+    });
+  }
+
+  /** Execute crash-safe two-phase GDPR / secret fragment OBLITERATE. */
+  async obliterateWorldAsset(world, selector, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/obliterate`, {
+      selector,
+      dry_run: options.dryRun ?? false,
+      force: options.force ?? false,
+    });
+  }
+
+  /** Configure a committed WorldLink, ephemeral WorldLayer, or view-independent sparse .lore/view projection. */
+  async setWorldView(world, rules = []) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/view`, { rules });
+  }
+
+  /** Add a committed cross-world WorldLink (auto_follow). */
+  async addWorldLink(world, mountPrefix, targetWorld, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/links`, {
+      mount_prefix: mountPrefix,
+      target_world: targetWorld,
+      source_prefix: options.sourcePrefix ?? "/",
+      pinned_commit_id: options.pinnedCommitId ?? null,
+      auto_follow: options.autoFollow ?? true,
+    });
+  }
+
+  /** Add an ephemeral machine-local WorldLayer (visible in reads/NFS/WebDAV/EXEC, excluded from COMMIT WORLD). */
+  async addWorldLayer(world, mountPrefix, sourceWorld, options = {}) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/layers`, {
+      mount_prefix: mountPrefix,
+      source_world: sourceWorld,
+      source_prefix: options.sourcePrefix ?? "/",
+      priority: options.priority ?? 10,
+    });
+  }
+
+  /** Execute an O(1) snapshot-isolated Copy-on-Read 16-byte multi-tenant Partition fork. */
+  async forkPartitionCopyOnRead(srcPartition, dstPartition, authorizedPartitions = []) {
+    return this._request("POST", "/api/v1/worlds/partitions/fork", {
+      src_partition: srcPartition,
+      dst_partition: dstPartition,
+      authorized_partitions: authorizedPartitions,
+    });
+  }
+
+  /** Ingest an EpicGames/lore-shaped revision/fragment/scope/view seam packet into WorldCommit. */
+  async ingestLoreSeam(world, packet) {
+    return this._request("POST", `/api/v1/worlds/${encodeURIComponent(world)}/lore/ingest`, packet);
   }
 }
 

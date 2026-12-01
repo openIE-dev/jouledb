@@ -46,14 +46,20 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"durable":true}`))
 		case "/api/v1/scholar/status":
 			_, _ = w.Write([]byte(`{"ok":true,"durable":true,"status":{"mitotic_splits_total":256}}`))
+		case "/api/v1/worlds/w1/blobs":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"strategy":"fastcdc_64k","hole_spans":1}}`))
+		case "/api/v1/worlds/w1/locks":
+			_, _ = w.Write([]byte(`{"ok":true,"lock":{"lock_id":"slock-000001","unmergeable":true}}`))
+		case "/api/v1/worlds/partitions/fork":
+			_, _ = w.Write([]byte(`{"ok":true,"partition_transfer":{"mode":"copy_on_read_snapshot_fork","payload_bytes_copied":0}}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.30.0" {
-		t.Fatalf("expected Version 0.30.0, got %s", Version)
+	if Version != "0.31.0" {
+		t.Fatalf("expected Version 0.31.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -86,6 +92,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	st, err := c.ScholarStatus(ctx)
 	if err != nil || st["durable"] != true {
 		t.Fatalf("status error: %v", err)
+	}
+	blob, err := c.PutWorldChunkedBlob(ctx, "w1", "/assets/hero.uasset", "UE5", "", 1048576, "fastcdc")
+	if err != nil || blob["ok"] != true {
+		t.Fatalf("put blob error: %v", err)
+	}
+	lk, err := c.LockWorldAsset(ctx, "w1", "/assets/hero.uasset", "alice")
+	if err != nil || lk["ok"] != true {
+		t.Fatalf("lock asset error: %v", err)
+	}
+	pf, err := c.ForkPartitionCopyOnRead(ctx, "tenant_a", "tenant_b")
+	if err != nil || pf["ok"] != true {
+		t.Fatalf("partition fork error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

@@ -1,7 +1,7 @@
 {
   "name": "jouledb",
-  "version": "0.30.0",
-  "description": "JouleDB v0.30.0 91-tool MCP server, durable Scholar × JouleDB JMS1 + COSE_Sign1 receipts, 5-sort WorldCommit sandboxes, & responsive 5-tab Studio MCP App (ui://jouledb/studio.html).",
+  "version": "0.31.0",
+  "description": "JouleDB v0.31.0 97-tool MCP server, Lore-class FastCDC + Sparse Hole binary CAS & causal SuccessorLocks, durable Scholar × JouleDB JMS1 + COSE_Sign1 receipts, 5-sort WorldCommit sandboxes, & responsive 5-tab Studio MCP App (ui://jouledb/studio.html).",
   "icon": "assets/logo.svg",
   "suggestedPrompts": [
     "Open JouleDB Studio and inspect the current database tables and energy telemetry",

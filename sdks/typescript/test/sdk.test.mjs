@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.30.0 client query, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.30.0");
+test("@openie/jouledb v0.31.0 client query, Lore binary CAS & successor locks, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.31.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -85,6 +85,14 @@ test("@openie/jouledb v0.30.0 client query, world snapshots, durable scholar JMS
         reported_j: 0.00028,
         est_j: 7.2e-10,
       }));
+    } else if (req.url === "/api/v1/worlds/w1/blobs") {
+      res.end(JSON.stringify({ ok: true, receipt: { strategy: "fastcdc_64k", hole_spans: 1, tree_depth: 1 } }));
+    } else if (req.url.startsWith("/api/v1/worlds/w1/blobs/range?")) {
+      res.end(JSON.stringify({ ok: true, byte_len: 16, logical_size: 1048576, utf8: "UE5_ASSET_HEADER" }));
+    } else if (req.url === "/api/v1/worlds/w1/locks") {
+      res.end(JSON.stringify({ ok: true, lock: { lock_id: "slock-000001", scope_name: "default", unmergeable: true } }));
+    } else if (req.url === "/api/v1/worlds/partitions/fork") {
+      res.end(JSON.stringify({ ok: true, partition_transfer: { mode: "copy_on_read_snapshot_fork", payload_bytes_copied: 0 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -145,6 +153,14 @@ test("@openie/jouledb v0.30.0 client query, world snapshots, durable scholar JMS
     assert.equal(vp.provenance_label, "Signed Provenance · Self-Checked");
     const vpSnake = await db.verify_ppd_receipt("d284", "aa".repeat(32));
     assert.equal(vpSnake.jc_receipt, "scholar-jouledb-ppd/1");
+    const cb = await db.putWorldChunkedBlob("w1", "/assets/hero.uasset", { contentUtf8: "UE5_ASSET_HEADER", logicalSize: 1048576 });
+    assert.equal(cb.receipt.strategy, "fastcdc_64k");
+    const rr = await db.readWorldBlobRange("w1", "/assets/hero.uasset", 0, 16);
+    assert.equal(rr.logical_size, 1048576);
+    const lk = await db.lockWorldAsset("w1", "/assets/hero.uasset");
+    assert.equal(lk.lock.unmergeable, true);
+    const pf = await db.forkPartitionCopyOnRead("tenant_a", "tenant_b");
+    assert.equal(pf.partition_transfer.payload_bytes_copied, 0);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

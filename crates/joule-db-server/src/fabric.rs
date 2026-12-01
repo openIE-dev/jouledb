@@ -1445,9 +1445,7 @@ static RECEIPTS_IN_FLIGHT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(unix)]
 extern "C" fn drain_receipts_on_exit() {
     RECEIPTS_SHUTTING_DOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-    let _guard = RECEIPTS_IN_FLIGHT
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
+    let _guard = RECEIPTS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
 }
 
 fn register_receipts_atexit_once() {
@@ -1477,9 +1475,7 @@ fn submit_measured_receipt(values: Vec<f64>, algorithm: AlgorithmType) {
             .name("joule-receipts".into())
             .spawn(move || {
                 for (v, a) in rx {
-                    let guard = RECEIPTS_IN_FLIGHT
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner());
+                    let guard = RECEIPTS_IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
                     if RECEIPTS_SHUTTING_DOWN.load(std::sync::atomic::Ordering::Acquire) {
                         drop(guard);
                         break;

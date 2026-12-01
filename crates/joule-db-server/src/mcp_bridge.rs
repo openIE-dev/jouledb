@@ -823,6 +823,12 @@ impl DatabaseToolHandler {
             "scholar.verify_receipt" => self.handle_scholar_verify_receipt(&request),
             "scholar.ingest_tv_seam" => self.handle_scholar_ingest_tv_seam(&request),
             "scholar.checkpoint_status" => self.handle_scholar_checkpoint_status(&request),
+            "world.put_chunked_blob" => self.handle_world_put_chunked_blob(&request),
+            "world.lock_asset" => self.handle_world_lock_asset(&request),
+            "world.obliterate" => self.handle_world_obliterate(&request),
+            "world.compose_tree" => self.handle_world_compose_tree(&request),
+            "world.partition_fork" => self.handle_world_partition_fork(&request),
+            "world.ingest_lore_seam" => self.handle_world_ingest_lore_seam(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2382,6 +2388,349 @@ impl DatabaseToolHandler {
             sql.push_str(&format!(" KEY '{}'", vk.replace('\'', "''")));
         }
         self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_put_chunked_blob(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let mode = request
+            .arguments
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("put");
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: path");
+        };
+        if mode.eq_ignore_ascii_case("read_range") {
+            let offset = request
+                .arguments
+                .get("offset")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let length = request
+                .arguments
+                .get("length")
+                .or_else(|| request.arguments.get("len"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(4096);
+            return self.query_sql(
+                &request.id,
+                format!(
+                    "WORLD READ RANGE '{}' IN '{}' OFFSET {} LENGTH {}",
+                    path.replace('\'', "''"),
+                    world.replace('\'', "''"),
+                    offset,
+                    length
+                ),
+            );
+        }
+        let mut sql = format!(
+            "WORLD PUT BLOB '{}' IN '{}'",
+            path.replace('\'', "''"),
+            world.replace('\'', "''")
+        );
+        if let Some(b64) = request
+            .arguments
+            .get("content_base64")
+            .and_then(|v| v.as_str())
+        {
+            sql.push_str(&format!(" BASE64 '{}'", b64.replace('\'', "''")));
+        } else if let Some(txt) = request
+            .arguments
+            .get("content")
+            .or_else(|| request.arguments.get("content_utf8"))
+            .and_then(|v| v.as_str())
+        {
+            sql.push_str(&format!(" CONTENT '{}'", txt.replace('\'', "''")));
+        }
+        if let Some(lsz) = request
+            .arguments
+            .get("logical_size")
+            .and_then(|v| v.as_u64())
+        {
+            sql.push_str(&format!(" LOGICAL_SIZE {lsz}"));
+        }
+        if let Some(st) = request.arguments.get("strategy").and_then(|v| v.as_str()) {
+            sql.push_str(&format!(" CHUNKING '{}'", st.replace('\'', "''")));
+        }
+        if request
+            .arguments
+            .get("unmergeable")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            sql.push_str(" UNMERGEABLE");
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_lock_asset(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let action = request
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("acquire");
+        if action.eq_ignore_ascii_case("list") {
+            return self.query_sql(&request.id, "SHOW WORLD LOCKS".to_string());
+        }
+        if action.eq_ignore_ascii_case("create_scope") {
+            let Some(sc) = request.arguments.get("scope").and_then(|v| v.as_str()) else {
+                return Self::missing(&request.id, "missing required parameter: scope");
+            };
+            return self.query_sql(
+                &request.id,
+                format!("WORLD CREATE SCOPE '{}'", sc.replace('\'', "''")),
+            );
+        }
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: path");
+        };
+        if action.eq_ignore_ascii_case("release") || action.eq_ignore_ascii_case("unlock") {
+            let mut sql = format!(
+                "WORLD UNLOCK '{}' IN '{}'",
+                path.replace('\'', "''"),
+                world.replace('\'', "''")
+            );
+            if request
+                .arguments
+                .get("force")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                sql.push_str(" FORCE");
+            }
+            return self.query_sql(&request.id, sql);
+        }
+        let actor = request
+            .arguments
+            .get("actor")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mcp-agent");
+        let mut sql = format!(
+            "WORLD LOCK '{}' IN '{}' ACTOR '{}'",
+            path.replace('\'', "''"),
+            world.replace('\'', "''"),
+            actor.replace('\'', "''")
+        );
+        if let Some(ttl) = request.arguments.get("ttl_ms").and_then(|v| v.as_u64()) {
+            sql.push_str(&format!(" TTL_MS {ttl}"));
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_obliterate(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(selector) = request
+            .arguments
+            .get("selector")
+            .or_else(|| request.arguments.get("path"))
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: selector");
+        };
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let mut sql = format!(
+            "WORLD OBLITERATE '{}' IN '{}'",
+            selector.replace('\'', "''"),
+            world.replace('\'', "''")
+        );
+        if request
+            .arguments
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            sql.push_str(" DRY RUN");
+        }
+        if request
+            .arguments
+            .get("force")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            sql.push_str(" FORCE");
+        }
+        self.query_sql(&request.id, sql)
+    }
+
+    fn handle_world_compose_tree(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let kind = request
+            .arguments
+            .get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("link");
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        match kind.to_ascii_lowercase().as_str() {
+            "view" => {
+                let rules_str =
+                    if let Some(arr) = request.arguments.get("rules").and_then(|v| v.as_array()) {
+                        arr.iter()
+                            .filter_map(|x| x.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    } else {
+                        request
+                            .arguments
+                            .get("rules")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
+                self.query_sql(
+                    &request.id,
+                    format!(
+                        "WORLD VIEW IN '{}' RULES '{}'",
+                        world.replace('\'', "''"),
+                        rules_str.replace('\'', "''")
+                    ),
+                )
+            }
+            "layer" => {
+                let Some(mount) = request
+                    .arguments
+                    .get("mount_prefix")
+                    .and_then(|v| v.as_str())
+                else {
+                    return Self::missing(&request.id, "missing required parameter: mount_prefix");
+                };
+                let Some(src_w) = request
+                    .arguments
+                    .get("source_world")
+                    .and_then(|v| v.as_str())
+                else {
+                    return Self::missing(&request.id, "missing required parameter: source_world");
+                };
+                let src_p = request
+                    .arguments
+                    .get("source_prefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/");
+                self.query_sql(
+                    &request.id,
+                    format!(
+                        "WORLD LAYER '{}' IN '{}' FROM '{}' SOURCE '{}'",
+                        mount.replace('\'', "''"),
+                        world.replace('\'', "''"),
+                        src_w.replace('\'', "''"),
+                        src_p.replace('\'', "''")
+                    ),
+                )
+            }
+            _ => {
+                let Some(mount) = request
+                    .arguments
+                    .get("mount_prefix")
+                    .and_then(|v| v.as_str())
+                else {
+                    return Self::missing(&request.id, "missing required parameter: mount_prefix");
+                };
+                let Some(tgt_w) = request
+                    .arguments
+                    .get("target_world")
+                    .and_then(|v| v.as_str())
+                else {
+                    return Self::missing(&request.id, "missing required parameter: target_world");
+                };
+                let src_p = request
+                    .arguments
+                    .get("source_prefix")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("/");
+                self.query_sql(
+                    &request.id,
+                    format!(
+                        "WORLD LINK '{}' IN '{}' TO '{}' SOURCE '{}'",
+                        mount.replace('\'', "''"),
+                        world.replace('\'', "''"),
+                        tgt_w.replace('\'', "''"),
+                        src_p.replace('\'', "''")
+                    ),
+                )
+            }
+        }
+    }
+
+    fn handle_world_partition_fork(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        if let Some(pf) = request
+            .arguments
+            .get("checkpoint_packfile")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            return self.query_sql(
+                &request.id,
+                format!("WORLD CHECKPOINT FRAGMENTS '{}'", pf.replace('\'', "''")),
+            );
+        }
+        let Some(src_p) = request
+            .arguments
+            .get("src_partition")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: src_partition");
+        };
+        let Some(dst_p) = request
+            .arguments
+            .get("dst_partition")
+            .and_then(|v| v.as_str())
+        else {
+            return Self::missing(&request.id, "missing required parameter: dst_partition");
+        };
+        self.query_sql(
+            &request.id,
+            format!(
+                "WORLD PARTITION FORK '{}' TO '{}'",
+                src_p.replace('\'', "''"),
+                dst_p.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_ingest_lore_seam(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        if request
+            .arguments
+            .get("prefetch")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return self.query_sql(
+                &request.id,
+                format!("WORLD PREFETCH IN '{}'", world.replace('\'', "''")),
+            );
+        }
+        let packet_val = request
+            .arguments
+            .get("packet")
+            .cloned()
+            .unwrap_or_else(|| serde_json::to_value(&request.arguments).unwrap_or_default());
+        self.query_sql(
+            &request.id,
+            format!(
+                "WORLD IMPORT LORE '{}' IN '{}'",
+                packet_val.to_string().replace('\'', "''"),
+                world.replace('\'', "''")
+            ),
+        )
     }
 
     fn handle_vector_search(&self, request: &ToolCallRequest) -> ToolCallResponse {

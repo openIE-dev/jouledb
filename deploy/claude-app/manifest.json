@@ -2,9 +2,9 @@
   "manifest_version": "0.3",
   "name": "jouledb",
   "display_name": "JouleDB Studio & Energy-Metered SQL",
-  "version": "0.30.0",
-  "description": "Local energy-metered SQL, Copy-on-Write database branching, 5-sort WorldCommit sandboxes, durable Scholar × JouleDB JMS1 + COSE_Sign1 Price-Per-Distinction receipts, and responsive 5-tab MCP App Studio (ui://jouledb/studio.html) powered by JouleDB.",
-  "long_description": "Connects Claude Desktop and Claude Cowork directly to a local JouleDB v0.30.0 instance over stdio MCP (91 SOTA tools), including the built-in multi-device JouleDB Studio MCP App (sortable SQL workbench, inline SVG distributions, O(1) Copy-on-Write database branch sandboxes, 5-sort WorldCommit & durable Scholar × JouleDB JMS1/OpenIE TV/COSE_Sign1 distinction inspector, and segregated hardware/analytical joule telemetry).",
+  "version": "0.31.0",
+  "description": "Local energy-metered SQL, Copy-on-Write database branching, Lore-class FastCDC binary CAS & causal SuccessorLocks, 5-sort WorldCommit sandboxes, durable Scholar × JouleDB JMS1 + COSE_Sign1 Price-Per-Distinction receipts, and responsive 5-tab MCP App Studio (ui://jouledb/studio.html) powered by JouleDB.",
+  "long_description": "Connects Claude Desktop and Claude Cowork directly to a local JouleDB v0.31.0 instance over stdio MCP (97 SOTA tools), including the built-in multi-device JouleDB Studio MCP App (sortable SQL workbench, inline SVG distributions, O(1) Copy-on-Write database branch sandboxes, Lore-class FastCDC + Sparse Hole binary CAS & causal SuccessorLocks, 5-sort WorldCommit & durable Scholar × JouleDB JMS1/OpenIE TV/COSE_Sign1 distinction inspector, and segregated hardware/analytical joule telemetry).",
   "author": {
     "name": "Open Interface Engineering, Inc.",
     "email": "contact@openie.dev",

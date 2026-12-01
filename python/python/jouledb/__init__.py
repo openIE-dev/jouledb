@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.30.0"
+__version__ = "0.31.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1148,6 +1148,100 @@ class Connection:
                 "verifying_key_hex": verifying_key_hex,
             },
         )
+
+    def world_put_chunked_blob(
+        self,
+        world: str,
+        path: str,
+        content_base64: Optional[str] = None,
+        content_utf8: Optional[str] = None,
+        logical_size: Optional[int] = None,
+        sparse_extents_base64: Optional[List[Any]] = None,
+        strategy: str = "fastcdc",
+        actor: str = "python-sdk",
+        unmergeable: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        """Ingest a FastCDC / Fixed-chunk binary or zero-Hole sparse blob into WorldCommit CAS."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/blobs",
+            {
+                "path": path,
+                "content_base64": content_base64,
+                "content_utf8": content_utf8,
+                "logical_size": logical_size,
+                "sparse_extents_base64": sparse_extents_base64 or [],
+                "strategy": strategy,
+                "actor": actor,
+                "unmergeable": unmergeable,
+            },
+        )
+
+    def world_read_range(
+        self,
+        world: str,
+        path: str,
+        offset: int = 0,
+        length: int = 4096,
+    ) -> Dict[str, Any]:
+        """Execute an O(log N) sparse byte-range read without materializing untouched chunks or zero Holes."""
+        import urllib.parse
+
+        qs = urllib.parse.urlencode({"path": path, "offset": offset, "len": length})
+        return self._json_request("GET", f"/api/v1/worlds/{world}/blobs/range?{qs}")
+
+    def world_lock_asset(
+        self,
+        world: str,
+        path: str,
+        actor: str = "python-sdk",
+        ttl_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Acquire a causal SuccessorLock (LEP 2026-06-19 ChainLatest check) on an unmergeable binary asset."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/locks",
+            {"path": path, "actor": actor, "ttl_ms": ttl_ms},
+        )
+
+    def world_obliterate(
+        self,
+        world: str,
+        selector: str,
+        dry_run: bool = False,
+        force: bool = False,
+    ) -> Dict[str, Any]:
+        """Execute crash-safe two-phase GDPR / secret fragment OBLITERATE."""
+        return self._json_request(
+            "POST",
+            f"/api/v1/worlds/{world}/obliterate",
+            {"selector": selector, "dry_run": dry_run, "force": force},
+        )
+
+    def world_partition_fork(
+        self,
+        src_partition: str,
+        dst_partition: str,
+        authorized_partitions: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Execute an O(1) snapshot-isolated Copy-on-Read 16-byte Partition fork (solving Lore §26.1)."""
+        return self._json_request(
+            "POST",
+            "/api/v1/worlds/partitions/fork",
+            {
+                "src_partition": src_partition,
+                "dst_partition": dst_partition,
+                "authorized_partitions": authorized_partitions or [],
+            },
+        )
+
+    def world_ingest_lore_seam(
+        self,
+        world: str,
+        packet: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Ingest an EpicGames/lore-shaped revision/fragment/scope/view seam packet into WorldCommit."""
+        return self._json_request("POST", f"/api/v1/worlds/{world}/lore/ingest", packet)
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

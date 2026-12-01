@@ -1,0 +1,55 @@
+{
+  "benchmark": "jouledb_v031_lore_universal_software_bench",
+  "version": "0.31.0",
+  "timestamp_utc": "2026-12-01T09:28:41Z",
+  "host": {
+    "node": "framework-128gb-0000",
+    "arch": "x86_64",
+    "os": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "energy_backend": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "binary_delta_16mib_uasset": {
+    "asset_bytes": 16777216,
+    "unaligned_mid_insert_bytes": 514,
+    "jouledb_fastcdc_wall_ms": 25.82,
+    "jouledb_fastcdc_reported_j": 3.387414,
+    "jouledb_new_chunks_stored": 2,
+    "jouledb_dedup_chunks_reused": 192,
+    "jouledb_chunk_reuse_pct": 98.97,
+    "jouledb_delta_stored_bytes": 114391,
+    "git_commit_wall_ms": 377.94,
+    "git_commit_reported_j": 50.666295,
+    "git_delta_object_bytes": 16782610,
+    "storage_reduction_vs_git_x": 146.71,
+    "speedup_vs_git_x": 14.64,
+    "energy_ratio_git_over_jouledb_x": 14.96
+  },
+  "sparse_1gib_vm_disk_webdav_206": {
+    "logical_size_bytes": 1073741824,
+    "physical_cas_stored_bytes": 297,
+    "logical_to_physical_ratio_x": 3615292.3,
+    "ingest_wall_ms": 0.987,
+    "range_reads_count": 500,
+    "range_read_bytes": 4096,
+    "p50_ms": 0.0822,
+    "p95_ms": 0.1218,
+    "total_wall_ms": 48.046,
+    "total_reported_j": 6.3794,
+    "mj_per_4k_sparse_read": 12.7588
+  },
+  "causal_locks_partitions_obliterate_packfile": {
+    "successor_lock_roundtrips": 200,
+    "lock_unlock_p50_ms": 0.1994,
+    "lock_unlock_p95_ms": 0.3082,
+    "lock_200_reported_j": 5.749199,
+    "stale_sibling_causal_rejected_http": 409,
+    "isolated_experiment_scope_http": 200,
+    "copy_on_read_partition_fork_ms": 0.1744,
+    "copy_on_read_payload_bytes_copied": 0,
+    "two_phase_obliterate_ms": 0.1409,
+    "jlfp_packfile_bytes": 16944530,
+    "jlfp_checkpoint_ms": 18.689,
+    "jlfp_cold_reload_ms": 22.2
+  }
+}

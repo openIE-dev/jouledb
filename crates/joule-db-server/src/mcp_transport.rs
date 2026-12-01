@@ -1389,6 +1389,30 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
             "scholar.checkpoint_status",
             "Atomically checkpoint (JMS1 + BLAKE3) or inspect mitotic sub-basin, accessibility, and 5th-sort WorldCommit status of the Scholar × JouleDB Morphic store (sys_morphic_status)",
         ),
+        (
+            "world.put_chunked_blob",
+            "Ingest FastCDC (32/64/256 KiB) or canonical Fixed-chunk binary & zero-Hole sparse blobs into WorldCommit CAS or read sparse O(log N) byte ranges (sys_world_fragments)",
+        ),
+        (
+            "world.lock_asset",
+            "Acquire, release, or list causal SuccessorLocks and named LockScopes (ChainLatest linear lineage per LEP 2026-06-19) on unmergeable binary assets (sys_world_locks)",
+        ),
+        (
+            "world.obliterate",
+            "Execute crash-safe two-phase GDPR / leaked-secret fragment OBLITERATE (Present -> PayloadObliterating -> PayloadObliterated) with active-world impact analysis",
+        ),
+        (
+            "world.compose_tree",
+            "Configure committed cross-world WorldLinks (auto_follow), ephemeral machine-local WorldLayers, or view-independent sparse .lore/view glob projections (sys_world_links, sys_world_layers)",
+        ),
+        (
+            "world.partition_fork",
+            "Execute O(1) snapshot-isolated Copy-on-Read 16-byte multi-tenant Partition forks (knows-the-hash safe) or JLFP\\x01 fragment packfile checkpoints",
+        ),
+        (
+            "world.ingest_lore_seam",
+            "Ingest EpicGames/lore-shaped revision/fragment/scope/view seam packets into a WorldCommit branch or replay recorded access-trace prefetches",
+        ),
     ] {
         tools.push(plain_tool(
             name,

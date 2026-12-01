@@ -2,7 +2,7 @@
 
 Un-siloing the digital world requires **maintaining exact semantic meaning while ditching arbitrary rigid structure**.
 
-Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.30.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
+Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.31.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
 
 ---
 
@@ -56,7 +56,7 @@ The same underlying continuum morphs instantaneously into **8 visual lenses** wi
 
 ---
 
-## 5. `Scholar × JouleDB` Mitotic Attractor Basins, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.30.0`)
+## 5. `Scholar × JouleDB` Mitotic Attractor Basins, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.31.0`)
 
 `MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`) and `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms routed across locally deformable mitotic attractor basins (`256` coarse roots splitting locally into `4,096` fine sub-basins on `MITOSIS_THRESHOLD = 48`):
 

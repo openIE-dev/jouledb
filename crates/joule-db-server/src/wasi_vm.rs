@@ -205,7 +205,10 @@ struct OpenVfsFile {
 
 enum VmTrap {
     ProcExit(i32),
-    SnapshotYield { tag: Option<String>, resume_code: i32 },
+    SnapshotYield {
+        tag: Option<String>,
+        resume_code: i32,
+    },
     FuelExhausted(u64),
     Runtime(String),
 }
@@ -558,7 +561,11 @@ impl<'a> WasiVm<'a> {
     }
 
     fn ensure_vfs_loaded(&mut self, norm_path: &str) -> Result<(), i32> {
-        if self.world_rt.check_vfs_capability(self.world, norm_path).is_err() {
+        if self
+            .world_rt
+            .check_vfs_capability(self.world, norm_path)
+            .is_err()
+        {
             return Err(WASI_ERRNO_ACCES);
         }
         if !self.vfs_overlay.contains_key(norm_path) {
@@ -567,8 +574,7 @@ impl<'a> WasiVm<'a> {
                     self.pre_hashes
                         .entry(norm_path.to_string())
                         .or_insert_with(|| blake3::hash(&bytes));
-                    self.vfs_overlay
-                        .insert(norm_path.to_string(), Some(bytes));
+                    self.vfs_overlay.insert(norm_path.to_string(), Some(bytes));
                 }
                 Ok(None) => {
                     self.vfs_overlay.insert(norm_path.to_string(), None);
@@ -582,7 +588,12 @@ impl<'a> WasiVm<'a> {
     fn exec_host(&mut self, call: HostSyscall, args: &[Val]) -> Result<Option<Val>, VmTrap> {
         match call {
             HostSyscall::ProcExit => {
-                let code = args.first().copied().unwrap_or(Val::I32(0)).as_i32().unwrap_or(1);
+                let code = args
+                    .first()
+                    .copied()
+                    .unwrap_or(Val::I32(0))
+                    .as_i32()
+                    .unwrap_or(1);
                 Err(VmTrap::ProcExit(code))
             }
             HostSyscall::FdPrestatGet => {
@@ -663,8 +674,7 @@ impl<'a> WasiVm<'a> {
                     return Ok(Some(Val::I32(WASI_ERRNO_NOENT)));
                 }
                 if !exists || trunc {
-                    self.vfs_overlay
-                        .insert(norm_path.clone(), Some(Vec::new()));
+                    self.vfs_overlay.insert(norm_path.clone(), Some(Vec::new()));
                     self.mutated_paths.insert(norm_path.clone(), true);
                 }
                 let fd = self.next_fd;
@@ -810,8 +820,7 @@ impl<'a> WasiVm<'a> {
                 let offset = args[1].as_i64().map_err(VmTrap::Runtime)?;
                 let whence = args[2].as_i32().map_err(VmTrap::Runtime)?;
                 let newoff_ptr = args[3].as_i32().map_err(VmTrap::Runtime)? as u32;
-                let Some((vpath, cur_pos)) =
-                    self.fds.get(&fd).map(|f| (f.vpath.clone(), f.cursor))
+                let Some((vpath, cur_pos)) = self.fds.get(&fd).map(|f| (f.vpath.clone(), f.cursor))
                 else {
                     return Ok(Some(Val::I32(WASI_ERRNO_BADF)));
                 };
@@ -894,7 +903,8 @@ impl<'a> WasiVm<'a> {
             HostSyscall::ClockTimeGet => {
                 let time_p = args[2].as_i32().map_err(VmTrap::Runtime)? as u32;
                 // Deterministic logical clock proportional to executed fuel (`1_000 ns` per instruction)
-                let logical_ns = 1_700_000_000_000_000_000u64.saturating_add(self.fuel_used * 1_000);
+                let logical_ns =
+                    1_700_000_000_000_000_000u64.saturating_add(self.fuel_used * 1_000);
                 self.write_u64_mem(time_p, logical_ns)?;
                 Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
             }
@@ -927,7 +937,11 @@ impl<'a> WasiVm<'a> {
                 let Ok(sql_str) = std::str::from_utf8(sql_bytes).map(str::to_string) else {
                     return Ok(Some(Val::I32(WASI_ERRNO_INVAL)));
                 };
-                if self.world_rt.check_sql_capability(self.world, &sql_str).is_err() {
+                if self
+                    .world_rt
+                    .check_sql_capability(self.world, &sql_str)
+                    .is_err()
+                {
                     return Ok(Some(Val::I32(WASI_ERRNO_ACCES)));
                 }
                 let Some(exec) = self.executor else {
@@ -1067,10 +1081,13 @@ impl<'a> WasiVm<'a> {
                 };
                 let payload_val = serde_json::from_str::<serde_json::Value>(&payload_raw)
                     .unwrap_or(serde_json::Value::String(payload_raw));
-                match self
-                    .world_rt
-                    .stage_outbox(self.world, &idem, "wasm-outbox", &uri, payload_val)
-                {
+                match self.world_rt.stage_outbox(
+                    self.world,
+                    &idem,
+                    "wasm-outbox",
+                    &uri,
+                    payload_val,
+                ) {
                     Ok(_) => {
                         self.host_outbox_ops += 1;
                         Ok(Some(Val::I32(WASI_ERRNO_SUCCESS)))
@@ -1133,16 +1150,21 @@ impl<'a> WasiVm<'a> {
         }
     }
 
-    fn call_func(&mut self, func_idx: usize, args: Vec<Val>, depth: usize) -> Result<Vec<Val>, VmTrap> {
+    fn call_func(
+        &mut self,
+        func_idx: usize,
+        args: Vec<Val>,
+        depth: usize,
+    ) -> Result<Vec<Val>, VmTrap> {
         if depth > 512 {
-            return Err(VmTrap::Runtime("Wasm call stack depth limit exceeded".into()));
+            return Err(VmTrap::Runtime(
+                "Wasm call stack depth limit exceeded".into(),
+            ));
         }
-        let fdef = self
-            .module
-            .funcs
-            .get(func_idx)
-            .cloned()
-            .ok_or_else(|| VmTrap::Runtime(format!("function index {func_idx} out of bounds")))?;
+        let fdef =
+            self.module.funcs.get(func_idx).cloned().ok_or_else(|| {
+                VmTrap::Runtime(format!("function index {func_idx} out of bounds"))
+            })?;
         match fdef {
             FuncDef::Host { type_idx, call } => {
                 if args.len() != self.module.types[type_idx].params.len() {
@@ -1255,8 +1277,7 @@ impl<'a> WasiVm<'a> {
                             }
                         }
                         0x0C | 0x0D => {
-                            let label_depth =
-                                cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize;
+                            let label_depth = cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize;
                             let do_br = if op == 0x0D {
                                 pop_val(&mut stack)?.as_i32().map_err(VmTrap::Runtime)? != 0
                             } else {
@@ -1264,7 +1285,9 @@ impl<'a> WasiVm<'a> {
                             };
                             if do_br {
                                 if label_depth >= blocks.len() {
-                                    return Err(VmTrap::Runtime("branch depth out of bounds".into()));
+                                    return Err(VmTrap::Runtime(
+                                        "branch depth out of bounds".into(),
+                                    ));
                                 }
                                 let target_idx = blocks.len() - 1 - label_depth;
                                 let target = blocks[target_idx];
@@ -1291,9 +1314,7 @@ impl<'a> WasiVm<'a> {
                             let cnt = cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize;
                             let mut targets = Vec::with_capacity(cnt + 1);
                             for _ in 0..=cnt {
-                                targets.push(
-                                    cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize,
-                                );
+                                targets.push(cur.read_leb_u32().map_err(VmTrap::Runtime)? as usize);
                             }
                             let idx = pop_val(&mut stack)?.as_i32().map_err(VmTrap::Runtime)? as u32
                                 as usize;
@@ -1350,17 +1371,18 @@ impl<'a> WasiVm<'a> {
                             let _tbl = cur.read_u8().map_err(VmTrap::Runtime)?;
                             let elem_idx =
                                 pop_val(&mut stack)?.as_i32().map_err(VmTrap::Runtime)? as usize;
-                            let callee = self
-                                .table
-                                .get(elem_idx)
-                                .and_then(|x| *x)
-                                .ok_or_else(|| VmTrap::Runtime("call_indirect uninitialized".into()))?;
+                            let callee =
+                                self.table.get(elem_idx).and_then(|x| *x).ok_or_else(|| {
+                                    VmTrap::Runtime("call_indirect uninitialized".into())
+                                })?;
                             let actual_t = match &self.module.funcs[callee] {
                                 FuncDef::Host { type_idx, .. } => *type_idx,
                                 FuncDef::Local(l) => l.type_idx,
                             };
-                            if self.module.types[actual_t].params != self.module.types[expected_t].params
-                                || self.module.types[actual_t].results != self.module.types[expected_t].results
+                            if self.module.types[actual_t].params
+                                != self.module.types[expected_t].params
+                                || self.module.types[actual_t].results
+                                    != self.module.types[expected_t].results
                             {
                                 return Err(VmTrap::Runtime(
                                     "call_indirect signature mismatch".into(),
@@ -1720,48 +1742,46 @@ impl<'a> WasiVm<'a> {
                             };
                             stack.push(Val::I64(v));
                         }
-                        0x99..=0xA6 => {
-                            match op {
-                                0x99 => {
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    stack.push(Val::F64(a.abs()));
-                                }
-                                0x9A => {
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    stack.push(Val::F64(-a));
-                                }
-                                0x9F => {
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    stack.push(Val::F64(a.sqrt()));
-                                }
-                                0xA0..=0xA3 => {
-                                    let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    let r = match op {
-                                        0xA0 => a + b,
-                                        0xA1 => a - b,
-                                        0xA2 => a * b,
-                                        _ => a / b,
-                                    };
-                                    stack.push(Val::F64(r));
-                                }
-                                0xA4 => {
-                                    let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    stack.push(Val::F64(a.min(b)));
-                                }
-                                0xA5 => {
-                                    let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
-                                    stack.push(Val::F64(a.max(b)));
-                                }
-                                _ => {
-                                    return Err(VmTrap::Runtime(format!(
-                                        "unsupported f64 opcode 0x{op:02x}"
-                                    )));
-                                }
+                        0x99..=0xA6 => match op {
+                            0x99 => {
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                stack.push(Val::F64(a.abs()));
                             }
-                        }
+                            0x9A => {
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                stack.push(Val::F64(-a));
+                            }
+                            0x9F => {
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                stack.push(Val::F64(a.sqrt()));
+                            }
+                            0xA0..=0xA3 => {
+                                let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                let r = match op {
+                                    0xA0 => a + b,
+                                    0xA1 => a - b,
+                                    0xA2 => a * b,
+                                    _ => a / b,
+                                };
+                                stack.push(Val::F64(r));
+                            }
+                            0xA4 => {
+                                let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                stack.push(Val::F64(a.min(b)));
+                            }
+                            0xA5 => {
+                                let b = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                let a = pop_val(&mut stack)?.as_f64().map_err(VmTrap::Runtime)?;
+                                stack.push(Val::F64(a.max(b)));
+                            }
+                            _ => {
+                                return Err(VmTrap::Runtime(format!(
+                                    "unsupported f64 opcode 0x{op:02x}"
+                                )));
+                            }
+                        },
                         0xA7 => {
                             let a = pop_val(&mut stack)?.as_i64().map_err(VmTrap::Runtime)?;
                             stack.push(Val::I32(a as i32));
@@ -1885,7 +1905,9 @@ fn compile_or_get_wasm_module(
                 for _ in 0..cnt {
                     let form = sc.read_u8().map_err(parse_err)?;
                     if form != 0x60 {
-                        return Err(parse_err(format!("expected functype 0x60, got 0x{form:02x}")));
+                        return Err(parse_err(format!(
+                            "expected functype 0x60, got 0x{form:02x}"
+                        )));
                     }
                     let np = sc.read_leb_u32().map_err(parse_err)? as usize;
                     let mut params = Vec::with_capacity(np);
@@ -1909,8 +1931,8 @@ fn compile_or_get_wasm_module(
                     match kind {
                         0x00 => {
                             let tidx = sc.read_leb_u32().map_err(parse_err)? as usize;
-                            let call = resolve_host_import(&mod_name, &field_name)
-                                .map_err(parse_err)?;
+                            let call =
+                                resolve_host_import(&mod_name, &field_name).map_err(parse_err)?;
                             funcs.push(FuncDef::Host {
                                 type_idx: tidx,
                                 call,
@@ -1918,8 +1940,8 @@ fn compile_or_get_wasm_module(
                         }
                         0x02 => {
                             let flags = sc.read_u8().map_err(parse_err)?;
-                            init_pages =
-                                (sc.read_leb_u32().map_err(parse_err)? as usize).min(MAX_WASM_PAGES);
+                            init_pages = (sc.read_leb_u32().map_err(parse_err)? as usize)
+                                .min(MAX_WASM_PAGES);
                             if (flags & 1) != 0 {
                                 max_pages = (sc.read_leb_u32().map_err(parse_err)? as usize)
                                     .min(MAX_WASM_PAGES);
@@ -1944,8 +1966,7 @@ fn compile_or_get_wasm_module(
                 for _ in 0..cnt {
                     let _elem_type = sc.read_u8().map_err(parse_err)?;
                     let flags = sc.read_u8().map_err(parse_err)?;
-                    let init_n =
-                        (sc.read_leb_u32().map_err(parse_err)? as usize).min(65_536);
+                    let init_n = (sc.read_leb_u32().map_err(parse_err)? as usize).min(65_536);
                     if (flags & 1) != 0 {
                         let _max_n = sc.read_leb_u32().map_err(parse_err)?;
                     }
@@ -2182,55 +2203,53 @@ pub fn execute_wasi_module_with_snapshot_opts(
     };
 
     let max_pages = module.max_pages;
-    let (memory, globals, resumed_from_snapshot, resume_code_in) =
-        if let Some(ref resume_id) = snap_opts.resume_snapshot_id {
-            let snap = world_rt.get_wasm_snapshot(resume_id).ok_or_else(|| {
-                QueryErrorResponse::execution_error(&format!(
-                    "Wasm snapshot '{resume_id}' not found"
-                ))
-            })?;
-            if snap.module_blake3 != module_blake3_hex {
-                return Err(QueryErrorResponse::execution_error(&format!(
-                    "snapshot '{resume_id}' module BLAKE3 mismatch ({} != {})",
-                    snap.module_blake3, module_blake3_hex
-                )));
+    let (memory, globals, resumed_from_snapshot, resume_code_in) = if let Some(ref resume_id) =
+        snap_opts.resume_snapshot_id
+    {
+        let snap = world_rt.get_wasm_snapshot(resume_id).ok_or_else(|| {
+            QueryErrorResponse::execution_error(&format!("Wasm snapshot '{resume_id}' not found"))
+        })?;
+        if snap.module_blake3 != module_blake3_hex {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "snapshot '{resume_id}' module BLAKE3 mismatch ({} != {})",
+                snap.module_blake3, module_blake3_hex
+            )));
+        }
+        let pages = (snap.memory_pages as usize)
+            .max(module.init_pages)
+            .min(max_pages);
+        let mut mem = vec![0u8; pages * WASM_PAGE_BYTES];
+        for (&chunk_idx, chunk_bytes) in &snap.chunks_4k {
+            let start_off = (chunk_idx as usize) * crate::world_commit::WASM_SNAPSHOT_CHUNK_BYTES;
+            let end_off = start_off.saturating_add(chunk_bytes.len());
+            if end_off <= mem.len() {
+                mem[start_off..end_off].copy_from_slice(chunk_bytes);
             }
-            let pages = (snap.memory_pages as usize)
-                .max(module.init_pages)
-                .min(max_pages);
-            let mut mem = vec![0u8; pages * WASM_PAGE_BYTES];
-            for (&chunk_idx, chunk_bytes) in &snap.chunks_4k {
-                let start_off =
-                    (chunk_idx as usize) * crate::world_commit::WASM_SNAPSHOT_CHUNK_BYTES;
-                let end_off = start_off.saturating_add(chunk_bytes.len());
-                if end_off <= mem.len() {
-                    mem[start_off..end_off].copy_from_slice(chunk_bytes);
+        }
+        let mut globs = module.init_globals.clone();
+        for (gi, &(gk, gv)) in snap.globals_encoded.iter().enumerate() {
+            if gi < globs.len() {
+                globs[gi] = Val::decode_global(gk, gv);
+            }
+        }
+        (mem, globs, true, snap.resume_code)
+    } else {
+        let mut mem = vec![0u8; module.init_pages * WASM_PAGE_BYTES];
+        for (off, dbytes) in &module.data_segments {
+            let end = off
+                .checked_add(dbytes.len())
+                .ok_or_else(|| parse_err("data segment overflow".into()))?;
+            if end > mem.len() {
+                let need_pages = end.div_ceil(WASM_PAGE_BYTES);
+                if need_pages > max_pages {
+                    return Err(parse_err("data segment exceeds linear memory max".into()));
                 }
+                mem.resize(need_pages * WASM_PAGE_BYTES, 0);
             }
-            let mut globs = module.init_globals.clone();
-            for (gi, &(gk, gv)) in snap.globals_encoded.iter().enumerate() {
-                if gi < globs.len() {
-                    globs[gi] = Val::decode_global(gk, gv);
-                }
-            }
-            (mem, globs, true, snap.resume_code)
-        } else {
-            let mut mem = vec![0u8; module.init_pages * WASM_PAGE_BYTES];
-            for (off, dbytes) in &module.data_segments {
-                let end = off
-                    .checked_add(dbytes.len())
-                    .ok_or_else(|| parse_err("data segment overflow".into()))?;
-                if end > mem.len() {
-                    let need_pages = end.div_ceil(WASM_PAGE_BYTES);
-                    if need_pages > max_pages {
-                        return Err(parse_err("data segment exceeds linear memory max".into()));
-                    }
-                    mem.resize(need_pages * WASM_PAGE_BYTES, 0);
-                }
-                mem[*off..end].copy_from_slice(dbytes);
-            }
-            (mem, module.init_globals.clone(), false, 0)
-        };
+            mem[*off..end].copy_from_slice(dbytes);
+        }
+        (mem, module.init_globals.clone(), false, 0)
+    };
 
     let mut table = vec![None; module.init_table_len];
     for (off, fidxs) in &module.elem_segments {

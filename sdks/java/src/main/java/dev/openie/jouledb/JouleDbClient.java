@@ -2,16 +2,18 @@ package dev.openie.jouledb;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.30.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.31.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.30.0";
+    public static final String VERSION = "0.31.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -95,6 +97,37 @@ public final class JouleDbClient {
 
     public String scholarStatusRawJson() throws IOException, InterruptedException {
         return getJson("/api/v1/scholar/status");
+    }
+
+    public String putWorldChunkedBlobRawJson(String world, String path, String contentBase64, long logicalSize, String strategy) throws IOException, InterruptedException {
+        String st = (strategy == null || strategy.isEmpty()) ? "fastcdc" : strategy;
+        String w = URLEncoder.encode(world, StandardCharsets.UTF_8);
+        return postJson("/api/v1/worlds/" + w + "/blobs",
+                "{\"path\":\"" + escapeJson(path) + "\",\"content_base64\":\"" + escapeJson(contentBase64) + "\",\"logical_size\":" + logicalSize + ",\"strategy\":\"" + escapeJson(st) + "\"}");
+    }
+
+    public String readWorldBlobRangeRawJson(String world, String path, long offset, int len) throws IOException, InterruptedException {
+        String w = URLEncoder.encode(world, StandardCharsets.UTF_8);
+        String p = URLEncoder.encode(path, StandardCharsets.UTF_8);
+        return getJson("/api/v1/worlds/" + w + "/blobs/range?path=" + p + "&offset=" + offset + "&len=" + len);
+    }
+
+    public String lockWorldAssetRawJson(String world, String path, String actor) throws IOException, InterruptedException {
+        String w = URLEncoder.encode(world, StandardCharsets.UTF_8);
+        String a = (actor == null || actor.isEmpty()) ? "java-sdk" : actor;
+        return postJson("/api/v1/worlds/" + w + "/locks",
+                "{\"path\":\"" + escapeJson(path) + "\",\"actor\":\"" + escapeJson(a) + "\"}");
+    }
+
+    public String obliterateWorldAssetRawJson(String world, String selector, boolean dryRun, boolean force) throws IOException, InterruptedException {
+        String w = URLEncoder.encode(world, StandardCharsets.UTF_8);
+        return postJson("/api/v1/worlds/" + w + "/obliterate",
+                "{\"selector\":\"" + escapeJson(selector) + "\",\"dry_run\":" + dryRun + ",\"force\":" + force + "}");
+    }
+
+    public String forkPartitionCopyOnReadRawJson(String srcPartition, String dstPartition) throws IOException, InterruptedException {
+        return postJson("/api/v1/worlds/partitions/fork",
+                "{\"src_partition\":\"" + escapeJson(srcPartition) + "\",\"dst_partition\":\"" + escapeJson(dstPartition) + "\"}");
     }
 
     private static String escapeJson(String s) {

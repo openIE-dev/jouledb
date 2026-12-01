@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.30.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.31.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.30.0"
+#define JOULEDB_SDK_VERSION "0.31.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -210,6 +210,39 @@ static inline int jouledb_scholar_checkpoint_local(
     size_t out_cap
 ) {
     return jouledb_http_post_local(port, "/api/v1/scholar/checkpoint", "{}", out_buf, out_cap);
+}
+
+/* Acquires a causal SuccessorLock (LEP 2026-06-19) on an unmergeable binary asset in `world` on 127.0.0.1:`port`. */
+static inline int jouledb_world_lock_asset_local(
+    unsigned short port,
+    const char *world,
+    const char *asset_path,
+    const char *actor,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!world || !asset_path) return -1;
+    char route[256];
+    char body[1024];
+    int rn = snprintf(route, sizeof(route), "/api/v1/worlds/%s/locks", world);
+    int bn = snprintf(body, sizeof(body), "{\"path\":\"%s\",\"actor\":\"%s\"}", asset_path, actor ? actor : "c99-sdk");
+    if (rn <= 0 || (size_t)rn >= sizeof(route) || bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, route, body, out_buf, out_cap);
+}
+
+/* Executes an O(1) snapshot-isolated Copy-on-Read 16-byte multi-tenant Partition fork on 127.0.0.1:`port`. */
+static inline int jouledb_world_partition_fork_local(
+    unsigned short port,
+    const char *src_partition,
+    const char *dst_partition,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!src_partition || !dst_partition) return -1;
+    char body[512];
+    int bn = snprintf(body, sizeof(body), "{\"src_partition\":\"%s\",\"dst_partition\":\"%s\"}", src_partition, dst_partition);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/worlds/partitions/fork", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

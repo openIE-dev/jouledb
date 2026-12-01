@@ -35,11 +35,12 @@ use crate::sql_branch_sandbox::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
+use base64::Engine as _;
 use joule_db_branch::{
     agentfs::{JouleAgentFs, normalize_vfs_path},
     capsule::CapsuleEngine,
@@ -166,6 +167,7 @@ struct WorldDescriptor {
     pub head_commit_id: String,
     pub fork_commit_id: String,
     pub fork_vfs_files: Arc<BTreeMap<String, Vec<u8>>>,
+    pub fork_lore_manifests: Arc<BTreeMap<String, crate::lore_world::FragmentedFileManifest>>,
     pub fork_ledger_accounts: HashSet<String>,
     pub fork_ledger_transfer_len: usize,
     pub mounted_oci_image: Option<String>,
@@ -471,6 +473,8 @@ pub struct WorldRuntime {
     wasm_snapshot_order: RwLock<Vec<String>>,
     world_tournaments: RwLock<Vec<WorldTournamentReceipt>>,
     mount_registry: Arc<crate::world_mount::WorldMountRegistry>,
+    lore_engine: Arc<crate::lore_world::LoreWorldEngine>,
+    world_file_lineage: RwLock<HashMap<(String, String), HashSet<String>>>,
 }
 
 impl Default for WorldRuntime {
@@ -536,6 +540,7 @@ impl WorldRuntime {
                 head_commit_id: genesis_id.clone(),
                 fork_commit_id: genesis_id.clone(),
                 fork_vfs_files: Arc::new(BTreeMap::new()),
+                fork_lore_manifests: Arc::new(BTreeMap::new()),
                 fork_ledger_accounts: HashSet::new(),
                 fork_ledger_transfer_len: 0,
                 mounted_oci_image: None,
@@ -563,6 +568,8 @@ impl WorldRuntime {
             wasm_snapshot_order: RwLock::new(Vec::new()),
             world_tournaments: RwLock::new(Vec::new()),
             mount_registry: Arc::new(crate::world_mount::WorldMountRegistry::new()),
+            lore_engine: Arc::new(crate::lore_world::LoreWorldEngine::new()),
+            world_file_lineage: RwLock::new(HashMap::new()),
         }
     }
 
@@ -1666,6 +1673,314 @@ impl WorldRuntime {
         &self.mount_registry
     }
 
+    pub fn lore(&self) -> &Arc<crate::lore_world::LoreWorldEngine> {
+        &self.lore_engine
+    }
+
+    fn current_file_blake3(&self, world: &str, norm_path: &str) -> Option<String> {
+        if let Some(mf) = self.lore_engine.stat_manifest(world, norm_path) {
+            return Some(mf.root_address.blake3_hex);
+        }
+        if let Ok(Some(bytes)) = self.agentfs.read_file(world, norm_path) {
+            return Some(blake3::hash(&bytes).to_hex().to_string());
+        }
+        None
+    }
+
+    fn record_world_file_lineage(&self, world: &str, norm_path: &str, blake3_hex: &str) {
+        if let Ok(mut map) = self.world_file_lineage.write() {
+            map.entry((world.to_string(), norm_path.to_string()))
+                .or_default()
+                .insert(blake3_hex.to_string());
+        }
+    }
+
+    /// Acquire a causal `SuccessorLock` (`LEP 2026-06-19`) on `path` inside `world`'s `LockScope`.
+    pub fn acquire_world_lock(
+        &self,
+        world: &str,
+        path: &str,
+        actor: &str,
+        ttl_ms: Option<u64>,
+    ) -> Result<crate::lore_world::SuccessorLockLease, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        let cur_b3 = self.current_file_blake3(world, &norm);
+        let mut lineage = self
+            .world_file_lineage
+            .read()
+            .ok()
+            .and_then(|m| m.get(&(world.to_string(), norm.clone())).cloned())
+            .unwrap_or_default();
+        if let Some(ref b3) = cur_b3 {
+            lineage.insert(b3.clone());
+        }
+        self.lore_engine.acquire_successor_lock(
+            world,
+            &norm,
+            actor,
+            ttl_ms,
+            cur_b3.as_deref(),
+            &lineage,
+        )
+    }
+
+    pub fn release_world_lock(
+        &self,
+        world: &str,
+        path: &str,
+        force: bool,
+    ) -> Result<bool, QueryErrorResponse> {
+        if !self.has_world(world) && !force {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        self.lore_engine.release_successor_lock(world, &norm, force)
+    }
+
+    /// Ingest a binary or sparse blob via `LoreWorldEngine` (`FastCDC` / `Fixed` + zero-`Hole` runs).
+    pub fn put_chunked_blob(
+        &self,
+        world: &str,
+        path: &str,
+        data: &[u8],
+        strategy: crate::lore_world::ChunkStrategy,
+        actor: &str,
+        explicit_unmergeable: Option<bool>,
+    ) -> Result<crate::lore_world::PutChunkedBlobReceipt, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        let _ = self.agentfs.delete_file(world, &norm);
+        let receipt = self.lore_engine.put_blob_in_world(
+            world,
+            &norm,
+            data,
+            strategy,
+            actor,
+            explicit_unmergeable,
+        )?;
+        self.record_world_file_lineage(world, &norm, &receipt.root_address.blake3_hex);
+        Ok(receipt)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn put_sparse_blob(
+        &self,
+        world: &str,
+        path: &str,
+        logical_size: u64,
+        extents: &[crate::lore_world::SparseDataExtent<'_>],
+        strategy: crate::lore_world::ChunkStrategy,
+        actor: &str,
+        explicit_unmergeable: Option<bool>,
+    ) -> Result<crate::lore_world::PutChunkedBlobReceipt, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        let _ = self.agentfs.delete_file(world, &norm);
+        let receipt = self.lore_engine.put_sparse_extents_in_world(
+            world,
+            &norm,
+            logical_size,
+            extents,
+            strategy,
+            actor,
+            explicit_unmergeable,
+        )?;
+        self.record_world_file_lineage(world, &norm, &receipt.root_address.blake3_hex);
+        Ok(receipt)
+    }
+
+    /// Stat an effective file across ephemeral `WorldLayer`s -> local `LoreWorldEngine` / `JouleAgentFs` -> committed `WorldLink`s!
+    pub fn stat_effective_file(&self, world: &str, norm_path: &str) -> Option<(u64, u64)> {
+        self.stat_effective_file_depth(world, norm_path, 0)
+    }
+
+    fn stat_effective_file_depth(
+        &self,
+        world: &str,
+        norm_path: &str,
+        depth: usize,
+    ) -> Option<(u64, u64)> {
+        if depth >= crate::lore_world::MAX_COMPOSITION_DEPTH {
+            return None;
+        }
+        for layer in self.lore_engine.layers_for_world(world) {
+            if let Some(mapped) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                &layer.mount_prefix,
+                &layer.source_prefix,
+                norm_path,
+            ) && let Some(st) =
+                self.stat_effective_file_depth(&layer.source_world, &mapped, depth + 1)
+            {
+                return Some(st);
+            }
+        }
+        if let Some(mf) = self.lore_engine.stat_manifest(world, norm_path) {
+            return Some((mf.logical_size, mf.modified_at_ms));
+        }
+        if let Ok(Some(st)) = self.agentfs.stat_file(world, norm_path) {
+            return Some((st.size_bytes as u64, st.modified_at_ms));
+        }
+        let mut links = self.lore_engine.links_for_world(world);
+        links.sort_by(|a, b| b.mount_prefix.len().cmp(&a.mount_prefix.len()));
+        for link in links {
+            if let Some(mapped) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                &link.mount_prefix,
+                &link.source_prefix,
+                norm_path,
+            ) && let Some(st) =
+                self.stat_effective_file_depth(&link.target_world, &mapped, depth + 1)
+            {
+                return Some(st);
+            }
+        }
+        None
+    }
+
+    /// $O(\log N)$ sparse byte-range read across `WorldLayer` -> `LoreWorldEngine` -> `JouleAgentFs` -> `WorldLink`!
+    pub fn read_effective_range(
+        &self,
+        world: &str,
+        path: &str,
+        offset: u64,
+        len: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, QueryErrorResponse> {
+        if !self.has_world(world) {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "world '{world}' not found"
+            )));
+        }
+        let norm = self.check_vfs_capability(world, path)?;
+        self.read_effective_range_depth(world, &norm, offset, len, 0)
+    }
+
+    fn read_effective_range_depth(
+        &self,
+        world: &str,
+        norm_path: &str,
+        offset: u64,
+        len: usize,
+        depth: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, QueryErrorResponse> {
+        if depth >= crate::lore_world::MAX_COMPOSITION_DEPTH {
+            return Ok(None);
+        }
+        for layer in self.lore_engine.layers_for_world(world) {
+            if let Some(mapped) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                &layer.mount_prefix,
+                &layer.source_prefix,
+                norm_path,
+            ) && let Some(hit) = self.read_effective_range_depth(
+                &layer.source_world,
+                &mapped,
+                offset,
+                len,
+                depth + 1,
+            )? {
+                return Ok(Some(hit));
+            }
+        }
+        if let Some(hit) = self
+            .lore_engine
+            .read_manifest_range(world, norm_path, offset, len)?
+        {
+            return Ok(Some(hit));
+        }
+        if let Some(bytes) = self
+            .agentfs
+            .read_file(world, norm_path)
+            .map_err(|e| sqlstate_err("53200", e.to_string()))?
+        {
+            let total = bytes.len() as u64;
+            let start = (offset as usize).min(bytes.len());
+            let end = start.saturating_add(len).min(bytes.len());
+            return Ok(Some((bytes[start..end].to_vec(), total)));
+        }
+        let mut links = self.lore_engine.links_for_world(world);
+        links.sort_by(|a, b| b.mount_prefix.len().cmp(&a.mount_prefix.len()));
+        for link in links {
+            if let Some(mapped) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                &link.mount_prefix,
+                &link.source_prefix,
+                norm_path,
+            ) && let Some(hit) = self.read_effective_range_depth(
+                &link.target_world,
+                &mapped,
+                offset,
+                len,
+                depth + 1,
+            )? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Collect effective file paths visible in `world` (including `WorldLayer`s and `WorldLink`s),
+    /// optionally filtered by `world`'s inbound sparse `.lore/view` rules.
+    pub fn list_effective_paths(&self, world: &str, apply_view: bool) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_effective_paths_depth(world, &mut out, 0);
+        if apply_view {
+            out.retain(|p| self.lore_engine.is_path_in_view(world, p));
+        }
+        out
+    }
+
+    fn collect_effective_paths_depth(&self, world: &str, out: &mut BTreeSet<String>, depth: usize) {
+        if depth >= crate::lore_world::MAX_COMPOSITION_DEPTH {
+            return;
+        }
+        if let Ok(files) = self.agentfs.list_files(world, "/") {
+            for f in files {
+                out.insert(f.path);
+            }
+        }
+        for mf in self.lore_engine.list_manifests_for_world(world) {
+            out.insert(mf.path);
+        }
+        for link in self.lore_engine.links_for_world(world) {
+            let mut sub = BTreeSet::new();
+            self.collect_effective_paths_depth(&link.target_world, &mut sub, depth + 1);
+            for sp in sub {
+                if let Some(rel) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                    &link.source_prefix,
+                    &link.mount_prefix,
+                    &sp,
+                ) {
+                    out.insert(rel);
+                }
+            }
+        }
+        for layer in self.lore_engine.layers_for_world(world) {
+            let mut sub = BTreeSet::new();
+            self.collect_effective_paths_depth(&layer.source_world, &mut sub, depth + 1);
+            for sp in sub {
+                if let Some(rel) = crate::lore_world::LoreWorldEngine::remap_prefix_path(
+                    &layer.source_prefix,
+                    &layer.mount_prefix,
+                    &sp,
+                ) {
+                    out.insert(rel);
+                }
+            }
+        }
+    }
+
     pub fn capability_policy(&self, world: &str) -> Option<WorldCapabilityPolicy> {
         self.capabilities
             .read()
@@ -1836,6 +2151,30 @@ impl WorldRuntime {
         energy_budget_uj: Option<u64>,
         guardrails_strict: bool,
     ) -> Result<WorldCommitRecord, QueryErrorResponse> {
+        self.fork_world_with_lore(
+            main_executor,
+            name,
+            parent,
+            oci_image,
+            energy_budget_uj,
+            guardrails_strict,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fork_world_with_lore(
+        &self,
+        main_executor: &SimpleQueryExecutor,
+        name: &str,
+        parent: &str,
+        oci_image: Option<String>,
+        energy_budget_uj: Option<u64>,
+        guardrails_strict: bool,
+        scope_override: Option<&str>,
+        partition_override: Option<&str>,
+    ) -> Result<WorldCommitRecord, QueryErrorResponse> {
         let clean = name.trim();
         if clean.is_empty() || clean.eq_ignore_ascii_case("main") {
             return Err(QueryErrorResponse::syntax_error(
@@ -1856,7 +2195,8 @@ impl WorldRuntime {
             ));
         }
 
-        // 1. Fork VFS workspace in `JouleAgentFs` (if an OCI image is specified and present in CAS, layer from its rootfs; else from `parent`)
+        // 1. Fork VFS workspace in `JouleAgentFs` + inherit `LoreWorldEngine` fragmented CAS manifests,
+        //    `LockScope`, `Partition` (with optional Copy-on-Read fork), `WorldLink`s & `WorldView`s!
         let vfs_parent = if let Some(ref img_ref) = oci_image
             && let Some(img) = self.capsules.get_image(img_ref)
         {
@@ -1874,6 +2214,34 @@ impl WorldRuntime {
                 )
                 .map_err(|e| sqlstate_err("42710", e.to_string()))?;
         }
+        self.lore_engine
+            .on_fork_world(parent, clean, scope_override, partition_override)?;
+        let fork_lore_manifests: Arc<BTreeMap<String, crate::lore_world::FragmentedFileManifest>> =
+            Arc::new(
+                self.lore_engine
+                    .list_manifests_for_world(&vfs_parent)
+                    .into_iter()
+                    .map(|m| (m.path.clone(), m))
+                    .collect(),
+            );
+        // Inherit per-file BLAKE3 causal lineage from `parent` so `SuccessorLock` knows `clean`'s ancestry!
+        if let Ok(mut lin_map) = self.world_file_lineage.write() {
+            let inherited_lin: Vec<((String, String), HashSet<String>)> = lin_map
+                .iter()
+                .filter_map(|((w, p), set)| {
+                    (w == parent).then(|| ((clean.to_string(), p.clone()), set.clone()))
+                })
+                .collect();
+            for (k, set) in inherited_lin {
+                lin_map.insert(k, set);
+            }
+            for (p, mf) in fork_lore_manifests.iter() {
+                lin_map
+                    .entry((clean.to_string(), p.clone()))
+                    .or_default()
+                    .insert(mf.root_address.blake3_hex.clone());
+            }
+        }
 
         // Capture O(1) `Arc`-shared VFS snapshot keyed by `(vfs_parent, vfs_root)` for exact 3-way merge
         let vfs_root = self.compute_vfs_root(&vfs_parent)?;
@@ -1889,6 +2257,14 @@ impl WorldRuntime {
             }
             built
         };
+        if let Ok(mut lin_map) = self.world_file_lineage.write() {
+            for (p, bytes) in fork_vfs_files.iter() {
+                lin_map
+                    .entry((clean.to_string(), p.clone()))
+                    .or_default()
+                    .insert(blake3::hash(bytes).to_hex().to_string());
+            }
+        }
 
         // 2. Fork isolated CoW SQL branch in `SqlBranchSandboxManager` (`O(1)` generation-cached `Arc` share!)
         let branch_mgr = main_executor.branch_sandboxes_handle();
@@ -1997,6 +2373,7 @@ impl WorldRuntime {
                     head_commit_id: commit_id.clone(),
                     fork_commit_id: parent_commit.commit_id,
                     fork_vfs_files,
+                    fork_lore_manifests,
                     fork_ledger_accounts,
                     fork_ledger_transfer_len: child_tx_watermark,
                     mounted_oci_image: oci_image,
@@ -2025,6 +2402,9 @@ impl WorldRuntime {
             )));
         }
         let norm = self.check_vfs_capability(world, path)?;
+        self.lore_engine
+            .enforce_write_lock_guard(world, &norm, actor)?;
+        let _ = self.lore_engine.delete_manifest(world, &norm);
         let (op, scrubbed) = self
             .space
             .apply_continuous_edit(
@@ -2037,6 +2417,11 @@ impl WorldRuntime {
                 prompt_intent,
             )
             .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        self.record_world_file_lineage(
+            world,
+            &norm,
+            &blake3::hash(content.as_bytes()).to_hex().to_string(),
+        );
         if let Ok(mut wmap) = self.worlds.write()
             && let Some(desc) = wmap.get_mut(world)
         {
@@ -2058,6 +2443,12 @@ impl WorldRuntime {
             )));
         }
         let norm = self.check_vfs_capability(world, path)?;
+        if let Some((sz, _)) = self.stat_effective_file(world, &norm) {
+            let cap = usize::try_from(sz).unwrap_or(usize::MAX);
+            if let Some((bytes, _)) = self.read_effective_range_depth(world, &norm, 0, cap, 0)? {
+                return Ok(Some(bytes));
+            }
+        }
         self.agentfs
             .read_file(world, &norm)
             .map_err(|e| sqlstate_err("53200", e.to_string()))
@@ -2076,13 +2467,31 @@ impl WorldRuntime {
             )));
         }
         let norm = self.check_vfs_capability(world, path)?;
+        self.lore_engine
+            .enforce_write_lock_guard(world, &norm, actor)?;
+        // Automatically route large (>= 64 KiB) or binary-extension assets into `LoreWorldEngine` FastCDC CAS!
+        if data.len() >= crate::lore_world::FASTCDC_AVG_BYTES
+            || crate::lore_world::is_default_unmergeable_path(&norm)
+        {
+            let _ = self.put_chunked_blob(
+                world,
+                &norm,
+                data,
+                crate::lore_world::ChunkStrategy::FastCdc,
+                actor,
+                None,
+            )?;
+            return Ok(norm);
+        }
         if let Ok(utf8_text) = std::str::from_utf8(data) {
             let (written_norm, _, _) = self.write_vfs_file(world, &norm, utf8_text, actor, None)?;
             return Ok(written_norm);
         }
+        let _ = self.lore_engine.delete_manifest(world, &norm);
         self.agentfs
             .write_file(world, &norm, data)
             .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        self.record_world_file_lineage(world, &norm, &blake3::hash(data).to_hex().to_string());
         Ok(norm)
     }
 
@@ -2091,16 +2500,7 @@ impl WorldRuntime {
         world: &str,
         path: &str,
     ) -> Result<Option<String>, QueryErrorResponse> {
-        if !self.has_world(world) {
-            return Err(QueryErrorResponse::execution_error(&format!(
-                "world '{world}' not found"
-            )));
-        }
-        let norm = self.check_vfs_capability(world, path)?;
-        let maybe = self
-            .agentfs
-            .read_file(world, &norm)
-            .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        let maybe = self.read_vfs_bytes(world, path)?;
         Ok(maybe.map(|b| String::from_utf8_lossy(&b).to_string()))
     }
 
@@ -2111,9 +2511,14 @@ impl WorldRuntime {
             )));
         }
         let norm = self.check_vfs_capability(world, path)?;
-        self.agentfs
+        self.lore_engine
+            .enforce_write_lock_guard(world, &norm, "delete")?;
+        let del_lore = self.lore_engine.delete_manifest(world, &norm);
+        let del_vfs = self
+            .agentfs
             .delete_file(world, &norm)
-            .map_err(|e| sqlstate_err("53200", e.to_string()))
+            .map_err(|e| sqlstate_err("53200", e.to_string()))?;
+        Ok(del_lore || del_vfs)
     }
 
     /// Stage a transactional external side effect in `sys_world_outbox`.
@@ -2284,12 +2689,30 @@ impl WorldRuntime {
         if let Ok(mut wmap) = self.worlds.write()
             && let Some(d) = wmap.get_mut(world)
         {
-            d.head_commit_id = commit_id;
+            d.head_commit_id = commit_id.clone();
         }
+
+        // Advance causal `ChainLatest` in `world`'s `LockScope` for any locked or unmergeable assets (`LEP 2026-06-19`)!
+        let mut commit_digests = BTreeMap::new();
+        for mf in self.lore_engine.list_manifests_for_world(world) {
+            commit_digests.insert(mf.path, mf.root_address.blake3_hex);
+        }
+        if let Ok(stats) = self.agentfs.list_files(world, "/") {
+            for st in stats {
+                if !commit_digests.contains_key(&st.path)
+                    && let Ok(Some(bytes)) = self.agentfs.read_file(world, &st.path)
+                {
+                    commit_digests.insert(st.path, blake3::hash(&bytes).to_hex().to_string());
+                }
+            }
+        }
+        self.lore_engine
+            .record_commit_chain_advances(world, &commit_id, actor, &commit_digests);
+
         Ok(rec)
     }
 
-    /// Compute a unified multi-sorted 3-way diff (`VFS` + `SQL` + `Ledger` + `Outbox` + `Conflicts`).
+    /// Compute a unified multi-sorted 3-way diff (`VFS` + `LoreCAS` + `SQL` + `Ledger` + `Outbox` + `Conflicts`).
     pub fn diff_world(
         &self,
         main_executor: &SimpleQueryExecutor,
@@ -2330,6 +2753,46 @@ impl WorldRuntime {
             }
             if t != b && t != s {
                 vfs_conflicts.push(p.clone());
+            }
+        }
+
+        // O(1) root-address diff across chunked/sparse `LoreWorldEngine` manifests (view-independent per ADR-00021)
+        let cur_lore: BTreeMap<String, crate::lore_world::FragmentedFileManifest> = self
+            .lore_engine
+            .list_manifests_for_world(world)
+            .into_iter()
+            .map(|m| (m.path.clone(), m))
+            .collect();
+        let par_lore: BTreeMap<String, crate::lore_world::FragmentedFileManifest> = self
+            .lore_engine
+            .list_manifests_for_world(&parent)
+            .into_iter()
+            .map(|m| (m.path.clone(), m))
+            .collect();
+        let mut lore_paths: BTreeSet<String> = desc.fork_lore_manifests.keys().cloned().collect();
+        lore_paths.extend(cur_lore.keys().cloned());
+        for p in lore_paths {
+            let b_sig = desc
+                .fork_lore_manifests
+                .get(&p)
+                .map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            let s_sig = cur_lore
+                .get(&p)
+                .map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            let t_sig = par_lore
+                .get(&p)
+                .map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            if b_sig == s_sig {
+                continue;
+            }
+            match (b_sig, s_sig) {
+                (None, Some(_)) => vfs_added.push(p.clone()),
+                (Some(_), Some(_)) => vfs_modified.push(p.clone()),
+                (Some(_), None) => vfs_deleted.push(p.clone()),
+                (None, None) => {}
+            }
+            if t_sig != b_sig && t_sig != s_sig {
+                vfs_conflicts.push(p);
             }
         }
 
@@ -2477,6 +2940,89 @@ impl WorldRuntime {
             }
         }
 
+        // ── Pre-Check 2b: O(1) 3-Way Plan for Fragmented `LoreWorldEngine` Manifests & `SuccessorLock` Guards ──
+        let src_lore: BTreeMap<String, crate::lore_world::FragmentedFileManifest> = self
+            .lore_engine
+            .list_manifests_for_world(source_world)
+            .into_iter()
+            .map(|m| (m.path.clone(), m))
+            .collect();
+        let tgt_lore: BTreeMap<String, crate::lore_world::FragmentedFileManifest> = self
+            .lore_engine
+            .list_manifests_for_world(&target_world)
+            .into_iter()
+            .map(|m| (m.path.clone(), m))
+            .collect();
+        let mut lore_paths: BTreeSet<String> = desc.fork_lore_manifests.keys().cloned().collect();
+        lore_paths.extend(src_lore.keys().cloned());
+
+        enum PlannedLoreOp {
+            Upsert(String, crate::lore_world::FragmentedFileManifest),
+            Delete(String),
+            BinaryConflict {
+                path: String,
+                base_b3: String,
+                src_b3: String,
+                tgt_b3: String,
+            },
+        }
+        let mut lore_plan = Vec::new();
+        for path in lore_paths {
+            let b_mf = desc.fork_lore_manifests.get(&path);
+            let s_mf = src_lore.get(&path);
+            let t_mf = tgt_lore.get(&path);
+            let b_sig = b_mf.map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            let s_sig = s_mf.map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            let t_sig = t_mf.map(|m| (&m.root_address.blake3_hex, m.logical_size));
+            if b_sig == s_sig || s_sig == t_sig {
+                continue;
+            }
+            // Enforce causal `SuccessorLock` on `target_world`'s scope before clobbering!
+            let active_scope = self.lore_engine.world_scope(&target_world);
+            for lock in self.lore_engine.list_locks() {
+                if lock.scope_name == active_scope
+                    && lock.path == path
+                    && lock.holder_world != source_world
+                    && lock.holder_world != target_world
+                {
+                    return Err(sqlstate_err(
+                        "40001",
+                        format!(
+                            "MERGE WORLD blocked on '{path}': held by active SuccessorLock '{}' on world '{}'",
+                            lock.lock_id, lock.holder_world
+                        ),
+                    ));
+                }
+            }
+            if t_sig == b_sig {
+                match s_mf {
+                    Some(mf) => lore_plan.push(PlannedLoreOp::Upsert(path, mf.clone())),
+                    None => lore_plan.push(PlannedLoreOp::Delete(path)),
+                }
+            } else {
+                if !allow_conflicts {
+                    return Err(sqlstate_err(
+                        "40001",
+                        format!(
+                            "WorldCommit strict binary/unmergeable conflict between '{source_world}' and '{target_world}' on '{path}'"
+                        ),
+                    ));
+                }
+                lore_plan.push(PlannedLoreOp::BinaryConflict {
+                    path,
+                    base_b3: b_mf
+                        .map(|m| m.root_address.blake3_hex.clone())
+                        .unwrap_or_default(),
+                    src_b3: s_mf
+                        .map(|m| m.root_address.blake3_hex.clone())
+                        .unwrap_or_default(),
+                    tgt_b3: t_mf
+                        .map(|m| m.root_address.blake3_hex.clone())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+
         // ── Sort 1: Execute Cell-Granular `(pk, column)` 3-Way SQL Merge ──
         let sql_report = main_executor
             .branch_sandboxes_handle()
@@ -2545,6 +3091,73 @@ impl WorldRuntime {
                             vfs_first_class_conflicts += 1;
                         }
                     }
+                }
+            }
+        }
+
+        // ── Sort 3b: Apply `LoreWorldEngine` O(1) Fragmented Manifest Plan (Zero Byte Copy!) ──
+        let src_part = self.lore_engine.world_partition(source_world);
+        let tgt_part = self.lore_engine.world_partition(&target_world);
+        for lop in lore_plan {
+            match lop {
+                PlannedLoreOp::Upsert(path, mut mf) => {
+                    if src_part != tgt_part {
+                        let auth = [src_part.clone(), tgt_part.clone()];
+                        let _ = self.lore_engine.copy_fragment_across_partitions(
+                            &src_part,
+                            &tgt_part,
+                            &auth,
+                            &mf.root_address,
+                        )?;
+                        mf.partition_id = tgt_part.clone();
+                    }
+                    let _ = self.agentfs.delete_file(&target_world, &path);
+                    self.record_world_file_lineage(
+                        &target_world,
+                        &path,
+                        &mf.root_address.blake3_hex,
+                    );
+                    self.lore_engine.upsert_manifest_direct(&target_world, mf);
+                    vfs_files_merged += 1;
+                }
+                PlannedLoreOp::Delete(path) => {
+                    let _ = self.lore_engine.delete_manifest(&target_world, &path);
+                    vfs_files_merged += 1;
+                }
+                PlannedLoreOp::BinaryConflict {
+                    path,
+                    base_b3,
+                    src_b3,
+                    tgt_b3,
+                } => {
+                    let cid = format!(
+                        "bin-conflict-{}",
+                        &blake3_hex_parts(&[
+                            target_world.as_bytes(),
+                            source_world.as_bytes(),
+                            path.as_bytes(),
+                        ])[..12]
+                    );
+                    if let Ok(mut dmap) = self.data_conflicts.write() {
+                        dmap.insert(
+                            cid.clone(),
+                            RecordedDataConflict {
+                                conflict_id: cid,
+                                world: target_world.clone(),
+                                domain: "binary_unmergeable".to_string(),
+                                path_or_key: path,
+                                base_value: base_b3,
+                                sides_json: serde_json::json!([
+                                    { "label": source_world, "blake3": src_b3 },
+                                    { "label": target_world, "blake3": tgt_b3 }
+                                ])
+                                .to_string(),
+                                resolved: false,
+                                resolution: None,
+                            },
+                        );
+                    }
+                    vfs_first_class_conflicts += 1;
                 }
             }
         }
@@ -2701,6 +3314,7 @@ impl WorldRuntime {
         main_executor
             .scholar_morphic_handle()
             .drop_world_morphic(world);
+        self.lore_engine.on_drop_world(world);
 
         let mut aborted_outbox = 0usize;
         if let Ok(mut obx) = self.outbox.write() {
@@ -2763,6 +3377,10 @@ impl WorldRuntime {
             }
             "sys_world_snapshots" => Some(self.virtual_table_snapshots()),
             "sys_world_tournaments" => Some(self.virtual_table_tournaments()),
+            "sys_world_fragments" => Some(self.lore_engine.virtual_table_fragments()),
+            "sys_world_locks" => Some(self.lore_engine.virtual_table_locks()),
+            "sys_world_links" => Some(self.lore_engine.virtual_table_links()),
+            "sys_world_layers" => Some(self.lore_engine.virtual_table_layers()),
             _ => None,
         }
     }
@@ -2789,7 +3407,8 @@ impl WorldRuntime {
                     .agentfs
                     .list_files(name, "/")
                     .map(|v| v.len())
-                    .unwrap_or(0);
+                    .unwrap_or(0)
+                    + self.lore_engine.list_manifests_for_world(name).len();
                 let obx_cnt = self
                     .outbox
                     .read()
@@ -2895,6 +3514,17 @@ impl WorldRuntime {
                         serde_json::json!(f.modified_at_ms as i64),
                     ]);
                 }
+            }
+            for mf in self.lore_engine.list_manifests_for_world(&w) {
+                rows.push(vec![
+                    serde_json::json!(w),
+                    serde_json::json!(mf.path),
+                    serde_json::json!(mf.logical_size as i64),
+                    serde_json::json!(mf.root_address.display_id()),
+                    serde_json::json!(mf.tree_depth as i64),
+                    serde_json::json!(mf.origin_world),
+                    serde_json::json!(mf.modified_at_ms as i64),
+                ]);
             }
         }
         (cols, rows)
@@ -3146,6 +3776,27 @@ impl WorldRuntime {
             hasher.update(st.content_digest.as_bytes());
             hasher.update(&st.size_bytes.to_le_bytes());
         }
+        // Hash fragmented `LoreWorldEngine` manifests (`48`-byte root address + logical_size)
+        for mf in self.lore_engine.list_manifests_for_world(world) {
+            hasher.update(b"lore_mf:");
+            hasher.update(mf.path.as_bytes());
+            hasher.update(mf.root_address.blake3_hex.as_bytes());
+            hasher.update(mf.root_address.context_hex.as_bytes());
+            hasher.update(&mf.logical_size.to_le_bytes());
+        }
+        // Hash committed `WorldLink`s (`Lore §22`), while intentionally excluding ephemeral `WorldLayer`s (`Lore §23`)!
+        let mut links = self.lore_engine.links_for_world(world);
+        links.sort_by(|a, b| a.mount_prefix.cmp(&b.mount_prefix));
+        for l in links {
+            hasher.update(b"lore_link:");
+            hasher.update(l.mount_prefix.as_bytes());
+            hasher.update(l.target_world.as_bytes());
+            hasher.update(l.source_prefix.as_bytes());
+            if let Some(ref pin) = l.pinned_commit_id {
+                hasher.update(pin.as_bytes());
+            }
+            hasher.update(&[u8::from(l.auto_follow)]);
+        }
         Ok(hasher.finalize().to_hex().to_string())
     }
 
@@ -3373,6 +4024,11 @@ pub fn is_world_sql(sql: &str) -> bool {
         || up.starts_with("SHOW WORLD MOUNTS")
         || up.starts_with("SHOW WORLD SNAPSHOTS")
         || up.starts_with("SHOW WORLD TOURNAMENTS")
+        || up.starts_with("SHOW WORLD FRAGMENTS")
+        || up.starts_with("SHOW WORLD LOCKS")
+        || up.starts_with("SHOW WORLD LINKS")
+        || up.starts_with("SHOW WORLD LAYERS")
+        || up.starts_with("SHOW WORLD SCOPES")
         || up.starts_with("COMMIT WORLD")
         || up.starts_with("DIFF WORLD ")
         || up.starts_with("MERGE WORLD ")
@@ -3453,6 +4109,68 @@ pub fn execute_world_sql(
                 "world-tournament-list",
             ))
         }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("FRAGMENTS")) =>
+        {
+            let (cols, rows) = world_rt.lore().virtual_table_fragments();
+            Ok(world_rows_resp(
+                cols,
+                rows,
+                None,
+                start,
+                "world-fragment-list",
+            ))
+        }
+        ("SHOW", "WORLD") if toks.get(2).is_some_and(|t| t.eq_ignore_ascii_case("LOCKS")) => {
+            let (cols, rows) = world_rt.lore().virtual_table_locks();
+            Ok(world_rows_resp(cols, rows, None, start, "world-lock-list"))
+        }
+        ("SHOW", "WORLD") if toks.get(2).is_some_and(|t| t.eq_ignore_ascii_case("LINKS")) => {
+            let (cols, rows) = world_rt.lore().virtual_table_links();
+            Ok(world_rows_resp(cols, rows, None, start, "world-link-list"))
+        }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("LAYERS")) =>
+        {
+            let (cols, rows) = world_rt.lore().virtual_table_layers();
+            Ok(world_rows_resp(cols, rows, None, start, "world-layer-list"))
+        }
+        ("SHOW", "WORLD")
+            if toks
+                .get(2)
+                .is_some_and(|t| t.eq_ignore_ascii_case("SCOPES")) =>
+        {
+            let scopes = world_rt.lore().list_scopes();
+            let rows = scopes
+                .into_iter()
+                .map(|s| {
+                    vec![
+                        serde_json::json!(s.scope_id),
+                        serde_json::json!(s.name),
+                        serde_json::json!(s.description),
+                        serde_json::json!(s.archived),
+                        serde_json::json!(s.created_at_ms as i64),
+                    ]
+                })
+                .collect();
+            Ok(world_rows_resp(
+                vec![
+                    "scope_id".into(),
+                    "name".into(),
+                    "description".into(),
+                    "archived".into(),
+                    "created_at_ms".into(),
+                ],
+                rows,
+                None,
+                start,
+                "world-scope-list",
+            ))
+        }
         ("FORK" | "CREATE", "WORLD") => {
             let name = toks.get(2).cloned().ok_or_else(|| {
                 QueryErrorResponse::syntax_error("expected world name after FORK WORLD", 1, 1)
@@ -3461,6 +4179,8 @@ pub fn execute_world_sql(
             let mut oci_image = None;
             let mut budget_uj = None;
             let mut strict = false;
+            let mut scope_override: Option<String> = None;
+            let mut partition_override: Option<String> = None;
             let mut i = 3usize;
             while i < toks.len() {
                 match toks[i].to_ascii_uppercase().as_str() {
@@ -3471,6 +4191,14 @@ pub fn execute_world_sql(
                     "OCI" | "IMAGE" => {
                         i += 1;
                         oci_image = toks.get(i).cloned();
+                    }
+                    "SCOPE" | "LOCK_SCOPE" => {
+                        i += 1;
+                        scope_override = toks.get(i).cloned();
+                    }
+                    "PARTITION" | "TENANT_PARTITION" => {
+                        i += 1;
+                        partition_override = toks.get(i).cloned();
                     }
                     "ENERGY" => {
                         if toks
@@ -3497,8 +4225,16 @@ pub fn execute_world_sql(
                 }
                 i += 1;
             }
-            let rec =
-                world_rt.fork_world(main_executor, &name, &parent, oci_image, budget_uj, strict)?;
+            let rec = world_rt.fork_world_with_lore(
+                main_executor,
+                &name,
+                &parent,
+                oci_image,
+                budget_uj,
+                strict,
+                scope_override.as_deref(),
+                partition_override.as_deref(),
+            )?;
             Ok(world_rows_resp(
                 vec![
                     "world".into(),
@@ -4933,6 +5669,738 @@ fn execute_world_subcommand(
                 "world-wasm-snapshot-prune",
             ))
         }
+        ("PUT", "BLOB") => {
+            // WORLD PUT BLOB '<path>' [IN|ON '<world>'] [CONTENT '<txt>' | BASE64 '<b64>']
+            //   [LOGICAL_SIZE <u64>] [CHUNKING FASTCDC|FIXED] [CHUNK_BYTES <usize>] [ACTOR '<a>'] [UNMERGEABLE]
+            let path = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing file path in WORLD PUT BLOB", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut content_utf8: Option<String> = None;
+            let mut content_b64: Option<String> = None;
+            let mut logical_size: Option<u64> = None;
+            let mut chunk_mode: Option<String> = None;
+            let mut chunk_bytes: Option<usize> = None;
+            let mut actor = "agent".to_string();
+            let mut unmergeable: Option<bool> = None;
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "CONTENT" => {
+                        i += 1;
+                        content_utf8 = toks.get(i).cloned();
+                    }
+                    "BASE64" => {
+                        i += 1;
+                        content_b64 = toks.get(i).cloned();
+                    }
+                    "LOGICAL_SIZE" | "SPARSE_SIZE" => {
+                        i += 1;
+                        logical_size = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "CHUNKING" | "STRATEGY" => {
+                        i += 1;
+                        chunk_mode = toks.get(i).cloned();
+                    }
+                    "CHUNK_BYTES" => {
+                        i += 1;
+                        chunk_bytes = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    "ACTOR" => {
+                        i += 1;
+                        actor = toks.get(i).cloned().unwrap_or_else(|| "agent".into());
+                    }
+                    "UNMERGEABLE" => {
+                        unmergeable = Some(true);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let strat =
+                crate::lore_world::ChunkStrategy::parse_opt(chunk_mode.as_deref(), chunk_bytes);
+            let raw_bytes = if let Some(b64) = content_b64 {
+                base64::engine::general_purpose::STANDARD
+                    .decode(b64.trim())
+                    .map_err(|e| {
+                        QueryErrorResponse::execution_error(&format!(
+                            "invalid BASE64 in WORLD PUT BLOB: {e}"
+                        ))
+                    })?
+            } else {
+                content_utf8.unwrap_or_default().into_bytes()
+            };
+            let rec = if let Some(lsz) = logical_size {
+                let ext = if raw_bytes.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![crate::lore_world::SparseDataExtent {
+                        offset: 0,
+                        data: &raw_bytes,
+                    }]
+                };
+                world_rt.put_sparse_blob(&world, &path, lsz, &ext, strat, &actor, unmergeable)?
+            } else {
+                world_rt.put_chunked_blob(&world, &path, &raw_bytes, strat, &actor, unmergeable)?
+            };
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "path".into(),
+                    "blake3_hex".into(),
+                    "context_hex".into(),
+                    "logical_size".into(),
+                    "new_chunks_stored".into(),
+                    "dedup_chunks_reused".into(),
+                    "hole_spans".into(),
+                    "hole_bytes".into(),
+                    "tree_depth".into(),
+                    "strategy".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.path),
+                    serde_json::json!(rec.root_address.blake3_hex),
+                    serde_json::json!(rec.root_address.context_hex),
+                    serde_json::json!(rec.logical_size as i64),
+                    serde_json::json!(rec.new_chunks_stored as i64),
+                    serde_json::json!(rec.dedup_chunks_reused as i64),
+                    serde_json::json!(rec.hole_spans as i64),
+                    serde_json::json!(rec.hole_bytes as i64),
+                    serde_json::json!(rec.tree_depth as i64),
+                    serde_json::json!(rec.strategy),
+                ]],
+                Some(1),
+                start,
+                "world-lore-put-blob",
+            ))
+        }
+        ("READ", "RANGE") => {
+            // WORLD READ RANGE '<path>' [IN|ON '<world>'] [OFFSET <u64>] [LENGTH <usize>]
+            let path = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing file path in WORLD READ RANGE", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut offset = 0u64;
+            let mut len = 4096usize;
+            let mut i = 4usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "OFFSET" => {
+                        i += 1;
+                        offset = toks
+                            .get(i)
+                            .and_then(|s| s.replace('_', "").parse().ok())
+                            .unwrap_or(0);
+                    }
+                    "LENGTH" | "LEN" | "COUNT" => {
+                        i += 1;
+                        len = toks
+                            .get(i)
+                            .and_then(|s| s.replace('_', "").parse().ok())
+                            .unwrap_or(4096);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let (slice, total_size) = world_rt
+                .read_effective_range(&world, &path, offset, len)?
+                .ok_or_else(|| {
+                    sqlstate_err(
+                        "42704",
+                        format!("file '{path}' not found in world '{world}'"),
+                    )
+                })?;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&slice);
+            let utf8_prev = String::from_utf8(slice.clone()).ok();
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "path".into(),
+                    "offset".into(),
+                    "byte_len".into(),
+                    "logical_size".into(),
+                    "base64".into(),
+                    "utf8".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(path),
+                    serde_json::json!(offset as i64),
+                    serde_json::json!(slice.len() as i64),
+                    serde_json::json!(total_size as i64),
+                    serde_json::json!(b64),
+                    serde_json::json!(utf8_prev),
+                ]],
+                None,
+                start,
+                "world-lore-sparse-range-read",
+            ))
+        }
+        ("LOCK", _) => {
+            // WORLD LOCK [FILE|ASSET] '<path>' [IN|ON '<world>'] [ACTOR '<a>'] [TTL_MS <u64>]
+            let (path, mut i) = if matches!(w2.as_str(), "FILE" | "ASSET") {
+                (toks.get(3).cloned().unwrap_or_default(), 4usize)
+            } else {
+                (toks.get(2).cloned().unwrap_or_default(), 3usize)
+            };
+            if path.is_empty() {
+                return Err(QueryErrorResponse::syntax_error(
+                    "missing asset path in WORLD LOCK",
+                    1,
+                    1,
+                ));
+            }
+            let mut world = default_world.to_string();
+            let mut actor = "agent".to_string();
+            let mut ttl_ms: Option<u64> = None;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "ACTOR" => {
+                        i += 1;
+                        actor = toks.get(i).cloned().unwrap_or_else(|| "agent".into());
+                    }
+                    "TTL" | "TTL_MS" => {
+                        i += 1;
+                        ttl_ms = toks.get(i).and_then(|s| s.replace('_', "").parse().ok());
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let lease = world_rt.acquire_world_lock(&world, &path, &actor, ttl_ms)?;
+            Ok(world_rows_resp(
+                vec![
+                    "lock_id".into(),
+                    "scope_name".into(),
+                    "path".into(),
+                    "holder_world".into(),
+                    "holder_actor".into(),
+                    "base_blake3".into(),
+                    "unmergeable".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(lease.lock_id),
+                    serde_json::json!(lease.scope_name),
+                    serde_json::json!(lease.path),
+                    serde_json::json!(lease.holder_world),
+                    serde_json::json!(lease.holder_actor),
+                    serde_json::json!(lease.base_blake3),
+                    serde_json::json!(lease.unmergeable),
+                ]],
+                Some(1),
+                start,
+                "world-lore-successor-lock",
+            ))
+        }
+        ("UNLOCK", _) => {
+            let (path, mut i) = if matches!(w2.as_str(), "FILE" | "ASSET") {
+                (toks.get(3).cloned().unwrap_or_default(), 4usize)
+            } else {
+                (toks.get(2).cloned().unwrap_or_default(), 3usize)
+            };
+            let mut world = default_world.to_string();
+            let mut force = false;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "FORCE" => force = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let released = world_rt.release_world_lock(&world, &path, force)?;
+            Ok(world_rows_resp(
+                vec!["world".into(), "path".into(), "released".into()],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(path),
+                    serde_json::json!(released),
+                ]],
+                Some(usize::from(released)),
+                start,
+                "world-lore-successor-unlock",
+            ))
+        }
+        ("CREATE", "SCOPE") => {
+            let scope_name = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing scope name in WORLD CREATE SCOPE", 1, 1)
+            })?;
+            let mut desc = "Custom causal lock scope".to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("DESCRIPTION") {
+                    i += 1;
+                    desc = toks.get(i).cloned().unwrap_or_default();
+                }
+                i += 1;
+            }
+            let sc = world_rt.lore().ensure_scope(&scope_name, &desc)?;
+            Ok(world_rows_resp(
+                vec!["scope_id".into(), "name".into(), "archived".into()],
+                vec![vec![
+                    serde_json::json!(sc.scope_id),
+                    serde_json::json!(sc.name),
+                    serde_json::json!(sc.archived),
+                ]],
+                Some(1),
+                start,
+                "world-lore-scope-create",
+            ))
+        }
+        ("ARCHIVE", "SCOPE") => {
+            let scope_name = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing scope name in WORLD ARCHIVE SCOPE", 1, 1)
+            })?;
+            let sc = world_rt.lore().archive_scope(&scope_name)?;
+            Ok(world_rows_resp(
+                vec!["scope_id".into(), "name".into(), "archived".into()],
+                vec![vec![
+                    serde_json::json!(sc.scope_id),
+                    serde_json::json!(sc.name),
+                    serde_json::json!(sc.archived),
+                ]],
+                Some(1),
+                start,
+                "world-lore-scope-archive",
+            ))
+        }
+        ("LINK", _) => {
+            // WORLD LINK '<mount_prefix>' [IN|ON '<world>'] TO '<target_world>' [SOURCE '<src_prefix>'] [PIN '<cid>'] [NO_AUTO_FOLLOW]
+            let mount_prefix = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing mount_prefix in WORLD LINK", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut target_world = String::new();
+            let mut source_prefix = "/".to_string();
+            let mut pinned = None;
+            let mut auto_follow = true;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "TO" | "TARGET" => {
+                        i += 1;
+                        target_world = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "SOURCE" | "PATH" => {
+                        i += 1;
+                        source_prefix = toks.get(i).cloned().unwrap_or_else(|| "/".into());
+                    }
+                    "PIN" | "COMMIT" => {
+                        i += 1;
+                        pinned = toks.get(i).cloned();
+                    }
+                    "NO_AUTO_FOLLOW" => auto_follow = false,
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !world_rt.has_world(&target_world) {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "WorldLink target world '{target_world}' not found"
+                )));
+            }
+            let link = world_rt.lore().add_world_link(
+                &world,
+                &mount_prefix,
+                &target_world,
+                &source_prefix,
+                pinned,
+                auto_follow,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "link_id".into(),
+                    "world".into(),
+                    "mount_prefix".into(),
+                    "target_world".into(),
+                    "source_prefix".into(),
+                    "auto_follow".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(link.link_id),
+                    serde_json::json!(link.world),
+                    serde_json::json!(link.mount_prefix),
+                    serde_json::json!(link.target_world),
+                    serde_json::json!(link.source_prefix),
+                    serde_json::json!(link.auto_follow),
+                ]],
+                Some(1),
+                start,
+                "world-lore-link",
+            ))
+        }
+        ("LAYER", _) => {
+            // WORLD LAYER '<mount_prefix>' [IN|ON '<world>'] FROM '<source_world>' [SOURCE '<src_prefix>'] [PRIORITY <i32>]
+            let mount_prefix = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing mount_prefix in WORLD LAYER", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut source_world = String::new();
+            let mut source_prefix = "/".to_string();
+            let mut priority = 10i32;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "FROM" => {
+                        i += 1;
+                        source_world = toks.get(i).cloned().unwrap_or_default();
+                    }
+                    "SOURCE" | "PATH" => {
+                        i += 1;
+                        source_prefix = toks.get(i).cloned().unwrap_or_else(|| "/".into());
+                    }
+                    "PRIORITY" => {
+                        i += 1;
+                        priority = toks.get(i).and_then(|s| s.parse().ok()).unwrap_or(10);
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            if !world_rt.has_world(&source_world) {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "WorldLayer source world '{source_world}' not found"
+                )));
+            }
+            let layer = world_rt.lore().add_world_layer(
+                &world,
+                &mount_prefix,
+                &source_world,
+                &source_prefix,
+                priority,
+            )?;
+            Ok(world_rows_resp(
+                vec![
+                    "layer_id".into(),
+                    "world".into(),
+                    "mount_prefix".into(),
+                    "source_world".into(),
+                    "source_prefix".into(),
+                    "priority".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(layer.layer_id),
+                    serde_json::json!(layer.world),
+                    serde_json::json!(layer.mount_prefix),
+                    serde_json::json!(layer.source_world),
+                    serde_json::json!(layer.source_prefix),
+                    serde_json::json!(layer.priority),
+                ]],
+                Some(1),
+                start,
+                "world-lore-layer",
+            ))
+        }
+        ("CLEAR", "LAYERS") => {
+            let mut world = default_world.to_string();
+            let mut i = 3usize;
+            while i < toks.len() {
+                if matches!(toks[i].to_ascii_uppercase().as_str(), "IN" | "ON") {
+                    i += 1;
+                    world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                }
+                i += 1;
+            }
+            let removed = world_rt.lore().clear_world_layers(&world);
+            Ok(world_rows_resp(
+                vec!["world".into(), "layers_removed".into()],
+                vec![vec![
+                    serde_json::json!(world),
+                    serde_json::json!(removed as i64),
+                ]],
+                Some(removed),
+                start,
+                "world-lore-layer-clear",
+            ))
+        }
+        ("VIEW", _) => {
+            // WORLD VIEW [IN|ON '<world>'] RULES '<rule1\nrule2>'
+            let mut world = default_world.to_string();
+            let mut raw_rules: Vec<String> = Vec::new();
+            let mut i = 2usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "RULES" => {
+                        i += 1;
+                        if let Some(r) = toks.get(i) {
+                            raw_rules.extend(
+                                r.split(['\n', ';', ','])
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty()),
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let spec = world_rt.lore().set_world_view(&world, raw_rules)?;
+            Ok(world_rows_resp(
+                vec!["world".into(), "compiled_rules".into(), "raw_rules".into()],
+                vec![vec![
+                    serde_json::json!(spec.world),
+                    serde_json::json!(spec.compiled.len() as i64),
+                    serde_json::json!(spec.raw_rules),
+                ]],
+                Some(spec.compiled.len()),
+                start,
+                "world-lore-view",
+            ))
+        }
+        ("OBLITERATE", _) => {
+            // WORLD OBLITERATE '<selector>' [IN|ON '<world>'] [DRY RUN | DRY_RUN] [FORCE]
+            let selector = toks.get(2).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing path or fragment hash in WORLD OBLITERATE",
+                    1,
+                    1,
+                )
+            })?;
+            let mut world = default_world.to_string();
+            let mut dry_run = false;
+            let mut force = false;
+            let mut i = 3usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "DRY" | "DRY_RUN" => {
+                        dry_run = true;
+                        if toks
+                            .get(i + 1)
+                            .is_some_and(|nx| nx.eq_ignore_ascii_case("RUN"))
+                        {
+                            i += 1;
+                        }
+                    }
+                    "FORCE" => force = true,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rec = world_rt
+                .lore()
+                .obliterate(&world, &selector, dry_run, force)?;
+            Ok(world_rows_resp(
+                vec![
+                    "partition_id".into(),
+                    "selector".into(),
+                    "phase".into(),
+                    "fragments_matched".into(),
+                    "fragments_obliterated".into(),
+                    "bytes_reclaimed".into(),
+                    "impacted_active_worlds".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.partition_id),
+                    serde_json::json!(rec.selector),
+                    serde_json::json!(rec.phase),
+                    serde_json::json!(rec.fragments_matched as i64),
+                    serde_json::json!(rec.fragments_obliterated as i64),
+                    serde_json::json!(rec.bytes_reclaimed as i64),
+                    serde_json::json!(rec.impacted_active_worlds),
+                ]],
+                Some(rec.fragments_obliterated),
+                start,
+                "world-lore-obliterate",
+            ))
+        }
+        ("PREFETCH", _) => {
+            let mut world = default_world.to_string();
+            let mut src_trace: Option<String> = None;
+            let mut i = 2usize;
+            while i < toks.len() {
+                match toks[i].to_ascii_uppercase().as_str() {
+                    "IN" | "ON" => {
+                        i += 1;
+                        world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                    }
+                    "FROM" => {
+                        i += 1;
+                        src_trace = toks.get(i).cloned();
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let rec = world_rt
+                .lore()
+                .prefetch_from_trace(&world, src_trace.as_deref())?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "events_replayed".into(),
+                    "fragments_warmed".into(),
+                    "bytes_warmed".into(),
+                    "copy_on_read_promoted".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.events_replayed as i64),
+                    serde_json::json!(rec.fragments_warmed as i64),
+                    serde_json::json!(rec.bytes_warmed as i64),
+                    serde_json::json!(rec.copy_on_read_promoted as i64),
+                ]],
+                Some(rec.fragments_warmed),
+                start,
+                "world-lore-prefetch",
+            ))
+        }
+        ("PARTITION", "FORK") => {
+            // WORLD PARTITION FORK '<src_part>' TO '<dst_part>'
+            let src_p = toks.get(3).cloned().unwrap_or_default();
+            let mut dst_p = String::new();
+            let mut i = 4usize;
+            while i < toks.len() {
+                if toks[i].eq_ignore_ascii_case("TO") {
+                    i += 1;
+                    dst_p = toks.get(i).cloned().unwrap_or_default();
+                }
+                i += 1;
+            }
+            let auth = vec![src_p.clone(), dst_p.clone()];
+            let rec = world_rt
+                .lore()
+                .fork_partition_copy_on_read(&src_p, &dst_p, &auth)?;
+            Ok(world_rows_resp(
+                vec![
+                    "mode".into(),
+                    "src_partition".into(),
+                    "dst_partition".into(),
+                    "snapshot_fragments_granted".into(),
+                    "payload_bytes_copied".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.mode),
+                    serde_json::json!(rec.src_partition),
+                    serde_json::json!(rec.dst_partition),
+                    serde_json::json!(rec.snapshot_fragments_granted as i64),
+                    serde_json::json!(rec.payload_bytes_copied as i64),
+                ]],
+                Some(1),
+                start,
+                "world-lore-partition-fork",
+            ))
+        }
+        ("CHECKPOINT", "FRAGMENTS") => {
+            let p = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing packfile path in WORLD CHECKPOINT FRAGMENTS",
+                    1,
+                    1,
+                )
+            })?;
+            let rec = world_rt
+                .lore()
+                .checkpoint_packfile(std::path::Path::new(&p))?;
+            Ok(world_rows_resp(
+                vec![
+                    "path".into(),
+                    "fragments_written".into(),
+                    "obliterated_tombstones".into(),
+                    "packfile_bytes".into(),
+                    "blake3_footer".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.path),
+                    serde_json::json!(rec.fragments_written as i64),
+                    serde_json::json!(rec.obliterated_tombstones as i64),
+                    serde_json::json!(rec.packfile_bytes as i64),
+                    serde_json::json!(rec.blake3_footer),
+                ]],
+                Some(rec.fragments_written),
+                start,
+                "world-lore-packfile-checkpoint",
+            ))
+        }
+        ("LOAD", "FRAGMENTS") => {
+            let p = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error(
+                    "missing packfile path in WORLD LOAD FRAGMENTS",
+                    1,
+                    1,
+                )
+            })?;
+            let loaded = world_rt.lore().load_packfile(std::path::Path::new(&p))?;
+            Ok(world_rows_resp(
+                vec!["path".into(), "fragments_loaded".into()],
+                vec![vec![serde_json::json!(p), serde_json::json!(loaded as i64)]],
+                Some(loaded),
+                start,
+                "world-lore-packfile-load",
+            ))
+        }
+        ("IMPORT", "LORE") => {
+            let raw_json = toks.get(3).cloned().ok_or_else(|| {
+                QueryErrorResponse::syntax_error("missing JSON packet in WORLD IMPORT LORE", 1, 1)
+            })?;
+            let mut world = default_world.to_string();
+            let mut i = 4usize;
+            while i < toks.len() {
+                if matches!(toks[i].to_ascii_uppercase().as_str(), "IN" | "ON") {
+                    i += 1;
+                    world = toks.get(i).cloned().unwrap_or_else(|| default_world.into());
+                }
+                i += 1;
+            }
+            let packet: crate::lore_world::LoreSeamIngestReq = serde_json::from_str(&raw_json)
+                .map_err(|e| {
+                    QueryErrorResponse::syntax_error(&format!("invalid Lore seam JSON: {e}"), 1, 1)
+                })?;
+            let rec = world_rt.lore().ingest_lore_seam(&world, &packet)?;
+            Ok(world_rows_resp(
+                vec![
+                    "world".into(),
+                    "revision_id".into(),
+                    "partition_id".into(),
+                    "lock_scope".into(),
+                    "files_ingested".into(),
+                    "seam_attestation_blake3".into(),
+                ],
+                vec![vec![
+                    serde_json::json!(rec.world),
+                    serde_json::json!(rec.revision_id),
+                    serde_json::json!(rec.partition_id),
+                    serde_json::json!(rec.lock_scope),
+                    serde_json::json!(rec.files_ingested as i64),
+                    serde_json::json!(rec.seam_attestation_blake3),
+                ]],
+                Some(rec.files_ingested),
+                start,
+                "world-lore-seam-ingest",
+            ))
+        }
         _ => Err(QueryErrorResponse::syntax_error(
             "unrecognized WORLD subcommand",
             1,
@@ -5032,6 +6500,134 @@ struct ForkWorldHttpReq {
     energy_budget_uj: Option<u64>,
     #[serde(default)]
     guardrails_strict: bool,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    partition_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutChunkedBlobHttpReq {
+    path: String,
+    #[serde(default)]
+    content_utf8: Option<String>,
+    #[serde(default)]
+    content_base64: Option<String>,
+    #[serde(default)]
+    logical_size: Option<u64>,
+    #[serde(default)]
+    sparse_extents_base64: Vec<(u64, String)>,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    fixed_chunk_bytes: Option<usize>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    unmergeable: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReadRangeHttpQuery {
+    path: String,
+    #[serde(default)]
+    offset: Option<u64>,
+    #[serde(default)]
+    len: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PutRawBlobHttpQuery {
+    path: String,
+    #[serde(default)]
+    strategy: Option<String>,
+    #[serde(default)]
+    fixed_chunk_bytes: Option<usize>,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    unmergeable: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LockAssetHttpReq {
+    path: String,
+    #[serde(default)]
+    actor: Option<String>,
+    #[serde(default)]
+    ttl_ms: Option<u64>,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateScopeHttpReq {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    archive: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ObliterateHttpReq {
+    selector: String,
+    #[serde(default)]
+    dry_run: bool,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AddWorldLinkHttpReq {
+    mount_prefix: String,
+    target_world: String,
+    #[serde(default)]
+    source_prefix: Option<String>,
+    #[serde(default)]
+    pinned_commit_id: Option<String>,
+    #[serde(default = "default_true_bool")]
+    auto_follow: bool,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct AddWorldLayerHttpReq {
+    mount_prefix: String,
+    source_world: String,
+    #[serde(default)]
+    source_prefix: Option<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetWorldViewHttpReq {
+    rules: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PrefetchWorldHttpReq {
+    #[serde(default)]
+    source_trace_world: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PartitionForkHttpReq {
+    src_partition: String,
+    dst_partition: String,
+    #[serde(default)]
+    authorized_partitions: Vec<String>,
+    #[serde(default)]
+    fragment_address: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PackfileHttpReq {
+    path: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -5128,6 +6724,12 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                     }
                     if req.guardrails_strict {
                         sql.push_str(" GUARDRAILS STRICT");
+                    }
+                    if let Some(sc) = req.scope {
+                        sql.push_str(&format!(" SCOPE '{}'", sc.replace('\'', "''")));
+                    }
+                    if let Some(part) = req.partition_id {
+                        sql.push_str(&format!(" PARTITION '{}'", part.replace('\'', "''")));
                     }
                     exec_world_sql_http(&st.executor, sql)
                 },
@@ -5298,7 +6900,491 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                 },
             ),
         )
+        .route(
+            "/api/v1/worlds/{world}/blobs",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<PutChunkedBlobHttpReq>| async move {
+                    let strat = crate::lore_world::ChunkStrategy::parse_opt(
+                        req.strategy.as_deref(),
+                        req.fixed_chunk_bytes,
+                    );
+                    let actor = req.actor.as_deref().unwrap_or("http-blob");
+                    let res = (|| -> Result<crate::lore_world::PutChunkedBlobReceipt, QueryErrorResponse> {
+                        if !req.sparse_extents_base64.is_empty() {
+                            let mut decoded: Vec<(u64, Vec<u8>)> =
+                                Vec::with_capacity(req.sparse_extents_base64.len());
+                            for (off, b64) in &req.sparse_extents_base64 {
+                                let b = base64::engine::general_purpose::STANDARD
+                                    .decode(b64.trim())
+                                    .map_err(|e| {
+                                        QueryErrorResponse::execution_error(&format!(
+                                            "invalid base64 extent: {e}"
+                                        ))
+                                    })?;
+                                decoded.push((*off, b));
+                            }
+                            let refs: Vec<crate::lore_world::SparseDataExtent<'_>> = decoded
+                                .iter()
+                                .map(|(off, b)| crate::lore_world::SparseDataExtent {
+                                    offset: *off,
+                                    data: b.as_slice(),
+                                })
+                                .collect();
+                            st.world_rt.put_sparse_blob(
+                                &world,
+                                &req.path,
+                                req.logical_size.unwrap_or(0),
+                                &refs,
+                                strat,
+                                actor,
+                                req.unmergeable,
+                            )
+                        } else {
+                            let raw = if let Some(b64) = req.content_base64 {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(b64.trim())
+                                    .map_err(|e| {
+                                        QueryErrorResponse::execution_error(&format!(
+                                            "invalid base64 content: {e}"
+                                        ))
+                                    })?
+                            } else {
+                                req.content_utf8.unwrap_or_default().into_bytes()
+                            };
+                            if let Some(lsz) = req.logical_size {
+                                let refs = if raw.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![crate::lore_world::SparseDataExtent {
+                                        offset: 0,
+                                        data: &raw,
+                                    }]
+                                };
+                                st.world_rt.put_sparse_blob(
+                                    &world,
+                                    &req.path,
+                                    lsz,
+                                    &refs,
+                                    strat,
+                                    actor,
+                                    req.unmergeable,
+                                )
+                            } else {
+                                st.world_rt.put_chunked_blob(
+                                    &world,
+                                    &req.path,
+                                    &raw,
+                                    strat,
+                                    actor,
+                                    req.unmergeable,
+                                )
+                            }
+                        }
+                    })();
+                    lore_json_resp(res, "receipt")
+                },
+            )
+            .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/worlds/{world}/blobs/raw",
+            put(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Query(q): Query<PutRawBlobHttpQuery>,
+                 body: axum::body::Bytes| async move {
+                    let strat = crate::lore_world::ChunkStrategy::parse_opt(
+                        q.strategy.as_deref(),
+                        q.fixed_chunk_bytes,
+                    );
+                    let actor = q.actor.as_deref().unwrap_or("http-raw-blob");
+                    lore_json_resp(
+                        st.world_rt.put_chunked_blob(
+                            &world,
+                            &q.path,
+                            &body,
+                            strat,
+                            actor,
+                            q.unmergeable,
+                        ),
+                        "receipt",
+                    )
+                },
+            )
+            .layer(DefaultBodyLimit::max(256 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/worlds/{world}/blobs/range",
+            get(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Query(q): Query<ReadRangeHttpQuery>| async move {
+                    let off = q.offset.unwrap_or(0);
+                    let ln = q.len.unwrap_or(4096);
+                    match st.world_rt.read_effective_range(&world, &q.path, off, ln) {
+                        Ok(Some((slice, total_size))) => {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&slice);
+                            let utf8 = String::from_utf8(slice.clone()).ok();
+                            (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "world": world,
+                                    "path": q.path,
+                                    "offset": off,
+                                    "byte_len": slice.len(),
+                                    "logical_size": total_size,
+                                    "base64": b64,
+                                    "utf8": utf8,
+                                })),
+                            )
+                                .into_response()
+                        }
+                        Ok(None) => (
+                            StatusCode::NOT_FOUND,
+                            Json(serde_json::json!({
+                                "ok": false,
+                                "code": "42704",
+                                "error": format!("file '{}' not found in world '{}'", q.path, world),
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/locks",
+            get(|State(st): State<WorldHttpState>| async move {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "locks": st.world_rt.lore().list_locks(),
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/api/v1/worlds/{world}/locks",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<LockAssetHttpReq>| async move {
+                    let actor = req.actor.as_deref().unwrap_or("http-actor");
+                    lore_json_resp(
+                        st.world_rt
+                            .acquire_world_lock(&world, &req.path, actor, req.ttl_ms),
+                        "lock",
+                    )
+                },
+            )
+            .delete(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<LockAssetHttpReq>| async move {
+                    lore_json_resp(
+                        st.world_rt
+                            .release_world_lock(&world, &req.path, req.force),
+                        "released",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/scopes",
+            get(|State(st): State<WorldHttpState>| async move {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "scopes": st.world_rt.lore().list_scopes(),
+                    })),
+                )
+                    .into_response()
+            })
+            .post(
+                |State(st): State<WorldHttpState>, Json(req): Json<CreateScopeHttpReq>| async move {
+                    let res = if req.archive {
+                        st.world_rt.lore().archive_scope(&req.name)
+                    } else {
+                        st.world_rt.lore().ensure_scope(
+                            &req.name,
+                            req.description.as_deref().unwrap_or("HTTP lock scope"),
+                        )
+                    };
+                    lore_json_resp(res, "scope")
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/obliterate",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<ObliterateHttpReq>| async move {
+                    lore_json_resp(
+                        st.world_rt
+                            .lore()
+                            .obliterate(&world, &req.selector, req.dry_run, req.force),
+                        "obliterate",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/links",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "world": world,
+                            "links": st.world_rt.lore().links_for_world(&world),
+                        })),
+                    )
+                        .into_response()
+                },
+            )
+            .post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<AddWorldLinkHttpReq>| async move {
+                    if !st.world_rt.has_world(&req.target_world) {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "target world '{}' not found",
+                            req.target_world
+                        )));
+                    }
+                    lore_json_resp(
+                        st.world_rt.lore().add_world_link(
+                            &world,
+                            &req.mount_prefix,
+                            &req.target_world,
+                            req.source_prefix.as_deref().unwrap_or("/"),
+                            req.pinned_commit_id,
+                            req.auto_follow,
+                        ),
+                        "link",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/layers",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "world": world,
+                            "layers": st.world_rt.lore().layers_for_world(&world),
+                        })),
+                    )
+                        .into_response()
+                },
+            )
+            .post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<AddWorldLayerHttpReq>| async move {
+                    if !st.world_rt.has_world(&req.source_world) {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "source world '{}' not found",
+                            req.source_world
+                        )));
+                    }
+                    lore_json_resp(
+                        st.world_rt.lore().add_world_layer(
+                            &world,
+                            &req.mount_prefix,
+                            &req.source_world,
+                            req.source_prefix.as_deref().unwrap_or("/"),
+                            req.priority.unwrap_or(10),
+                        ),
+                        "layer",
+                    )
+                },
+            )
+            .delete(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    let removed = st.world_rt.lore().clear_world_layers(&world);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({ "ok": true, "world": world, "removed": removed })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/view",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "world": world,
+                            "view": st.world_rt.lore().get_world_view(&world),
+                            "visible_paths": st.world_rt.list_effective_paths(&world, true),
+                        })),
+                    )
+                        .into_response()
+                },
+            )
+            .post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<SetWorldViewHttpReq>| async move {
+                    lore_json_resp(
+                        st.world_rt.lore().set_world_view(&world, req.rules),
+                        "view",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/prefetch",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 body: Option<Json<PrefetchWorldHttpReq>>| async move {
+                    let req = body.map(|Json(r)| r).unwrap_or_default();
+                    lore_json_resp(
+                        st.world_rt
+                            .lore()
+                            .prefetch_from_trace(&world, req.source_trace_world.as_deref()),
+                        "prefetch",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/partitions/fork",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<PartitionForkHttpReq>| async move {
+                    let auth = if req.authorized_partitions.is_empty() {
+                        vec![req.src_partition.clone(), req.dst_partition.clone()]
+                    } else {
+                        req.authorized_partitions
+                    };
+                    let res = if let Some(ref addr_str) = req.fragment_address {
+                        let Some(addr) = crate::lore_world::FragmentAddress::parse(addr_str) else {
+                            return lore_err_resp(QueryErrorResponse::syntax_error(
+                                "expected '<blake3_64>:<context_32>' in fragment_address",
+                                1,
+                                1,
+                            ));
+                        };
+                        st.world_rt.lore().copy_fragment_across_partitions(
+                            &req.src_partition,
+                            &req.dst_partition,
+                            &auth,
+                            &addr,
+                        )
+                    } else {
+                        st.world_rt.lore().fork_partition_copy_on_read(
+                            &req.src_partition,
+                            &req.dst_partition,
+                            &auth,
+                        )
+                    };
+                    lore_json_resp(res, "partition_transfer")
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/fragments/checkpoint",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PackfileHttpReq>| async move {
+                    lore_json_resp(
+                        st.world_rt
+                            .lore()
+                            .checkpoint_packfile(std::path::Path::new(&req.path)),
+                        "checkpoint",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/fragments/load",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PackfileHttpReq>| async move {
+                    lore_json_resp(
+                        st.world_rt
+                            .lore()
+                            .load_packfile(std::path::Path::new(&req.path)),
+                        "fragments_loaded",
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/lore/ingest",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Path(world): Path<String>,
+                 Json(req): Json<crate::lore_world::LoreSeamIngestReq>| async move {
+                    lore_json_resp(st.world_rt.lore().ingest_lore_seam(&world, &req), "seam")
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/{world}/lore/manifest",
+            get(
+                |State(st): State<WorldHttpState>, Path(world): Path<String>| async move {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "manifest": st.world_rt.lore().export_lore_manifest(&world),
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
         .with_state(state)
+}
+
+fn lore_err_resp(e: QueryErrorResponse) -> axum::response::Response {
+    let status = match e.code.as_str() {
+        "40001" | "23503" | "23505" | "23514" => StatusCode::CONFLICT,
+        "42501" => StatusCode::FORBIDDEN,
+        "42704" => StatusCode::NOT_FOUND,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "code": e.code, "error": e.message })),
+    )
+        .into_response()
+}
+
+fn lore_json_resp<T: Serialize>(
+    res: Result<T, QueryErrorResponse>,
+    key: &str,
+) -> axum::response::Response {
+    match res {
+        Ok(val) => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("ok".into(), serde_json::Value::Bool(true));
+            obj.insert(
+                key.into(),
+                serde_json::to_value(val).unwrap_or(serde_json::Value::Null),
+            );
+            (StatusCode::OK, Json(serde_json::Value::Object(obj))).into_response()
+        }
+        Err(e) => lore_err_resp(e),
+    }
 }
 
 fn exec_world_sql_http(executor: &Arc<dyn QueryExecutor>, sql: String) -> axum::response::Response {

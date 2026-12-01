@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.30.0.
+/// Official async .NET client for JouleDB v0.31.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.30.0";
+    public const string SdkVersion = "0.31.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -68,6 +68,21 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> ScholarStatusAsync(CancellationToken ct = default)
         => await GetJsonAsync("api/v1/scholar/status", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> PutWorldChunkedBlobAsync(string world, string path, string? contentBase64 = null, string? contentUtf8 = null, ulong? logicalSize = null, string strategy = "fastcdc", CancellationToken ct = default)
+        => await PostJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/blobs", new { path, content_base64 = contentBase64, content_utf8 = contentUtf8, logical_size = logicalSize, strategy }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> ReadWorldBlobRangeAsync(string world, string path, ulong offset = 0, int len = 4096, CancellationToken ct = default)
+        => await GetJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/blobs/range?path={Uri.EscapeDataString(path)}&offset={offset}&len={len}", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> LockWorldAssetAsync(string world, string path, string actor = "dotnet-sdk", CancellationToken ct = default)
+        => await PostJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/locks", new { path, actor }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> ObliterateWorldAssetAsync(string world, string selector, bool dryRun = false, bool force = false, CancellationToken ct = default)
+        => await PostJsonAsync($"api/v1/worlds/{Uri.EscapeDataString(world)}/obliterate", new { selector, dry_run = dryRun, force }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> ForkPartitionCopyOnReadAsync(string srcPartition, string dstPartition, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/worlds/partitions/fork", new { src_partition = srcPartition, dst_partition = dstPartition }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

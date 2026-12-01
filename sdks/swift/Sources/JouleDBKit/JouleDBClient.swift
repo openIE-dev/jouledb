@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.30.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.31.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.30.0"
+    public static let version = "0.31.0"
     private let baseURL: URL
     private let token: String?
 
@@ -83,6 +83,35 @@ public actor JouleDBClient {
 
     public func scholarStatus() async throws -> [String: Any] {
         try await getJSON(path: "/api/v1/scholar/status")
+    }
+
+    public func putWorldChunkedBlob(world: String, path: String, contentBase64: String? = nil, contentUTF8: String? = nil, logicalSize: UInt64? = nil, strategy: String = "fastcdc") async throws -> [String: Any] {
+        var body: [String: Any] = ["path": path, "strategy": strategy]
+        if let contentBase64 = contentBase64 { body["content_base64"] = contentBase64 }
+        if let contentUTF8 = contentUTF8 { body["content_utf8"] = contentUTF8 }
+        if let logicalSize = logicalSize { body["logical_size"] = logicalSize }
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        return try await postJSON(path: "/api/v1/worlds/\(w)/blobs", body: body)
+    }
+
+    public func readWorldBlobRange(world: String, path: String, offset: UInt64 = 0, len: Int = 4096) async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        let p = path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? path
+        return try await getJSON(path: "/api/v1/worlds/\(w)/blobs/range?path=\(p)&offset=\(offset)&len=\(len)")
+    }
+
+    public func lockWorldAsset(world: String, path: String, actor: String = "swift-visionos") async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        return try await postJSON(path: "/api/v1/worlds/\(w)/locks", body: ["path": path, "actor": actor])
+    }
+
+    public func obliterateWorldAsset(world: String, selector: String, dryRun: Bool = false, force: Bool = false) async throws -> [String: Any] {
+        let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
+        return try await postJSON(path: "/api/v1/worlds/\(w)/obliterate", body: ["selector": selector, "dry_run": dryRun, "force": force])
+    }
+
+    public func forkPartitionCopyOnRead(srcPartition: String, dstPartition: String) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/worlds/partitions/fork", body: ["src_partition": srcPartition, "dst_partition": dstPartition])
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

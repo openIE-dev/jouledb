@@ -73,15 +73,15 @@ async fn get_json(app: &axum::Router, uri: &str) -> (StatusCode, JsonValue) {
 #[tokio::test]
 async fn test_v028_scholar_morphic_seams_scale_multimodal_contradictions_sql_rest_and_mcp() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 91);
+    assert_eq!(tools.len(), 97);
     assert!(tools.iter().any(|t| t.name == "scholar.ingest_seam"));
     assert!(tools.iter().any(|t| t.name == "scholar.distinguish"));
     assert!(tools.iter().any(|t| t.name == "scholar.list_receipts"));
     assert!(tools.iter().any(|t| t.name == "scholar.verify_receipt"));
 
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.30.0"));
-    assert!(studio_html.contains("91 Tools"));
+    assert!(studio_html.contains("v0.31.0"));
+    assert!(studio_html.contains("97 Tools"));
     assert!(studio_html.contains("btn-scholar-checkpoint"));
     assert!(studio_html.contains("btn-scholar-status"));
     assert!(studio_html.contains("viewport-fit=cover"));

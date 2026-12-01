@@ -111,6 +111,7 @@ pub mod kinetic_ontology;
 pub mod kube_control_plane;
 pub mod live_migration;
 pub mod living_embodied_routes;
+pub mod lore_world;
 pub mod mcp_agent_loop;
 pub mod mcp_app_ui;
 pub mod mcp_transport;
@@ -1288,18 +1289,6 @@ impl Server {
             .merge(kinetic_ontology::kinetic_ontology_router(
                 self.kinetic_ontology_runtime.clone(),
             ))
-            .merge(world_commit::world_commit_router(
-                world_commit::WorldHttpState {
-                    executor: app_state.query_executor.clone(),
-                    world_rt: self.world_runtime.clone(),
-                },
-            ))
-            .merge(world_mount::world_mount_router(
-                world_commit::WorldHttpState {
-                    executor: app_state.query_executor.clone(),
-                    world_rt: self.world_runtime.clone(),
-                },
-            ))
             .merge(scholar_morphic_routes::scholar_morphic_router(
                 self.scholar_morphic.clone(),
             ))
@@ -1327,6 +1316,22 @@ impl Server {
         } else {
             merged.merge(joule_db_ledger::http::ppd_verify_routes())
         };
+
+        // Cap standard SQL/JSON routes at 16 MiB while allowing 256 MiB binary assets on WorldCommit/Lore/WebDAV routes
+        let world_http_state = world_commit::WorldHttpState {
+            executor: app_state.query_executor.clone(),
+            world_rt: self.world_runtime.clone(),
+        };
+        let merged = merged
+            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
+            .merge(
+                world_commit::world_commit_router(world_http_state.clone())
+                    .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+            )
+            .merge(
+                world_mount::world_mount_router(world_http_state)
+                    .layer(axum::extract::DefaultBodyLimit::max(256 * 1024 * 1024)),
+            );
 
         // Add fallback handler for dynamic API routes (DEFINE API endpoints)
         let drm_fallback = app_state.dynamic_route_manager.clone();
@@ -1419,8 +1424,6 @@ impl Server {
             .layer(axum::middleware::from_fn(energy_header_middleware))
             // Security headers on all HTTP responses (HSTS, CSP, X-Frame-Options, etc.)
             .layer(axum::middleware::from_fn(security_headers_middleware))
-            // Limit HTTP request body size to 16MB (matches binary protocol limit)
-            .layer(axum::extract::DefaultBodyLimit::max(16 * 1024 * 1024))
             // Limit concurrent HTTP connections to prevent resource exhaustion
             .layer(tower::limit::ConcurrencyLimitLayer::new(10_000))
             // CORS outermost — handles preflight OPTIONS before auth/rate-limit

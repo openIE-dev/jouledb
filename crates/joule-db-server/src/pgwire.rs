@@ -499,8 +499,7 @@ where
                 write_ready_for_query(&mut writer, conn_state.transaction_status).await?;
                 let rbuf = reader.buffer();
                 let next_complete = if rbuf.len() >= 5 {
-                    let nlen =
-                        u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
+                    let nlen = u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
                     nlen >= 4 && rbuf.len() >= 1 + nlen
                 } else {
                     false
@@ -812,9 +811,12 @@ where
                         match row_portal {
                             Some((stmt_key, raw_sql, formats, pre_static)) => {
                                 let static_cols = pre_static.or_else(|| {
-                                    let desc = executor.describe_query(&raw_sql).and_then(|(_, sc)| sc);
+                                    let desc =
+                                        executor.describe_query(&raw_sql).and_then(|(_, sc)| sc);
                                     if desc.is_some() && !stmt_key.is_empty() {
-                                        conn_state.select_cols.insert(stmt_key.clone(), desc.clone());
+                                        conn_state
+                                            .select_cols
+                                            .insert(stmt_key.clone(), desc.clone());
                                     }
                                     desc
                                 });
@@ -1015,8 +1017,7 @@ where
                 write_ready_for_query(&mut writer, conn_state.transaction_status).await?;
                 let rbuf = reader.buffer();
                 let next_complete = if rbuf.len() >= 5 {
-                    let nlen =
-                        u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
+                    let nlen = u32::from_be_bytes([rbuf[1], rbuf[2], rbuf[3], rbuf[4]]) as usize;
                     nlen >= 4 && rbuf.len() >= 1 + nlen
                 } else {
                     false
@@ -1551,8 +1552,14 @@ fn is_tx_end(sql: &str) -> bool {
     let t = sql.trim_start().as_bytes();
     (t.len() >= 6 && t[..6].eq_ignore_ascii_case(b"COMMIT"))
         || (t.len() >= 8 && t[..8].eq_ignore_ascii_case(b"ROLLBACK"))
-        || (t.len() >= 3 && t[..3].eq_ignore_ascii_case(b"END") && t.get(3).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
-        || (t.len() >= 5 && t[..5].eq_ignore_ascii_case(b"ABORT") && t.get(5).is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
+        || (t.len() >= 3
+            && t[..3].eq_ignore_ascii_case(b"END")
+            && t.get(3)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
+        || (t.len() >= 5
+            && t[..5].eq_ignore_ascii_case(b"ABORT")
+            && t.get(5)
+                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'))
 }
 
 /// Returns `true` for sub-`5 µs` pure-RAM OLTP statements that never block on `fdatasync`
@@ -1561,9 +1568,7 @@ fn is_tx_end(sql: &str) -> bool {
 #[inline]
 fn is_sub10us_oltp_ram_stmt(sql: &str, in_explicit_tx: bool) -> bool {
     let b = sql.trim_start().as_bytes();
-    if is_tx_begin(sql)
-        || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"ROLLBACK"))
-    {
+    if is_tx_begin(sql) || (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"ROLLBACK")) {
         return true;
     }
     if in_explicit_tx {
@@ -1597,7 +1602,8 @@ fn is_sub10us_oltp_ram_stmt(sql: &str, in_explicit_tx: bool) -> bool {
         && !contains_ascii_ci(b, b" having ")
         && !contains_ascii_ci(b, b"(select")
         && !contains_ascii_ci(b, b" over")
-        && !b.contains(&b',') // conservative: wait, `SELECT balance, branch_id` has `,`! Check `FROM` tail instead!
+        && !b.contains(&b',')
+    // conservative: wait, `SELECT balance, branch_id` has `,`! Check `FROM` tail instead!
     {
         return true;
     }
@@ -1781,11 +1787,12 @@ fn run_statement_inner(
     }
     // RBAC: check write permission before executing
     crate::query::check_write_permission(&conn_state.user_id, &conn_state.roles, sql)?;
-    let has_jouledb_guc = conn_state.has_custom_guardrails
-        || contains_ascii_ci(sql.as_bytes(), b"jouledb.");
-    let effective_session = conn_state.session_id.clone().or_else(|| {
-        has_jouledb_guc.then(|| conn_state.conn_guard_key.clone())
-    });
+    let has_jouledb_guc =
+        conn_state.has_custom_guardrails || contains_ascii_ci(sql.as_bytes(), b"jouledb.");
+    let effective_session = conn_state
+        .session_id
+        .clone()
+        .or_else(|| has_jouledb_guc.then(|| conn_state.conn_guard_key.clone()));
     let request = QueryRequest {
         sql: strip_pg_catalog(sql),
         params: HashMap::new(),

@@ -725,8 +725,8 @@ impl MvccTableStorage {
                     }
                     if self.has_any_col_updated.load(Ordering::Acquire) {
                         let col_key = (table.to_string(), eq_col);
-                        let col_ever_updated = crate::lock_util::read_lock(&self.mvcc_updated_cols)
-                            .contains(&col_key);
+                        let col_ever_updated =
+                            crate::lock_util::read_lock(&self.mvcc_updated_cols).contains(&col_key);
                         if col_ever_updated {
                             for sh in self.mvcc_col_updated_shards.iter() {
                                 let upd = crate::lock_util::mutex_lock(sh);
@@ -980,7 +980,9 @@ impl MvccTableStorage {
         for (tbl, real_id, mvcc_id) in &pre_shard_inserts {
             let mut map =
                 crate::lock_util::mutex_lock(&self.table_id_shards[record_id_shard_idx(*real_id)]);
-            map.entry(tbl.clone()).or_default().insert(*real_id, *mvcc_id);
+            map.entry(tbl.clone())
+                .or_default()
+                .insert(*real_id, *mvcc_id);
         }
 
         let mut pending_sync: Option<DeferredBatchSync> = None;
@@ -1022,7 +1024,10 @@ impl MvccTableStorage {
                     tmap.remove(real_id);
                 }
             }
-            return Err(QueryError::ExecutionError(format!("MVCC commit failed: {}", e)));
+            return Err(QueryError::ExecutionError(format!(
+                "MVCC commit failed: {}",
+                e
+            )));
         }
 
         // Apply 64-shard `eq_agg_shards` / `eq_row_shards` and `mvcc_col_updated_shards`
