@@ -297,6 +297,18 @@ export declare class JouleDBClient {
     seedEntity: string,
     options?: { alpha?: number; topK?: number }
   ): Promise<QueryResult>;
+  listWorldBinaryFormats(): Promise<Record<string, unknown>>;
+  semanticLotusCascade(
+    query: string,
+    options?: {
+      table?: string | null;
+      column?: string;
+      candidates?: Array<{ id: string; text: string }>;
+      tauLow?: number;
+      tauHigh?: number;
+      topK?: number;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

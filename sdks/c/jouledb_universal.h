@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.33.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.34.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.33.0"
+#define JOULEDB_SDK_VERSION "0.34.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -293,6 +293,46 @@ static inline int jouledb_world_stat_dir_tree_local(
     int rn = snprintf(route, sizeof(route), "/api/v1/worlds/%s/fs/stat-tree?prefix=%s", world, prefix);
     if (rn <= 0 || (size_t)rn >= sizeof(route)) return -4;
     return jouledb_http_get_local(port, route, out_buf, out_cap);
+}
+
+/* Lists all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
+static inline int jouledb_world_list_binary_formats_local(
+    unsigned short port,
+    char *out_buf,
+    size_t out_cap
+) {
+    return jouledb_http_get_local(port, "/api/v1/worlds/formats", out_buf, out_cap);
+}
+
+/* Executes VLDB 2025 LOTUS two-threshold semantic confidence cascade on `table`.`column` on 127.0.0.1:`port`. */
+static inline int jouledb_semantic_lotus_cascade_local(
+    unsigned short port,
+    const char *table,
+    const char *column,
+    const char *query,
+    double tau_low,
+    double tau_high,
+    unsigned int top_k,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!table || !query) return -1;
+    if (!column) column = "body";
+    if (top_k == 0) top_k = 16;
+    char body[1024];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"table\":\"%s\",\"column\":\"%s\",\"query\":\"%s\",\"tau_low\":%.4f,\"tau_high\":%.4f,\"top_k\":%u}",
+        table,
+        column,
+        query,
+        tau_low,
+        tau_high,
+        top_k
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/semantic/cascade", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

@@ -1,0 +1,74 @@
+{
+  "benchmark": "jouledb_v034_20format_cas_extended_rabitq_lotus_cascade",
+  "version": "0.34.0",
+  "timestamp_utc": "2026-12-01T19:40:28Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "machine": "x86_64",
+    "cpu_threads": 32,
+    "energy_source": "rapl-package",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_universal_20_format_binary_cas": {
+    "new_v034_formats_verified": [
+      "parquet",
+      "arrow_ipc",
+      "zip_archive",
+      "flac",
+      "tiff_geotiff",
+      "wasm",
+      "elf"
+    ],
+    "total_supported_binary_formats": 20,
+    "files_indexed": 7,
+    "spans_extracted": 14,
+    "index_wall_ms": 6.768,
+    "index_reported_j": 0.82939,
+    "sparse_header_inspect_trio_us": 1248.4,
+    "webdav_http206_parquet_usdz_wasm_seek_trio_us": 617.89
+  },
+  "experiment_2_sigmod2025_extended_rabitq": {
+    "corpus_vectors": 4000,
+    "dimension": 64,
+    "queries": 50,
+    "tiers": {
+      "1_bit": {
+        "bits_per_dim": 1,
+        "nominal_compression_vs_fp32": 32.0,
+        "recall_at_10": 1.0,
+        "p50_ms": 516.619,
+        "p99_ms": 547.279,
+        "mean_mj_per_query": 61946.8248
+      },
+      "2_bit": {
+        "bits_per_dim": 2,
+        "nominal_compression_vs_fp32": 16.0,
+        "recall_at_10": 1.0,
+        "p50_ms": 514.729,
+        "p99_ms": 555.846,
+        "mean_mj_per_query": 61194.4495
+      },
+      "4_bit": {
+        "bits_per_dim": 4,
+        "nominal_compression_vs_fp32": 8.0,
+        "recall_at_10": 1.0,
+        "p50_ms": 278.738,
+        "p99_ms": 553.273,
+        "mean_mj_per_query": 35704.4103
+      }
+    }
+  },
+  "experiment_3_vldb2025_lotus_confidence_cascade": {
+    "corpus_documents": 5000,
+    "queries": 50,
+    "tau_low": 0.18,
+    "tau_high": 0.68,
+    "mean_oracle_calls_saved_pct": 98.42,
+    "recall_at_10_on_target_claims": 1.0,
+    "p50_ms": 2.803,
+    "p99_ms": 4.685,
+    "mean_mj_per_query": 364.6033
+  }
+}

@@ -1,7 +1,7 @@
 [book]
-title = "JouleDB v0.33.0 (Pre-1.0 Research Preview)"
+title = "JouleDB v0.34.0 (Pre-1.0 Research Preview)"
 authors = ["David Charlot <david@openie.dev>"]
-description = "JouleDB v0.33.0 — Energy-Metered Multi-Model Database, 13-Format Universal Binary CAS (.gguf, .stl, .step, .mp4, .pdf, .sqlite) + FlatDirIndex + 5-Sort WorldCommit WASI Sandboxes, ACORN-2 Filtered Vector Search + HippoRAG GRAPH_PPR, Bit-Sliced Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 104-Tool MCP Studio, and Honest Empirical Benchmarks."
+description = "JouleDB v0.34.0 — Energy-Metered Multi-Model Database, 20-Format Universal Binary CAS (.parquet, .arrow, .zip/.usdz, .flac, .tiff, .wasm, .elf, .gguf, .stl, .step, .mp4, .pdf, .sqlite) + FlatDirIndex + 5-Sort WorldCommit WASI Sandboxes, Extended RaBitQ + LOTUS SEM_CASCADE + ACORN-2 + HippoRAG GRAPH_PPR, Bit-Sliced Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 108-Tool MCP Studio, and Honest Empirical Benchmarks."
 language = "en"
 src = "src"
 

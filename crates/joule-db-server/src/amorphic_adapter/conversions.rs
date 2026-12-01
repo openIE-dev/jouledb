@@ -370,8 +370,21 @@ fn cmp_ordering(left: &AstValue, right: &AstValue) -> Option<std::cmp::Ordering>
     }
 }
 
-/// Extract a simple `field = value` from a predicate expression
-pub(super) fn extract_eq_predicate(expr: &Expression) -> Option<(String, AstValue)> {
+/// Extract a simple `field = value` from a predicate expression (resolving `$N` parameters when `params` is provided)
+pub(super) fn extract_eq_predicate_with_params(
+    expr: &Expression,
+    params: &[serde_json::Value],
+) -> Option<(String, AstValue)> {
+    fn extract_lit_or_param(e: &Expression, params: &[serde_json::Value]) -> Option<AstValue> {
+        if let Expression::Parameter(idx) = e {
+            if *idx >= 1 && *idx <= params.len() {
+                return Some(crate::json_ops::json_to_ast_value(&params[*idx - 1]));
+            }
+            return None;
+        }
+        extract_scalar_literal(e)
+    }
+
     match expr {
         Expression::Binary {
             left,
@@ -379,12 +392,12 @@ pub(super) fn extract_eq_predicate(expr: &Expression) -> Option<(String, AstValu
             right,
         } => {
             if let Expression::Column(col) = left.as_ref() {
-                if let Some(val) = extract_scalar_literal(right.as_ref()) {
+                if let Some(val) = extract_lit_or_param(right.as_ref(), params) {
                     return Some((col.clone(), val));
                 }
             }
             if let Expression::Column(col) = right.as_ref() {
-                if let Some(val) = extract_scalar_literal(left.as_ref()) {
+                if let Some(val) = extract_lit_or_param(left.as_ref(), params) {
                     return Some((col.clone(), val));
                 }
             }
@@ -392,6 +405,11 @@ pub(super) fn extract_eq_predicate(expr: &Expression) -> Option<(String, AstValu
         }
         _ => None,
     }
+}
+
+/// Extract a simple `field = value` from a predicate expression
+pub(super) fn extract_eq_predicate(expr: &Expression) -> Option<(String, AstValue)> {
+    extract_eq_predicate_with_params(expr, &[])
 }
 
 /// Extract a `field = literal` condition from either a direct equality or an `AND` conjunction.

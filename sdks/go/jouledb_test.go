@@ -58,14 +58,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"format":"gguf","span_count":2}`))
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
+		case "/api/v1/worlds/formats":
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":20}`))
+		case "/api/v1/semantic/cascade":
+			_, _ = w.Write([]byte(`{"ok":true,"oracle_calls_saved_pct":75.0}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.33.0" {
-		t.Fatalf("expected Version 0.33.0, got %s", Version)
+	if Version != "0.34.0" {
+		t.Fatalf("expected Version 0.34.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -122,6 +126,14 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	stree, err := c.StatWorldDirectoryTree(ctx, "w1", "/assets")
 	if err != nil || stree["ok"] != true {
 		t.Fatalf("stat directory tree error: %v", err)
+	}
+	fmts, err := c.ListWorldBinaryFormats(ctx)
+	if err != nil || fmts["ok"] != true {
+		t.Fatalf("list world binary formats error: %v", err)
+	}
+	cas, err := c.SemanticLotusCascade(ctx, "docs", "body", "flux pinning", 0.18, 0.68, 8)
+	if err != nil || cas["ok"] != true {
+		t.Fatalf("semantic lotus cascade error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

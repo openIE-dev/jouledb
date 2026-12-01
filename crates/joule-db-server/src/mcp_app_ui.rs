@@ -52,7 +52,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
-<title>JouleDB Studio — MCP App (v0.33.0)</title>
+<title>JouleDB Studio — MCP App (v0.34.0)</title>
 <style>
   :root {
     --bg-primary: var(--color-background-primary, #0d1117);
@@ -360,7 +360,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <div class="brand">
       <span class="brand-dot"></span>
       <span>JouleDB Studio</span>
-      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.33.0 &middot; 104 Tools</span>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.34.0 &middot; 108 Tools</span>
     </div>
     <div class="badges">
       <span class="badge" id="badge-rows">0 rows</span>
@@ -449,10 +449,11 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       <button class="btn" id="btn-world-fragments">CAS Fragments</button>
       <button class="btn" id="btn-world-locks">Successor Locks</button>
       <button class="btn" id="btn-world-media-spans">Media Spans</button>
+      <button class="btn" id="btn-world-bin-formats">20 Formats</button>
       <button class="btn" id="btn-world-dir-stats">Dir Index</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary)">
-      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Binary-first <code>FastCDC</code> + Sparse <code>Hole</code> CAS across 13 formats (<code>.gguf</code>, <code>.stl</code>, <code>.step</code>, <code>.mp4</code>, <code>.pdf</code>, <code>.sqlite</code>, <code>.safetensors</code>, <code>.glb</code>, <code>.wav</code>), <code>FlatDirIndex</code>, causal <code>SuccessorLock</code>s, <code>JMS1\x01</code> mitotic attractors, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
+      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Binary-first <code>FastCDC</code> + Sparse <code>Hole</code> CAS across 20 formats (<code>.gguf</code>, <code>.safetensors</code>, <code>.parquet</code>, <code>.arrow</code>, <code>.stl</code>, <code>.step</code>, <code>.glb</code>, <code>.mp4</code>, <code>.flac</code>, <code>.tiff</code>, <code>.pdf</code>, <code>.sqlite</code>, <code>.wasm</code>, <code>.elf</code>, <code>.zip</code>/<code>.usdz</code>), <code>FlatDirIndex</code>, causal <code>SuccessorLock</code>s, <code>Extended RaBitQ</code> (1/2/4/8-bit), <code>LOTUS SEM_CASCADE</code>, <code>JMS1\x01</code> mitotic attractors, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
     </div>
   </div>
 
@@ -906,6 +907,30 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     switchTab("sql");
     executeSql(sql);
   });
+  document.getElementById("btn-world-bin-formats").addEventListener("click", function() {
+    callTool("world.list_binary_formats", {}).then(function(res) {
+      var fmts = (res && res.structuredContent && res.structuredContent.formats) || [];
+      if (fmts.length > 0) {
+        state.columns = ["format", "domain", "extensions", "magic"];
+        state.rows = fmts.map(function(f) {
+          return [f.format, f.domain, (f.extensions || []).join(", "), f.magic];
+        });
+        switchTab("sql");
+        renderTable();
+        setStatus("Loaded " + fmts.length + " zero-tag binary CAS formats.", false);
+      } else {
+        var sql = "SELECT format, COUNT(*) AS spans, SUM(byte_len) AS total_bytes FROM sys_world_media_spans GROUP BY format";
+        document.getElementById("sql-input").value = sql;
+        switchTab("sql");
+        executeSql(sql);
+      }
+    }).catch(function() {
+      var sql = "SELECT format, COUNT(*) AS spans, SUM(byte_len) AS total_bytes FROM sys_world_media_spans GROUP BY format";
+      document.getElementById("sql-input").value = sql;
+      switchTab("sql");
+      executeSql(sql);
+    });
+  });
   document.getElementById("btn-world-dir-stats").addEventListener("click", function() {
     var sql = "SELECT * FROM sys_world_dir_stats";
     document.getElementById("sql-input").value = sql;
@@ -1004,7 +1029,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   // Perform `ui/initialize` handshake
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "JouleDB Studio", version: "0.33.0" },
+    appInfo: { name: "JouleDB Studio", version: "0.34.0" },
     appCapabilities: {}
   }).then(function(initRes) {
     if (initRes) {

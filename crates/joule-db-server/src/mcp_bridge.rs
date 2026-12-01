@@ -833,9 +833,13 @@ impl DatabaseToolHandler {
             "world.list_media_spans" => self.handle_world_list_media_spans(&request),
             "scholar.ingest_batch_fast" => self.handle_scholar_ingest_batch_fast(&request),
             "world.inspect_binary_header" => self.handle_world_inspect_binary_header(&request),
+            "world.list_binary_formats" => self.handle_world_list_binary_formats(&request),
+            "world.inspect_package_spans" => self.handle_world_inspect_package_spans(&request),
             "world.stat_directory_tree" => self.handle_world_stat_directory_tree(&request),
             "graph.personalized_pagerank" => self.handle_graph_personalized_pagerank(&request),
             "vector.acorn_filtered_search" => self.handle_vector_acorn_filtered_search(&request),
+            "vector.extended_rabitq_search" => self.handle_vector_extended_rabitq_search(&request),
+            "semantic.lotus_cascade" => self.handle_semantic_lotus_cascade(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -2899,6 +2903,203 @@ impl DatabaseToolHandler {
                 "SELECT * FROM sys_world_media_spans WHERE world = '{}' AND path = '{}'",
                 world.replace('\'', "''"),
                 path.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_world_list_binary_formats(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let catalog = crate::binary_media_cas::list_supported_binary_formats();
+        ToolCallResponse::success(request.id.clone(), catalog).with_energy(0.00001)
+    }
+
+    fn handle_world_inspect_package_spans(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: path");
+        };
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let max_spans = request
+            .arguments
+            .get("max_spans")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64)
+            .clamp(1, 4096) as usize;
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            return match crate::binary_media_cas::inspect_world_binary_header(&wrt, world, path) {
+                Ok(mut val) => {
+                    if let Some(obj) = val.as_object_mut()
+                        && let Some(arr) = obj.get_mut("spans").and_then(|s| s.as_array_mut())
+                        && arr.len() > max_spans
+                    {
+                        arr.truncate(max_spans);
+                    }
+                    ToolCallResponse::success(request.id.clone(), val).with_energy(0.00012)
+                }
+                Err(e) => ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INTERNAL_ERROR,
+                        message: e.message,
+                        data: None,
+                    },
+                ),
+            };
+        }
+        self.query_sql(
+            &request.id,
+            format!(
+                "SELECT * FROM sys_world_media_spans WHERE world = '{}' AND path = '{}' LIMIT {max_spans}",
+                world.replace('\'', "''"),
+                path.replace('\'', "''")
+            ),
+        )
+    }
+
+    fn handle_vector_extended_rabitq_search(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(table) = request.arguments.get("table").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: table");
+        };
+        let Some(query) = request.arguments.get("query").and_then(|v| v.as_array()) else {
+            return Self::missing(&request.id, "missing required parameter: query");
+        };
+        let col = request
+            .arguments
+            .get("column")
+            .and_then(|v| v.as_str())
+            .unwrap_or("embedding");
+        let bits = match request.arguments.get("bits").and_then(|v| v.as_u64()).unwrap_or(4) {
+            1 => 1u8,
+            2 | 3 => 2u8,
+            4..=6 => 4u8,
+            _ => 8u8,
+        };
+        let ensure_index = request
+            .arguments
+            .get("ensure_index")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let k = request
+            .arguments
+            .get("k")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(10)
+            .clamp(1, 1024);
+        let safe_table = sanitize_identifier(table);
+        let safe_col = sanitize_identifier(col);
+        if ensure_index {
+            let idx_name = format!("idx_{safe_table}_{safe_col}_exrq{bits}");
+            let _ = self.query_executor.execute(&crate::query::QueryRequest {
+                sql: format!(
+                    "CREATE INDEX IF NOT EXISTS {idx_name} ON {safe_table} USING extended_rabitq ({safe_col}) WITH (bits = {bits})"
+                ),
+                ..Default::default()
+            });
+        }
+        let literal = query
+            .iter()
+            .map(|v| {
+                v.as_f64()
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "0".into())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let where_sql = request
+            .arguments
+            .get("where_clause")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains(';'));
+        let sql = if let Some(pred) = where_sql {
+            format!(
+                "SELECT * FROM {safe_table} WHERE {pred} ORDER BY {safe_col} <=> '[{literal}]' LIMIT {k}"
+            )
+        } else {
+            format!("SELECT * FROM {safe_table} ORDER BY {safe_col} <=> '[{literal}]' LIMIT {k}")
+        };
+        let mut resp = self.query_sql(&request.id, sql);
+        if let Some(serde_json::Value::Object(ref mut obj)) = resp.result {
+            obj.insert("extended_rabitq_bits".into(), serde_json::json!(bits));
+        }
+        resp
+    }
+
+    fn handle_semantic_lotus_cascade(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(query) = request.arguments.get("query").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: query");
+        };
+        let tau_low = request
+            .arguments
+            .get("tau_low")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.18)
+            .clamp(0.0, 0.99);
+        let tau_high = request
+            .arguments
+            .get("tau_high")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.68)
+            .clamp(tau_low + 0.01, 1.0);
+        let top_k = request
+            .arguments
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16)
+            .clamp(1, 2048) as usize;
+        if let Some(cands) = request.arguments.get("candidates").and_then(|v| v.as_array())
+            && !cands.is_empty()
+        {
+            let mut pairs = Vec::with_capacity(cands.len());
+            for (idx, item) in cands.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    let cid = obj
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| idx.to_string());
+                    let txt = obj
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    pairs.push((cid, txt));
+                }
+            }
+            let receipt = joule_db_query::semantic_cascade::lotus_confidence_cascade(
+                &pairs,
+                query,
+                tau_low,
+                tau_high,
+                top_k,
+            );
+            let joules = (receipt.estimated_joules_uj as f64) * 1e-6;
+            return ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null),
+            )
+            .with_energy(joules);
+        }
+        let Some(table) = request.arguments.get("table").and_then(|v| v.as_str()) else {
+            return Self::missing(
+                &request.id,
+                "provide either `table` or non-empty `candidates`",
+            );
+        };
+        let col = request
+            .arguments
+            .get("column")
+            .and_then(|v| v.as_str())
+            .unwrap_or("body");
+        let safe_table = sanitize_identifier(table);
+        let safe_col = sanitize_identifier(col);
+        let safe_q = query.replace('\'', "''");
+        self.query_sql(
+            &request.id,
+            format!(
+                "SELECT * FROM SEM_CASCADE('{safe_table}', '{safe_col}', '{safe_q}', {tau_low}, {tau_high}, {top_k})"
             ),
         )
     }

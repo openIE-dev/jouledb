@@ -34,6 +34,59 @@ const NULL_CODE_U32: u32 = u32::MAX;
 const TEXT_FLAG_FSST: u8 = 0x80;
 const FSST_ESCAPE: u8 = 0xFF;
 
+const JCOL_FD_STRIPES: usize = 64;
+#[cfg(target_os = "linux")]
+const JCOL_FD_PER_STRIPE: usize = 32;
+#[cfg(not(target_os = "linux"))]
+const JCOL_FD_PER_STRIPE: usize = 4;
+
+fn jcol_fd_cache() -> &'static [std::sync::RwLock<Vec<(PathBuf, Arc<File>)>>; JCOL_FD_STRIPES] {
+    static CACHE: std::sync::OnceLock<
+        [std::sync::RwLock<Vec<(PathBuf, Arc<File>)>>; JCOL_FD_STRIPES],
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::array::from_fn(|_| std::sync::RwLock::new(Vec::new())))
+}
+
+#[inline]
+fn jcol_path_stripe(path: &Path) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    path.hash(&mut h);
+    (h.finish() as usize) & (JCOL_FD_STRIPES - 1)
+}
+
+fn open_jcol_cached(path: &Path) -> io::Result<Arc<File>> {
+    let stripe = &jcol_fd_cache()[jcol_path_stripe(path)];
+    if let Ok(guard) = stripe.read() {
+        for (p, f) in guard.iter() {
+            if p.as_path() == path {
+                return Ok(Arc::clone(f));
+            }
+        }
+    }
+    let opened = Arc::new(File::open(path)?);
+    if let Ok(mut guard) = stripe.write() {
+        for (p, f) in guard.iter() {
+            if p.as_path() == path {
+                return Ok(Arc::clone(f));
+            }
+        }
+        if guard.len() >= JCOL_FD_PER_STRIPE {
+            guard.remove(0);
+        }
+        guard.push((path.to_path_buf(), Arc::clone(&opened)));
+    }
+    Ok(opened)
+}
+
+fn evict_jcol_dir_cache(dir: &Path) {
+    for stripe in jcol_fd_cache() {
+        if let Ok(mut guard) = stripe.write() {
+            guard.retain(|(p, _)| !p.starts_with(dir));
+        }
+    }
+}
+
 struct FsstTable {
     syms: [[u8; 8]; 255],
     lens: [u8; 255],
@@ -2337,6 +2390,7 @@ impl DiskColumnTable {
 
     pub fn remove_table_files(db_path: &Path, table: &str) -> io::Result<()> {
         let dir = table_dir_path(db_path, table);
+        evict_jcol_dir_cache(&dir);
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
         }
@@ -2566,7 +2620,7 @@ impl DiskColumnTable {
             DiskColKind::Text => {}
             _ => return Ok(None),
         }
-        let file = File::open(&seg.path)?;
+        let file = open_jcol_cached(&seg.path)?;
         let raw = read_slice_at(&file, meta.offset, meta.byte_len as usize)?;
         if crc32_bytes(&raw) != meta.crc32 {
             return Err(io::Error::new(
@@ -2755,7 +2809,7 @@ impl DiskColumnTable {
         if cols_needed.is_empty() {
             return Ok(());
         }
-        let file = File::open(&seg.path)?;
+        let file = open_jcol_cached(&seg.path)?;
         let mut decoded = Vec::with_capacity(cols_needed.len());
         for &cn in cols_needed {
             if target.cols.contains_key(cn) {

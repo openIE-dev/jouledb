@@ -548,21 +548,22 @@ where
                     }
                 }
 
-                let plan = if let Some(cached) = conn_state.describe_cache.get(sql_cow.as_ref()) {
-                    cached.clone()
-                } else {
-                    let d = executor
-                        .describe_query(sql_cow.as_ref())
-                        .unwrap_or_else(|| (Vec::new(), None));
-                    let built = build_cached_describe_plan(sql_cow.as_ref(), d.0, d.1);
-                    if conn_state.describe_cache.len() >= 256 {
-                        conn_state.describe_cache.clear();
-                    }
-                    conn_state
-                        .describe_cache
-                        .insert(sql_cow.as_ref().to_string(), built.clone());
-                    built
-                };
+                let plan: Arc<CachedDescribePlan> =
+                    if let Some(cached) = conn_state.describe_cache.get(sql_cow.as_ref()) {
+                        Arc::clone(cached)
+                    } else {
+                        let d = executor
+                            .describe_query(sql_cow.as_ref())
+                            .unwrap_or_else(|| (Vec::new(), None));
+                        let built = Arc::new(build_cached_describe_plan(sql_cow.as_ref(), d.0, d.1));
+                        if conn_state.describe_cache.len() >= 256 {
+                            conn_state.describe_cache.clear();
+                        }
+                        conn_state
+                            .describe_cache
+                            .insert(sql_cow.as_ref().to_string(), Arc::clone(&built));
+                        built
+                    };
 
                 if stmt_name_cow.is_empty() && !has_custom_oid && param_count <= plan.total_params {
                     conn_state.unnamed_stmt = Some(UnnamedPreparedSlot {
@@ -604,11 +605,22 @@ where
                         });
                     } else {
                         let cache_name = stmt_name_cow.into_owned();
-                        conn_state.unnamed_stmt = conn_state.unnamed_stmt.take();
-                        conn_state.param_oids.insert(cache_name.clone(), oids);
+                        conn_state.param_oids.insert(cache_name.clone(), oids.clone());
                         conn_state.select_cols.insert(
                             cache_name.clone(),
                             plan.select_cols.as_ref().map(|a| a.to_vec()),
+                        );
+                        conn_state.named_stmts.insert(
+                            cache_name.clone(),
+                            UnnamedPreparedSlot {
+                                plan,
+                                custom_oids: if has_custom_oid {
+                                    Some(Arc::from(oids))
+                                } else {
+                                    None
+                                },
+                                total_params_override: Some(total_params),
+                            },
                         );
                         conn_state.prepared_statements.insert(
                             cache_name,
@@ -682,9 +694,19 @@ where
                         .unwrap_or(&[])
                 } else {
                     conn_state
-                        .param_oids
+                        .named_stmts
                         .get(stmt_cow.as_ref())
-                        .map(Vec::as_slice)
+                        .map(|u| {
+                            u.custom_oids
+                                .as_deref()
+                                .unwrap_or(u.plan.param_oids.as_ref())
+                        })
+                        .or_else(|| {
+                            conn_state
+                                .param_oids
+                                .get(stmt_cow.as_ref())
+                                .map(Vec::as_slice)
+                        })
                         .unwrap_or(&[])
                 };
 
@@ -771,10 +793,20 @@ where
                     }
                 }
 
-                if portal_cow.is_empty() && stmt_cow.is_empty() {
-                    if let Some(ref ustmt) = conn_state.unnamed_stmt {
+                // Zero-alloc fast path whenever binding the unnamed portal `""` — covers BOTH
+                // unnamed statements `""` AND named prepared statements (`_pg3_0` in `psycopg3` `prepare=True`)!
+                if portal_cow.is_empty() {
+                    let resolved_plan = if stmt_cow.is_empty() {
+                        conn_state.unnamed_stmt.as_ref().map(|u| Arc::clone(&u.plan))
+                    } else {
+                        conn_state
+                            .named_stmts
+                            .get(stmt_cow.as_ref())
+                            .map(|u| Arc::clone(&u.plan))
+                    };
+                    if let Some(plan) = resolved_plan {
                         conn_state.unnamed_portal = Some(UnnamedPortalSlot {
-                            plan: ustmt.plan.clone(),
+                            plan,
                             params,
                             result_formats,
                             described: None,
@@ -863,12 +895,26 @@ where
                         // Zero-allocation Describe fast path for unnamed portal `""`!
                         let fast_action = {
                             if let Some(ref up) = conn_state.unnamed_portal {
+                                let all_bin = !up.result_formats.is_empty()
+                                    && up.result_formats.iter().all(|&f| f == 1)
+                                    && up
+                                        .plan
+                                        .select_cols
+                                        .as_ref()
+                                        .is_some_and(|tc| {
+                                            up.result_formats.len() == 1
+                                                || up.result_formats.len() == tc.len()
+                                        });
                                 if !up.plan.returns_rows {
                                     Some((None, None, None))
                                 } else if up.result_formats.is_empty()
                                     && let Some(ref frame) = up.plan.prebuilt_text_row_desc
                                 {
                                     Some((Some(Arc::clone(frame)), None, None))
+                                } else if all_bin
+                                    && let Some(ref bframe) = up.plan.prebuilt_bin_row_desc
+                                {
+                                    Some((Some(Arc::clone(bframe)), None, None))
                                 } else if let Some(ref typed_cols) = up.plan.select_cols {
                                     Some((
                                         None,
@@ -951,11 +997,13 @@ where
                         }
                     }
 
-                    let name = name_cow.into_owned();
                     if describe_type == b'S' {
-                        if name.is_empty()
-                            && let Some(ref ustmt) = conn_state.unnamed_stmt
-                        {
+                        let cached_stmt = if name_cow.is_empty() {
+                            conn_state.unnamed_stmt.as_ref()
+                        } else {
+                            conn_state.named_stmts.get(name_cow.as_ref())
+                        };
+                        if let Some(ustmt) = cached_stmt {
                             let param_count = ustmt
                                 .total_params_override
                                 .unwrap_or(ustmt.plan.total_params);
@@ -993,6 +1041,7 @@ where
                             }
                             continue;
                         }
+                        let name = name_cow.into_owned();
                         // Describe Statement — send ParameterDescription + RowDescription
                         let param_count = conn_state
                             .prepared_statements
@@ -1035,6 +1084,7 @@ where
                             }
                         }
                     } else {
+                        let name = name_cow.into_owned();
                         let row_portal = conn_state.portals.get(&name).and_then(|p| {
                             returns_rows(&p.sql).then(|| {
                                 let static_cols = conn_state
@@ -1350,6 +1400,8 @@ where
                     if close_type == b'S' {
                         if cname.is_empty() {
                             conn_state.unnamed_stmt = None;
+                        } else {
+                            conn_state.named_stmts.remove(cname.as_ref());
                         }
                         conn_state.prepared_statements.remove(cname.as_ref());
                         conn_state.param_oids.remove(cname.as_ref());
@@ -2119,6 +2171,7 @@ fn run_statement_inner(
             if matches!(first, "CREATE" | "DROP" | "ALTER" | "TRUNCATE") {
                 conn_state.describe_cache.clear();
                 conn_state.select_cols.clear();
+                conn_state.named_stmts.clear();
                 conn_state.unnamed_stmt = None;
                 conn_state.unnamed_portal = None;
             }
@@ -2134,12 +2187,15 @@ fn run_statement_inner(
                     conn_state.param_oids.clear();
                     conn_state.select_cols.clear();
                     conn_state.describe_cache.clear();
+                    conn_state.named_stmts.clear();
                     conn_state.unnamed_stmt = None;
                     conn_state.unnamed_portal = None;
                     conn_state.active_branch = None;
                 } else {
                     if name.is_empty() {
                         conn_state.unnamed_stmt = None;
+                    } else {
+                        conn_state.named_stmts.remove(&name);
                     }
                     conn_state.prepared_statements.remove(&name);
                     conn_state.param_oids.remove(&name);
@@ -3536,8 +3592,130 @@ async fn write_data_row_fmt<W: AsyncWriteExt + Unpin>(
     if formats.iter().all(|f| *f == 0) {
         return write_data_row(writer, row).await;
     }
+    let mut stack_frame = [0u8; 256];
+    stack_frame[0] = b'D';
+    let ncols_be = (row.len() as i16).to_be_bytes();
+    stack_frame[5] = ncols_be[0];
+    stack_frame[6] = ncols_be[1];
+    let mut sp = 7usize;
+    let mut overflow = false;
+    let mut int_buf = [0u8; 24];
+
+    for (i, v) in row.iter().enumerate() {
+        if v.is_null() {
+            if sp + 4 > stack_frame.len() {
+                overflow = true;
+                break;
+            }
+            stack_frame[sp..sp + 4].copy_from_slice(&(-1i32).to_be_bytes());
+            sp += 4;
+            continue;
+        }
+        if result_format(formats, i) == 1 {
+            match (oids.get(i).copied().unwrap_or(25), v) {
+                (16, serde_json::Value::Bool(b)) => {
+                    if sp + 5 > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&1i32.to_be_bytes());
+                    stack_frame[sp + 4] = *b as u8;
+                    sp += 5;
+                }
+                (23, serde_json::Value::Number(n)) => {
+                    if sp + 8 > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&4i32.to_be_bytes());
+                    stack_frame[sp + 4..sp + 8]
+                        .copy_from_slice(&(n.as_i64().unwrap_or(0) as i32).to_be_bytes());
+                    sp += 8;
+                }
+                (20, serde_json::Value::Number(n)) => {
+                    if sp + 12 > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&8i32.to_be_bytes());
+                    stack_frame[sp + 4..sp + 12]
+                        .copy_from_slice(&n.as_i64().unwrap_or(0).to_be_bytes());
+                    sp += 12;
+                }
+                (701, serde_json::Value::Number(n)) => {
+                    if sp + 12 > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&8i32.to_be_bytes());
+                    stack_frame[sp + 4..sp + 12]
+                        .copy_from_slice(&n.as_f64().unwrap_or(0.0).to_be_bytes());
+                    sp += 12;
+                }
+                (_, serde_json::Value::String(s)) => {
+                    let sb = s.as_bytes();
+                    if sp + 4 + sb.len() > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&(sb.len() as i32).to_be_bytes());
+                    stack_frame[sp + 4..sp + 4 + sb.len()].copy_from_slice(sb);
+                    sp += 4 + sb.len();
+                }
+                _ => {
+                    overflow = true;
+                    break;
+                }
+            }
+        } else {
+            match v {
+                serde_json::Value::Number(n) if n.as_i64().is_some() => {
+                    let ib = fmt_i64_stack(n.as_i64().unwrap_or(0), &mut int_buf);
+                    if sp + 4 + ib.len() > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&(ib.len() as i32).to_be_bytes());
+                    stack_frame[sp + 4..sp + 4 + ib.len()].copy_from_slice(ib);
+                    sp += 4 + ib.len();
+                }
+                serde_json::Value::String(s) => {
+                    let sb = s.as_bytes();
+                    if sp + 4 + sb.len() > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&(sb.len() as i32).to_be_bytes());
+                    stack_frame[sp + 4..sp + 4 + sb.len()].copy_from_slice(sb);
+                    sp += 4 + sb.len();
+                }
+                serde_json::Value::Bool(b) => {
+                    if sp + 5 > stack_frame.len() {
+                        overflow = true;
+                        break;
+                    }
+                    stack_frame[sp..sp + 4].copy_from_slice(&1i32.to_be_bytes());
+                    stack_frame[sp + 4] = if *b { b't' } else { b'f' };
+                    sp += 5;
+                }
+                _ => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+    }
+    if !overflow {
+        let len_be = ((sp - 1) as i32).to_be_bytes();
+        stack_frame[1..5].copy_from_slice(&len_be);
+        return writer
+            .write_all(&stack_frame[..sp])
+            .await
+            .map_err(|e| PgWireError::Io(e.to_string()));
+    }
+
     let mut body = Vec::new();
-    body.extend_from_slice(&(row.len() as i16).to_be_bytes());
+    body.extend_from_slice(&ncols_be);
     for (i, v) in row.iter().enumerate() {
         if v.is_null() {
             body.extend_from_slice(&(-1i32).to_be_bytes());
@@ -4208,12 +4386,14 @@ struct CachedDescribePlan {
     col_oids: Option<Arc<[i32]>>,
     /// Complete wire frame `[b'T', len(4), ncols(2), ...]` for default text-format `Describe` (`0` allocs!)
     prebuilt_text_row_desc: Option<Arc<[u8]>>,
+    /// Complete wire frame `[b'T', len(4), ncols(2), ...]` for all-binary (`format = 1`) `Describe` (`0` allocs!)
+    prebuilt_bin_row_desc: Option<Arc<[u8]>>,
 }
 
-/// Inline zero-hash, zero-String-key slot for the unnamed prepared statement `""`
+/// Inline zero-hash, zero-String-key slot for prepared statements (`""` or named `_pg3_*`)
 #[derive(Debug, Clone)]
 struct UnnamedPreparedSlot {
-    plan: CachedDescribePlan,
+    plan: Arc<CachedDescribePlan>,
     custom_oids: Option<Arc<[i32]>>,
     total_params_override: Option<usize>,
 }
@@ -4221,7 +4401,7 @@ struct UnnamedPreparedSlot {
 /// Inline zero-hash, zero-String-key slot for the unnamed portal `""`
 #[derive(Debug, Clone)]
 struct UnnamedPortalSlot {
-    plan: CachedDescribePlan,
+    plan: Arc<CachedDescribePlan>,
     params: Vec<serde_json::Value>,
     result_formats: Vec<i16>,
     described: Option<Result<QueryResponse, QueryErrorResponse>>,
@@ -4233,6 +4413,7 @@ struct ConnectionState {
     prepared_statements: PreparedStatementCache,
     portals: HashMap<String, Portal>,
     unnamed_stmt: Option<UnnamedPreparedSlot>,
+    named_stmts: rustc_hash::FxHashMap<String, UnnamedPreparedSlot>,
     unnamed_portal: Option<UnnamedPortalSlot>,
     transaction_status: u8, // b'I' = idle, b'T' = in transaction, b'E' = error
     /// Whether the client issued an explicit BEGIN (tracks T→E transitions)
@@ -4247,8 +4428,8 @@ struct ConnectionState {
     param_oids: HashMap<String, Vec<i32>>,
     /// Statically inferred result `(col_name, oid)` metadata cached at Parse time
     select_cols: HashMap<String, Option<Vec<(String, i32)>>>,
-    /// Per-SQL cached `CachedDescribePlan` across repeated `Parse` of unnamed statements
-    describe_cache: HashMap<String, CachedDescribePlan>,
+    /// Per-SQL cached `Arc<CachedDescribePlan>` across repeated `Parse` messages
+    describe_cache: HashMap<String, Arc<CachedDescribePlan>>,
     /// Active Copy-on-Write SQL branch selected via `USE BRANCH` or `SET jouledb.branch`
     active_branch: Option<String>,
     /// Connection-scoped guardrail key for `SET jouledb.*` agent safety policies
@@ -4417,6 +4598,7 @@ impl ConnectionState {
             prepared_statements: PreparedStatementCache::new(256),
             portals: HashMap::new(),
             unnamed_stmt: None,
+            named_stmts: rustc_hash::FxHashMap::default(),
             unnamed_portal: None,
             transaction_status: b'I',
             in_explicit_transaction: false,
@@ -4437,6 +4619,7 @@ impl ConnectionState {
             prepared_statements: PreparedStatementCache::new(256),
             portals: HashMap::new(),
             unnamed_stmt: None,
+            named_stmts: rustc_hash::FxHashMap::default(),
             unnamed_portal: None,
             transaction_status: b'I',
             in_explicit_transaction: false,
@@ -4679,40 +4862,51 @@ fn build_cached_describe_plan(
         poids.resize(total_params, 0);
     }
     let rows_flag = returns_rows(sql);
-    let (select_cols, col_oids, prebuilt_text_row_desc) = match inferred_select_cols {
-        Some(typed_cols) => {
-            let coids: Vec<i32> = typed_cols.iter().map(|(_, o)| *o).collect();
-            let mut body = Vec::with_capacity(2 + typed_cols.len() * 24);
-            body.extend_from_slice(&(typed_cols.len() as i16).to_be_bytes());
-            for (col, oid) in &typed_cols {
-                body.extend_from_slice(col.as_bytes());
-                body.push(0);
-                body.extend_from_slice(&0i32.to_be_bytes());
-                body.extend_from_slice(&0i16.to_be_bytes());
-                body.extend_from_slice(&oid.to_be_bytes());
-                let size: i16 = match *oid {
-                    16 => 1,
-                    23 => 4,
-                    20 | 701 => 8,
-                    _ => -1,
-                };
-                body.extend_from_slice(&size.to_be_bytes());
-                body.extend_from_slice(&(-1i32).to_be_bytes());
-                body.extend_from_slice(&0i16.to_be_bytes());
+    let (select_cols, col_oids, prebuilt_text_row_desc, prebuilt_bin_row_desc) =
+        match inferred_select_cols {
+            Some(typed_cols) => {
+                let coids: Vec<i32> = typed_cols.iter().map(|(_, o)| *o).collect();
+                let mut body = Vec::with_capacity(2 + typed_cols.len() * 24);
+                let mut bin_body = Vec::with_capacity(2 + typed_cols.len() * 24);
+                let ncols_be = (typed_cols.len() as i16).to_be_bytes();
+                body.extend_from_slice(&ncols_be);
+                bin_body.extend_from_slice(&ncols_be);
+                for (col, oid) in &typed_cols {
+                    let size: i16 = match *oid {
+                        16 => 1,
+                        23 => 4,
+                        20 | 701 => 8,
+                        _ => -1,
+                    };
+                    for (dst, fmt_code) in [(&mut body, 0i16), (&mut bin_body, 1i16)] {
+                        dst.extend_from_slice(col.as_bytes());
+                        dst.push(0);
+                        dst.extend_from_slice(&0i32.to_be_bytes());
+                        dst.extend_from_slice(&0i16.to_be_bytes());
+                        dst.extend_from_slice(&oid.to_be_bytes());
+                        dst.extend_from_slice(&size.to_be_bytes());
+                        dst.extend_from_slice(&(-1i32).to_be_bytes());
+                        dst.extend_from_slice(&fmt_code.to_be_bytes());
+                    }
+                }
+                let len_be = ((body.len() as i32) + 4).to_be_bytes();
+                let mut frame = Vec::with_capacity(5 + body.len());
+                frame.push(b'T');
+                frame.extend_from_slice(&len_be);
+                frame.extend_from_slice(&body);
+                let mut bin_frame = Vec::with_capacity(5 + bin_body.len());
+                bin_frame.push(b'T');
+                bin_frame.extend_from_slice(&len_be);
+                bin_frame.extend_from_slice(&bin_body);
+                (
+                    Some(Arc::from(typed_cols)),
+                    Some(Arc::from(coids)),
+                    Some(Arc::from(frame)),
+                    Some(Arc::from(bin_frame)),
+                )
             }
-            let len_be = ((body.len() as i32) + 4).to_be_bytes();
-            let mut frame = Vec::with_capacity(5 + body.len());
-            frame.push(b'T');
-            frame.extend_from_slice(&len_be);
-            frame.extend_from_slice(&body);
-            (
-                Some(Arc::from(typed_cols)),
-                Some(Arc::from(coids)),
-                Some(Arc::from(frame)),
-            )
-        }
-        None => (None, None, None),
-    };
+            None => (None, None, None, None),
+        };
     CachedDescribePlan {
         sql_arc: Arc::from(sql),
         param_oids: Arc::from(poids),
@@ -4721,6 +4915,7 @@ fn build_cached_describe_plan(
         select_cols,
         col_oids,
         prebuilt_text_row_desc,
+        prebuilt_bin_row_desc,
     }
 }
 

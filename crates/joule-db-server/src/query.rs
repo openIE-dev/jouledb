@@ -1228,6 +1228,220 @@ impl SimpleQueryExecutor {
             energy_receipt: None,
         }))
     }
+
+    /// Execute `SELECT * FROM SEM_CASCADE('<table>', '<text_col>', '<query>' [, <tau_low>, <tau_high>, <top_k>])`
+    /// (`VLDB 2025 LOTUS` calibrated two-threshold semantic proxy cascade over any SQL table).
+    pub fn try_execute_sem_cascade_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let fn_pos = lower.find("sem_cascade(")?;
+        let prefix = lower[..fn_pos].trim_end();
+        let is_from_tvf = prefix.is_empty()
+            || prefix == "select"
+            || prefix.ends_with(" from")
+            || prefix.ends_with("\nfrom")
+            || prefix.ends_with("\tfrom");
+        if !is_from_tvf {
+            return None;
+        }
+        let args_start = fn_pos + "sem_cascade(".len();
+        let rest = &trimmed[args_start..];
+        let mut depth = 1i32;
+        let mut in_sq = false;
+        let mut close_rel = None;
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let mut ci = 0usize;
+        while ci < chars.len() {
+            let (bi, ch) = chars[ci];
+            if ch == '\'' {
+                if in_sq && ci + 1 < chars.len() && chars[ci + 1].1 == '\'' {
+                    ci += 2;
+                    continue;
+                }
+                in_sq = !in_sq;
+            } else if !in_sq {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_rel = Some(bi);
+                        break;
+                    }
+                }
+            }
+            ci += 1;
+        }
+        let close_pos = close_rel?;
+        let arg_body = &rest[..close_pos];
+        let mut raw_args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut sq = false;
+        let achars: Vec<char> = arg_body.chars().collect();
+        let mut ai = 0usize;
+        while ai < achars.len() {
+            let c = achars[ai];
+            if c == '\'' {
+                if sq && ai + 1 < achars.len() && achars[ai + 1] == '\'' {
+                    cur.push('\'');
+                    ai += 2;
+                    continue;
+                }
+                sq = !sq;
+            } else if c == ',' && !sq {
+                raw_args.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+            ai += 1;
+        }
+        if !cur.trim().is_empty() {
+            raw_args.push(cur.trim().to_string());
+        }
+        if raw_args.len() < 3 || raw_args.len() > 6 {
+            return Some(Err(QueryErrorResponse::syntax_error(
+                "SEM_CASCADE expects (table, text_col, query [, tau_low, tau_high, top_k])",
+                1,
+                fn_pos + 1,
+            )));
+        }
+        let tbl = raw_args[0].trim_matches('"').trim();
+        let text_col = raw_args[1].trim_matches('"').trim();
+        let valid_ident = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        };
+        if !valid_ident(tbl) || !valid_ident(text_col) {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "SEM_CASCADE: invalid table or column identifier",
+            )));
+        }
+        let query_text = raw_args[2].clone();
+        let tau_low = raw_args
+            .get(3)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.18);
+        let tau_high = raw_args
+            .get(4)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.72);
+        let mut top_k = raw_args
+            .get(5)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 10_000);
+        let after_paren = rest[close_pos + 1..].trim();
+        if let Some(lim_pos) = after_paren.to_ascii_lowercase().find("limit ") {
+            let lim_tok: String = after_paren[lim_pos + 6..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(ov) = lim_tok.parse::<usize>() {
+                top_k = ov.clamp(1, 10_000);
+            }
+        }
+
+        let sub_req = QueryRequest {
+            sql: format!("SELECT * FROM {tbl}"),
+            params: HashMap::new(),
+            args: Vec::new(),
+            explain: false,
+            limit: None,
+            session_id: session_id.map(str::to_string),
+            query_timeout_ms: None,
+            branch_id: None,
+            tenant_id: None,
+        };
+        let src_resp = match self.execute(&sub_req) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(text_idx) = src_resp
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(text_col))
+        else {
+            return Some(Err(QueryErrorResponse::execution_error(&format!(
+                "SEM_CASCADE: column '{text_col}' not found in table '{tbl}'"
+            ))));
+        };
+        let id_idx = src_resp
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("id"))
+            .unwrap_or(0);
+
+        let mut cands: Vec<(String, String)> = Vec::with_capacity(src_resp.rows.len());
+        for (ri, r) in src_resp.rows.iter().enumerate() {
+            let txt = match r.get(text_idx) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Null) | None => continue,
+                Some(other) => other.to_string(),
+            };
+            let rid = match r.get(id_idx) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => (ri + 1).to_string(),
+            };
+            cands.push((rid, txt));
+        }
+
+        let receipt = joule_db_query::semantic_cascade::lotus_confidence_cascade(
+            &cands,
+            &query_text,
+            tau_low,
+            tau_high,
+            top_k,
+        );
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .hits
+            .into_iter()
+            .enumerate()
+            .map(|(rk, h)| {
+                vec![
+                    serde_json::json!((rk + 1) as i64),
+                    serde_json::json!(h.row_id),
+                    serde_json::json!((h.final_score * 1e6).round() / 1e6),
+                    serde_json::json!((h.proxy_score * 1e6).round() / 1e6),
+                    serde_json::json!(h.tier_used),
+                    serde_json::json!(receipt.oracle_calls_saved_pct),
+                    serde_json::json!(h.text),
+                ]
+            })
+            .collect();
+
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "rank".to_string(),
+                "row_id".to_string(),
+                "score".to_string(),
+                "proxy_score".to_string(),
+                "tier_used".to_string(),
+                "oracle_saved_pct".to_string(),
+                "text".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("LOTUS_Confidence_Cascade".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
 }
 
 impl Default for SimpleQueryExecutor {
@@ -3016,6 +3230,22 @@ impl SimpleQueryExecutor {
             }
         }
 
+        // Native VLDB 2025 LOTUS Calibrated Semantic Cascade SQL TVF (`SELECT * FROM SEM_CASCADE(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_cascade(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(cas_res) = self.try_execute_sem_cascade_sql(
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            ) {
+                return cas_res;
+            }
+        }
+
         let parsed_row_lock = if sql.len() >= 11 && contains_for_row_lock_hint(sql) {
             parse_trailing_row_lock(sql)
         } else {
@@ -3154,16 +3384,64 @@ impl SimpleQueryExecutor {
             None
         };
 
+        let mut params_already_bound = false;
         if !request.args.is_empty()
             && let Some(ref rc_parsed) = rc_stmt_slot
         {
-            if let Some(bound) = Self::bind_statement_params(rc_parsed, &request.args) {
-                owned_stmt_slot = Some(bound);
-            } else {
-                let sub_sql = substitute_sql_args_fallback(sql, &request.args);
-                let bound_fallback = parse_sql_cached(&sub_sql)
-                    .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?;
-                owned_stmt_slot = Some(bound_fallback);
+            // Zero-AST-clone fast path #1: parameterized point/agg `SELECT ... WHERE col = $1` (`70%` of OLTP!)
+            if !explain
+                && request.session_id.is_none()
+                && self.raft_node.get().is_none()
+                && let SqlStatement::Select(q) = rc_parsed.as_ref()
+                && q.where_clause.is_some()
+                && let Some(tname) = q.from.as_ref().and_then(|f| f.table_name())
+                && tname != "holographic"
+                && tname != "kv"
+                && !self.amorphic.has_computed_columns(tname)
+                && !self.amorphic.has_decimal_columns(tname)
+                && let Some((columns, rows, truncated)) = self
+                    .amorphic
+                    .try_direct_indexed_eq_query_with_params(q, &request.args, request.limit)
+            {
+                if track_stages {
+                    crate::energy_executor::end_stage();
+                }
+                return Ok(QueryResponse {
+                    columns,
+                    rows,
+                    affected_rows: None,
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    truncated,
+                    warnings: Vec::new(),
+                    energy_joules: None,
+                    power_watts: None,
+                    device_target: None,
+                    algorithm_type: None,
+                    session_id: None,
+                    viz_hint: None,
+                    energy_receipt: None,
+                });
+            }
+
+            // Zero-AST-clone fast path #2: parameterized `INSERT INTO t (...) VALUES ($1, ...)` (`0` `InsertStatement` clone!)
+            let can_eval_insert_directly = matches!(
+                rc_parsed.as_ref(),
+                SqlStatement::Insert(ins)
+                    if matches!(ins.source, joule_db_query::sql::InsertSource::Values(_))
+                        && ins.on_conflict.is_none()
+                        && self.raft_node.get().is_none()
+            );
+            if !can_eval_insert_directly {
+                if let Some(bound) = Self::bind_statement_params(rc_parsed, &request.args) {
+                    owned_stmt_slot = Some(bound);
+                    params_already_bound = true;
+                } else {
+                    let sub_sql = substitute_sql_args_fallback(sql, &request.args);
+                    let bound_fallback = parse_sql_cached(&sub_sql)
+                        .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?;
+                    owned_stmt_slot = Some(bound_fallback);
+                    params_already_bound = true;
+                }
             }
         }
 
@@ -3264,9 +3542,14 @@ impl SimpleQueryExecutor {
         if track_stages {
             crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Execute);
         }
+        let exec_params: &[serde_json::Value] = if params_already_bound {
+            &[]
+        } else {
+            &request.args
+        };
         let mut result = self.execute_statement(
             effective_stmt,
-            &request.args,
+            exec_params,
             request.limit,
             start,
             request.session_id.as_deref(),
@@ -6552,7 +6835,7 @@ impl SimpleQueryExecutor {
                         }
                         Some(materialize_subqueries(wc, &tables_ctx))
                     } else {
-                        Some(wc.clone())
+                        None
                     }
                 } else {
                     None
@@ -6745,7 +7028,7 @@ impl SimpleQueryExecutor {
                         }
                         Some(materialize_subqueries(wc, &tables_ctx))
                     } else {
-                        Some(wc.clone())
+                        None
                     }
                 } else {
                     None

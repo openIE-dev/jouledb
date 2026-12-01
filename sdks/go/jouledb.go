@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.33.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.34.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.33.0"
+const Version = "0.34.0"
 
-// Client connects to a JouleDB v0.33.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.34.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -325,5 +325,29 @@ func (c *Client) StatWorldDirectoryTree(ctx context.Context, world, prefix strin
 	}
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/"+url.PathEscape(world)+"/fs/stat-tree?prefix="+url.QueryEscape(prefix), nil, &out)
+	return out, err
+}
+
+// ListWorldBinaryFormats lists all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS.
+func (c *Client) ListWorldBinaryFormats(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/formats", nil, &out)
+	return out, err
+}
+
+// SemanticLotusCascade executes VLDB 2025 LOTUS calibrated two-threshold (tauLow, tauHigh) semantic confidence cascade.
+func (c *Client) SemanticLotusCascade(ctx context.Context, table, column, query string, tauLow, tauHigh float64, topK int) (map[string]any, error) {
+	if topK <= 0 {
+		topK = 16
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/semantic/cascade", map[string]any{
+		"table":    table,
+		"column":   column,
+		"query":    query,
+		"tau_low":  tauLow,
+		"tau_high": tauHigh,
+		"top_k":    topK,
+	}, &out)
 	return out, err
 }

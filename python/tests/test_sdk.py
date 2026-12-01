@@ -249,6 +249,10 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/worlds/formats":
+                self.wfile.write(
+                    _json.dumps({"ok": True, "format_count": 20, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                )
 
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
@@ -378,12 +382,25 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/semantic/cascade":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "receipt": {
+                                "total_candidates": 4,
+                                "oracle_calls_saved_pct": 75.0,
+                                "hits": [{"row_id": "doc-1", "tier": "tier0_proxy_accept"}],
+                            },
+                        }
+                    ).encode("utf-8")
+                )
 
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.33.0"
+        assert jouledb.__version__ == "0.34.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -420,6 +437,10 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         assert pf["partition_transfer"]["payload_bytes_copied"] == 0
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
+        fmts = conn.world_list_binary_formats()
+        assert fmts["format_count"] == 20
+        cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
+        assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
     finally:
         srv.shutdown()
         srv.server_close()

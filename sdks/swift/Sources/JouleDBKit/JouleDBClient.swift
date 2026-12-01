@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.33.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.34.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.33.0"
+    public static let version = "0.34.0"
     private let baseURL: URL
     private let token: String?
 
@@ -134,6 +134,21 @@ public actor JouleDBClient {
         let w = world.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? world
         let pfx = prefix.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? prefix
         return try await getJSON(path: "/api/v1/worlds/\(w)/fs/stat-tree?prefix=\(pfx)")
+    }
+
+    public func listWorldBinaryFormats() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/worlds/formats")
+    }
+
+    public func semanticLotusCascade(table: String, column: String = "body", query: String, tauLow: Double = 0.18, tauHigh: Double = 0.68, topK: Int = 16) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/semantic/cascade", body: [
+            "table": table,
+            "column": column,
+            "query": query,
+            "tau_low": tauLow,
+            "tau_high": tauHigh,
+            "top_k": topK,
+        ])
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

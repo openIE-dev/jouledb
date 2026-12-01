@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.33.0 client query, Lore binary CAS & media spans, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.33.0");
+test("@openie/jouledb v0.34.0 client query, Lore 20-format binary CAS, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.34.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -99,6 +99,10 @@ test("@openie/jouledb v0.33.0 client query, Lore binary CAS & media spans, world
       res.end(JSON.stringify({ ok: true, format: "gguf", span_count: 2 }));
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
+    } else if (req.url === "/api/v1/worlds/formats") {
+      res.end(JSON.stringify({ ok: true, format_count: 20, formats: [{ format: "parquet" }] }));
+    } else if (req.url === "/api/v1/semantic/cascade") {
+      res.end(JSON.stringify({ ok: true, receipt: { oracle_calls_saved_pct: 75.0 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -173,6 +177,10 @@ test("@openie/jouledb v0.33.0 client query, Lore binary CAS & media spans, world
     assert.equal(insp.format, "gguf");
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
+    const fmts = await db.listWorldBinaryFormats();
+    assert.equal(fmts.format_count, 20);
+    const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
+    assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

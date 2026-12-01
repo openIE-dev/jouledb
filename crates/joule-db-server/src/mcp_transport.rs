@@ -1434,13 +1434,31 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch (.gguf, .safetensors, .stl, .step, .glb, .obj, .mp4, .wav, .png, .bmp, .ppm, .pdf, .sqlite), reading only header chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 20 formats (.gguf, .safetensors, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "world": { "type": "string", "description": "WorldCommit branch name (default 'main')" },
                 "path": { "type": "string", "description": "Virtual file path inside the world (e.g. '/models/llama.gguf')" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.list_binary_formats",
+        "List all 20 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering ML weights, columnar Parquet/Arrow, CAD/3D, GeoTIFF, FLAC/WAV/MP4, PDF, SQLite, WASM, ELF, and ZIP/USDZ/MCPB archives)",
+        serde_json::json!({ "type": "object", "properties": {} }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_package_spans",
+        "Sparse archive, bytecode, and columnar span inspector for .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx Central Directories, .wasm LEB128 sections, .parquet/.arrow footers, and .elf headers with seekable WebDAV HTTP 206 byte-range URIs",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "WorldCommit branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual package/archive/module path inside the world" },
+                "max_spans": { "type": "integer", "description": "Optional cap on returned sub-file spans (default 64)" }
             }
         }),
     ));
@@ -1481,6 +1499,40 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
                 "query": { "type": "array", "description": "Query embedding vector", "items": { "type": "number" } },
                 "where_clause": { "type": "string", "description": "Optional SQL WHERE predicate pushed into ACORN-2 2-hop graph traversal" },
                 "k": { "type": "integer", "description": "Number of nearest neighbors to return (default 10)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "vector.extended_rabitq_search",
+        "Execute SIGMOD 2025 Extended RaBitQ multi-bit (1/2/4/8-bit) FWHT lattice-quantized vector search with optional on-the-fly CREATE INDEX ... USING extended_rabitq WITH (bits = B) creation",
+        serde_json::json!({
+            "type": "object",
+            "required": ["table", "query"],
+            "properties": {
+                "table": { "type": "string", "description": "SQL table containing the vector column" },
+                "column": { "type": "string", "description": "Vector column name (default 'embedding')" },
+                "query": { "type": "array", "description": "Query embedding vector", "items": { "type": "number" } },
+                "bits": { "type": "integer", "description": "Extended RaBitQ bit-width per dimension: 1, 2, 4, or 8 (default 4)" },
+                "ensure_index": { "type": "boolean", "description": "Ensure an extended_rabitq index exists before querying (default false)" },
+                "where_clause": { "type": "string", "description": "Optional SQL WHERE filter" },
+                "k": { "type": "integer", "description": "Number of nearest neighbors to return (default 10)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "semantic.lotus_cascade",
+        "Execute VLDB 2025 LOTUS calibrated two-threshold (tau_low, tau_high) semantic confidence cascade via SEM_CASCADE(table, column, query, tau_low, tau_high, top_k) or inline candidate pairs, reporting tier decisions and oracle calls saved",
+        serde_json::json!({
+            "type": "object",
+            "required": ["query"],
+            "properties": {
+                "table": { "type": "string", "description": "SQL table name (optional when `candidates` array is supplied)" },
+                "column": { "type": "string", "description": "Text column name (default 'body')" },
+                "candidates": { "type": "array", "description": "Optional inline [{id, text}] candidate documents", "items": { "type": "object" } },
+                "query": { "type": "string", "description": "Natural-language semantic hypothesis or search query" },
+                "tau_low": { "type": "number", "description": "Lower proxy threshold below which candidates are pruned at Tier 0 (default 0.18)" },
+                "tau_high": { "type": "number", "description": "Upper proxy threshold above which candidates are accepted at Tier 0 without Tier 2 oracle (default 0.68)" },
+                "top_k": { "type": "integer", "description": "Maximum ranked matches to return (default 16)" }
             }
         }),
     ));

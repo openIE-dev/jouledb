@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.33.0"
+__version__ = "0.34.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1290,6 +1290,35 @@ class Connection:
         safe_tbl = edge_table.replace("'", "''")
         safe_seed = seed_entity.replace("'", "''")
         return self.execute(f"SELECT * FROM GRAPH_PPR('{safe_tbl}', '{safe_seed}', {float(alpha)}, {int(top_k)})")
+
+    def world_list_binary_formats(self) -> Dict[str, Any]:
+        """List all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS."""
+        return self._json_request("GET", "/api/v1/worlds/formats")
+
+    def semantic_lotus_cascade(
+        self,
+        query: str,
+        table: Optional[str] = None,
+        column: str = "body",
+        candidates: Optional[List[Dict[str, str]]] = None,
+        tau_low: float = 0.18,
+        tau_high: float = 0.68,
+        top_k: int = 16,
+    ) -> Dict[str, Any]:
+        """Execute VLDB 2025 LOTUS calibrated two-threshold (tau_low, tau_high) semantic confidence cascade."""
+        return self._json_request(
+            "POST",
+            "/api/v1/semantic/cascade",
+            {
+                "table": table,
+                "column": column,
+                "candidates": candidates or [],
+                "query": query,
+                "tau_low": float(tau_low),
+                "tau_high": float(tau_high),
+                "top_k": int(top_k),
+            },
+        )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.33.0
+ * @openie/jouledb v0.34.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.33.0";
+export const VERSION = "0.34.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -505,6 +505,24 @@ export class JouleDBClient {
     const safeTbl = String(edgeTable).replace(/'/g, "''");
     const safeSeed = String(seedEntity).replace(/'/g, "''");
     return this.query(`SELECT * FROM GRAPH_PPR('${safeTbl}', '${safeSeed}', ${alpha}, ${topK})`);
+  }
+
+  /** List all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS. */
+  async listWorldBinaryFormats() {
+    return this._request("GET", "/api/v1/worlds/formats");
+  }
+
+  /** Execute VLDB 2025 LOTUS calibrated two-threshold (tauLow, tauHigh) semantic confidence cascade. */
+  async semanticLotusCascade(query, options = {}) {
+    return this._request("POST", "/api/v1/semantic/cascade", {
+      table: options.table ?? null,
+      column: options.column ?? "body",
+      candidates: options.candidates ?? [],
+      query,
+      tau_low: options.tauLow ?? options.tau_low ?? 0.18,
+      tau_high: options.tauHigh ?? options.tau_high ?? 0.68,
+      top_k: options.topK ?? options.top_k ?? 16,
+    });
   }
 }
 

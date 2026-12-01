@@ -6755,6 +6755,29 @@ struct StageOutboxHttpReq {
     payload: serde_json::Value,
 }
 
+#[derive(Debug, Deserialize)]
+struct SemanticCascadeHttpCandidate {
+    id: String,
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SemanticCascadeHttpReq {
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    candidates: Vec<SemanticCascadeHttpCandidate>,
+    query: String,
+    #[serde(default)]
+    tau_low: Option<f64>,
+    #[serde(default)]
+    tau_high: Option<f64>,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
 fn default_webhook_kind() -> String {
     "webhook".to_string()
 }
@@ -7486,6 +7509,82 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
                         Err(e) => lore_err_resp(e),
                     }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/formats",
+            get(|| async move {
+                (
+                    StatusCode::OK,
+                    Json(crate::binary_media_cas::list_supported_binary_formats()),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/api/v1/worlds/{world}/media/formats",
+            get(|Path(world): Path<String>| async move {
+                let mut val = crate::binary_media_cas::list_supported_binary_formats();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("world".into(), serde_json::Value::String(world));
+                }
+                (StatusCode::OK, Json(val)).into_response()
+            }),
+        )
+        .route(
+            "/api/v1/semantic/cascade",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<SemanticCascadeHttpReq>| async move {
+                    let tau_low = req.tau_low.unwrap_or(0.18).clamp(0.0, 0.99);
+                    let tau_high = req.tau_high.unwrap_or(0.68).clamp(tau_low + 0.01, 1.0);
+                    let top_k = req.top_k.unwrap_or(16).clamp(1, 2048);
+                    if !req.candidates.is_empty() {
+                        let pairs: Vec<(String, String)> = req
+                            .candidates
+                            .into_iter()
+                            .map(|c| (c.id, c.text))
+                            .collect();
+                        let receipt = joule_db_query::semantic_cascade::lotus_confidence_cascade(
+                            &pairs,
+                            &req.query,
+                            tau_low,
+                            tau_high,
+                            top_k,
+                        );
+                        return (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "receipt": receipt,
+                            })),
+                        )
+                            .into_response();
+                    }
+                    let Some(table) = req.table.as_deref() else {
+                        return lore_err_resp(QueryErrorResponse {
+                            code: "42601".into(),
+                            message: "provide either `candidates` or (`table` + `column`)".into(),
+                            line: None,
+                            column: None,
+                        });
+                    };
+                    let col = req.column.as_deref().unwrap_or("body");
+                    let safe_tbl: String = table
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let safe_col: String = col
+                        .chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect();
+                    let safe_q = req.query.replace('\'', "''");
+                    exec_world_sql_http(
+                        &st.executor,
+                        format!(
+                            "SELECT * FROM SEM_CASCADE('{safe_tbl}', '{safe_col}', '{safe_q}', {tau_low}, {tau_high}, {top_k})"
+                        ),
+                    )
                 },
             ),
         )

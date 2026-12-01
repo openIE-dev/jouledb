@@ -1789,6 +1789,15 @@ impl AmorphicTableStorage {
         query: &joule_db_query::sql::SqlQuery,
         request_limit: Option<usize>,
     ) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>, bool)> {
+        self.try_direct_indexed_eq_query_with_params(query, &[], request_limit)
+    }
+
+    pub fn try_direct_indexed_eq_query_with_params(
+        &self,
+        query: &joule_db_query::sql::SqlQuery,
+        params: &[serde_json::Value],
+        request_limit: Option<usize>,
+    ) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>, bool)> {
         if !query.joins.is_empty()
             || !query.ctes.is_empty()
             || !query.group_by.is_empty()
@@ -1805,8 +1814,9 @@ impl AmorphicTableStorage {
             return None;
         }
         let where_expr = query.where_clause.as_ref()?;
-        // Must be a single exact `col = lit` predicate (not a multi-conjunct filter)
-        let (eq_col, mut eq_val) = conversions::extract_eq_predicate(where_expr)?;
+        // Must be a single exact `col = lit` or `col = $N` predicate (not a multi-conjunct filter)
+        let (eq_col, mut eq_val) =
+            conversions::extract_eq_predicate_with_params(where_expr, params)?;
         if !matches!(
             eq_val,
             AstValue::Int(_) | AstValue::String(_) | AstValue::Bool(_)

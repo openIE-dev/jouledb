@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.33.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.34.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.33.0";
+    public static final String VERSION = "0.34.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -153,6 +153,17 @@ public final class JouleDbClient {
         String w = URLEncoder.encode(world == null || world.isEmpty() ? "main" : world, StandardCharsets.UTF_8);
         String pfx = URLEncoder.encode(prefix == null || prefix.isEmpty() ? "/" : prefix, StandardCharsets.UTF_8);
         return getJson("/api/v1/worlds/" + w + "/fs/stat-tree?prefix=" + pfx);
+    }
+
+    public String listWorldBinaryFormatsRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/worlds/formats");
+    }
+
+    public String semanticLotusCascadeRawJson(String table, String column, String query, double tauLow, double tauHigh, int topK) throws IOException, InterruptedException {
+        String col = (column == null || column.isEmpty()) ? "body" : column;
+        int k = topK <= 0 ? 16 : topK;
+        String body = "{\"table\":\"" + escapeJson(table) + "\",\"column\":\"" + escapeJson(col) + "\",\"query\":\"" + escapeJson(query) + "\",\"tau_low\":" + tauLow + ",\"tau_high\":" + tauHigh + ",\"top_k\":" + k + "}";
+        return postJson("/api/v1/semantic/cascade", body);
     }
 
     private static String escapeJson(String s) {

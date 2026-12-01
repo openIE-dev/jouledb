@@ -227,7 +227,7 @@ impl VectorIndexManager {
                     .store(indexes.len(), std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
-            "RABITQ" | "RABITQ_RERANK" => {
+            "RABITQ" | "RABITQ_RERANK" | "EXTENDED_RABITQ" => {
                 let rerank_factor = options
                     .get("rerank_factor")
                     .and_then(|v| v.parse::<usize>().ok());
@@ -236,7 +236,17 @@ impl VectorIndexManager {
                     || options
                         .get("exact_rerank")
                         .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-                let mut cfg = RaBitQConfig::new(dim);
+                let default_bits: u8 = if method.eq_ignore_ascii_case("EXTENDED_RABITQ") {
+                    4
+                } else {
+                    1
+                };
+                let ex_bits = options
+                    .get("bits")
+                    .or_else(|| options.get("ex_bits"))
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .unwrap_or(default_bits);
+                let mut cfg = RaBitQConfig::new(dim).with_ex_bits(ex_bits);
                 if let Some(seed) = options.get("seed").and_then(|v| v.parse::<u64>().ok()) {
                     cfg.seed = seed;
                 }
