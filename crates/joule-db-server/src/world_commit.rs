@@ -6823,6 +6823,64 @@ struct PalimpzestHttpReq {
     top_k: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct AcornRabitqUpsertHttpReq {
+    index: String,
+    #[serde(default)]
+    dim: Option<usize>,
+    #[serde(default)]
+    ex_bits: Option<u8>,
+    #[serde(default)]
+    max_degree: Option<usize>,
+    #[serde(default)]
+    exact_rerank: Option<bool>,
+    nodes: Vec<joule_db_query::acorn_rabitq::AcornRabitqNode>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AcornRabitqSearchHttpReq {
+    index: String,
+    query: Vec<f32>,
+    #[serde(default)]
+    filter: Option<String>,
+    #[serde(default)]
+    predicates: Vec<joule_db_query::acorn_rabitq::AttributePredicate>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    ef_search: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IncrementalPprInitHttpReq {
+    session: String,
+    #[serde(default)]
+    nodes: Vec<u64>,
+    #[serde(default)]
+    edges: Vec<[u64; 2]>,
+    #[serde(default)]
+    seed_weights: BTreeMap<u64, f64>,
+    #[serde(default)]
+    damping: Option<f64>,
+    #[serde(default)]
+    epsilon: Option<f64>,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct IncrementalPprDeltaHttpReq {
+    session: String,
+    #[serde(default)]
+    added_edges: Vec<[u64; 2]>,
+    #[serde(default)]
+    removed_edges: Vec<[u64; 2]>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    verify_exact: Option<bool>,
+}
+
 fn default_webhook_kind() -> String {
     "webhook".to_string()
 }
@@ -7794,6 +7852,176 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                 )
                     .into_response()
             }),
+        )
+        .route(
+            "/api/v1/vector/acorn-rabitq/upsert",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<AcornRabitqUpsertHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let inferred_dim = req
+                        .dim
+                        .or_else(|| req.nodes.first().map(|n| n.vector.len()))
+                        .unwrap_or(16)
+                        .max(4);
+                    let mut wreg = rt.acorn_rabitq.write().unwrap_or_else(|p| p.into_inner());
+                    let node_cnt: usize;
+                    let ex_b: u8;
+                    if let Some(existing) = wreg.get_mut(&req.index) {
+                        for n in req.nodes {
+                            existing.upsert(n);
+                        }
+                        node_cnt = existing.len();
+                        ex_b = req.ex_bits.unwrap_or(2);
+                    } else {
+                        let mut cfg =
+                            joule_db_query::acorn_rabitq::AcornRabitqConfig::new(inferred_dim);
+                        if let Some(b) = req.ex_bits {
+                            cfg.ex_bits = b;
+                        }
+                        if let Some(md) = req.max_degree {
+                            cfg.max_degree = md;
+                        }
+                        if let Some(er) = req.exact_rerank {
+                            cfg.exact_rerank = er;
+                        }
+                        ex_b = cfg.ex_bits;
+                        let built = joule_db_query::acorn_rabitq::AcornRabitqIndex::build_batch(
+                            cfg, req.nodes,
+                        );
+                        node_cnt = built.len();
+                        wreg.insert(req.index.clone(), built);
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "index": req.index,
+                            "total_nodes": node_cnt,
+                            "dim": inferred_dim,
+                            "ex_bits": ex_b,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/vector/acorn-rabitq/search",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<AcornRabitqSearchHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let mut preds = req.predicates;
+                    if let Some(ref fs) = req.filter {
+                        preds.extend(
+                            joule_db_query::acorn_rabitq::AttributePredicate::parse_filter_spec(fs),
+                        );
+                    }
+                    let k = req.top_k.unwrap_or(10).clamp(1, 1_000);
+                    let ef = req.ef_search.unwrap_or_else(|| k.saturating_mul(6).max(32));
+                    let rreg = rt.acorn_rabitq.read().unwrap_or_else(|p| p.into_inner());
+                    let Some(idx) = rreg.get(&req.index) else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "ACORN-RaBitQ index '{}' not found",
+                            req.index
+                        )));
+                    };
+                    let report = idx.search(&req.query, &preds, k, ef);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "index": req.index,
+                            "report": report,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/graphrag/ppr-incremental/init",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<IncrementalPprInitHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let edges_vec: Vec<(u64, u64)> =
+                        req.edges.into_iter().map(|[u, v]| (u, v)).collect();
+                    let sess = joule_db_query::acorn_rabitq::IncrementalPprSession::new(
+                        &req.nodes,
+                        &edges_vec,
+                        &req.seed_weights,
+                        req.damping.unwrap_or(0.85),
+                        req.epsilon.unwrap_or(1e-7),
+                    );
+                    let k = req.top_k.unwrap_or(10).clamp(1, 1_000);
+                    let top = sess.top_k(k);
+                    let l1_err = sess.verify_l1_against_exact(80);
+                    let mut wreg = rt.incremental_ppr.write().unwrap_or_else(|p| p.into_inner());
+                    wreg.insert(req.session.clone(), sess);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "l1_error_vs_exact_power_iter": l1_err,
+                            "top_nodes": top,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/graphrag/ppr-incremental/delta",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<IncrementalPprDeltaHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let added: Vec<(u64, u64)> =
+                        req.added_edges.into_iter().map(|[u, v]| (u, v)).collect();
+                    let removed: Vec<(u64, u64)> =
+                        req.removed_edges.into_iter().map(|[u, v]| (u, v)).collect();
+                    let k = req.top_k.unwrap_or(10).clamp(1, 1_000);
+                    let mut wreg = rt.incremental_ppr.write().unwrap_or_else(|p| p.into_inner());
+                    let Some(sess) = wreg.get_mut(&req.session) else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "Incremental PPR session '{}' not found",
+                            req.session
+                        )));
+                    };
+                    let receipt = sess.apply_edge_deltas(&added, &removed, k);
+                    let do_verify = req.verify_exact.unwrap_or(receipt.node_count <= 512);
+                    let l1_err = if do_verify {
+                        Some(sess.verify_l1_against_exact(80))
+                    } else {
+                        None
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "l1_error_vs_exact_power_iter": l1_err,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
         )
         .route(
             "/api/v1/worlds/{world}/fs/stat-tree",

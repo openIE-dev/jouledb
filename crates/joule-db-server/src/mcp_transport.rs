@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 27 formats (.gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 35 formats (.macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1446,7 +1446,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.list_binary_formats",
-        "List all 27 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering ML weights, NumPy/FITS/NIfTI/DICOM science & medical, GDSII VLSI EDA, Parquet/Arrow, CAD/3D, JPEG/GeoTIFF, FLAC/WAV/MP4, PDF, SQLite, WASM, ELF, ZIP/USDZ/MCPB, and POSIX TAR OCI/WebDataset shards)",
+        "List all 35 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering Mach-O/PE/ELF/WASM executables, HDF5/NetCDF/NumPy/FITS/NIfTI/DICOM science & medical, PCAP/PCAPNG network traces, OpenEXR/JPEG/GeoTIFF/MIDI/FLAC/WAV/MP4 media, Avro/Parquet/Arrow columnar, GDSII VLSI EDA, CAD/3D, ML weights, PDF, SQLite, ZIP/USDZ/MCPB, and POSIX TAR OCI/WebDataset shards)",
         serde_json::json!({ "type": "object", "properties": {} }),
     ));
     tools.push(plain_tool(
@@ -1604,7 +1604,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_eda_science_header",
-        "Sparse zero-tag structural inspector for scientific, medical, semiconductor EDA, photographic, and OCI/WebDataset tar shards (.npy, .fits, .nii, .dcm, .gds/.gds2, .jpg/.jpeg, .tar, plus all 27 BinaryMediaCAS formats), returning physical/spatial metadata and seekable WebDAV HTTP 206 byte-range URIs",
+        "Sparse zero-tag structural inspector for scientific, medical, semiconductor EDA, native executable, climate/ocean, network forensics, VFX HDR, streaming container, and OCI/WebDataset tar shards (.macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .npy, .fits, .nii, .dcm, .gds/.gds2, .jpg/.jpeg, .tar, plus all 35 BinaryMediaCAS formats), returning physical/spatial metadata and seekable WebDAV HTTP 206 byte-range URIs",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1618,6 +1618,69 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
         "db.oltp_combiner_stats",
         "Snapshot live Hendler et al. (SPAA 2010) Flat-Combining MVCC + WAL + Amorphic OLTP commit-wave telemetry (waves_executed, txns_submitted, txns_committed, txns_coalesced_followers, max_wave_size, avg_wave_size, lock_acquisitions_saved)",
         serde_json::json!({ "type": "object", "properties": {} }),
+    ));
+    tools.push(plain_tool(
+        "vector.acorn_rabitq_upsert",
+        "Build or dynamically upsert vectors, metadata attributes, and optional proximity edges into a named Fused ACORN-RaBitQ index (SIGMOD 2024 ACORN-gamma 2-hop predicate graph + SIGMOD 2025 Extended RaBitQ 1/2/4/8-bit FWHT lattice codes)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["index", "nodes"],
+            "properties": {
+                "index": { "type": "string", "description": "Named ACORN-RaBitQ index handle" },
+                "dim": { "type": "integer", "description": "Embedding dimensionality (auto-inferred from first vector when omitted)" },
+                "ex_bits": { "type": "integer", "description": "Quantization bit-width per dimension: 1, 2, 4, or 8 (default 2)" },
+                "max_degree": { "type": "integer", "description": "ACORN-gamma expanded proximity graph out-degree (default 24)" },
+                "exact_rerank": { "type": "boolean", "description": "Whether to keep raw vectors for Stage-2 exact top-k rescoring (default true)" },
+                "nodes": { "type": "array", "description": "Array of {id, vector, attributes, neighbors?}", "items": { "type": "object" } }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "vector.acorn_rabitq_search",
+        "Execute predicate-filtered 2-hop ACORN-gamma greedy beam search over 1/2/4/8-bit Extended RaBitQ quantized codes with zero distance evaluations on filtered-out bridge nodes",
+        serde_json::json!({
+            "type": "object",
+            "required": ["index", "query"],
+            "properties": {
+                "index": { "type": "string", "description": "Named ACORN-RaBitQ index handle" },
+                "query": { "type": "array", "description": "Query embedding float vector", "items": { "type": "number" } },
+                "filter": { "type": "string", "description": "Compact filter spec, e.g. 'tenant=acme;tier=prod,staging;score=0.5..1.0'" },
+                "predicates": { "type": "array", "description": "Optional structured AttributePredicate array", "items": { "type": "object" } },
+                "top_k": { "type": "integer", "description": "Maximum nearest neighbors to return (default 10)" },
+                "ef_search": { "type": "integer", "description": "Beam width (default max(6 * top_k, 32))" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "graph.ppr_incremental_init",
+        "Initialize a stateful Zhang et al. (SIGMOD 2016) / Bahmani et al. (VLDB) Signed Forward-Push (estimate, residual) Personalized PageRank session with exact stationary verification",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful Incremental PPR session name" },
+                "nodes": { "type": "array", "description": "Optional node IDs", "items": { "type": "integer" } },
+                "edges": { "type": "array", "description": "Directed [src, dst] edges", "items": { "type": "array" } },
+                "seed_weights": { "type": "object", "description": "Seed node ID -> positive teleportation weight map" },
+                "damping": { "type": "number", "description": "Teleportation damping factor alpha in [0.05, 0.99] (default 0.85)" },
+                "epsilon": { "type": "number", "description": "Degree-normalized Forward-Push residual threshold (default 1e-7)" },
+                "top_k": { "type": "integer", "description": "Top-k nodes to return immediately (default 10)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "graph.ppr_incremental_delta",
+        "Apply dynamic streaming edge insertions and deletions to an Incremental PPR session in O(|Delta|) local Forward-Push steps without full-graph Power Iteration recomputation",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful Incremental PPR session name" },
+                "added_edges": { "type": "array", "description": "Directed [src, dst] edges to insert", "items": { "type": "array" } },
+                "removed_edges": { "type": "array", "description": "Directed [src, dst] edges to delete", "items": { "type": "array" } },
+                "top_k": { "type": "integer", "description": "Top-k updated nodes to return (default 10)" }
+            }
+        }),
     ));
     tools
 }

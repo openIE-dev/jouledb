@@ -276,6 +276,10 @@ pub trait QueryExecutor: Send + Sync {
         None
     }
 
+    fn sota_frontier_runtime(&self) -> Option<Arc<SotaFrontierRuntime>> {
+        None
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -553,6 +557,16 @@ pub struct SimpleQueryExecutor {
     world_runtime: Arc<std::sync::OnceLock<Arc<crate::world_commit::WorldRuntime>>>,
     /// Content-native deformable attractor store & `PricePerDistinctionReceipt` substrate (`Scholar × JouleDB`)
     scholar_morphic: Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>,
+    /// Shared v0.36 SOTA frontier registry (`ACORN-RaBitQ` multi-bit filtered vector indexes + stateful Forward-Push `IncrementalPprSession`s)
+    sota_frontier: Arc<SotaFrontierRuntime>,
+}
+
+/// Shared concurrent registry for Fused `ACORN-RaBitQ` vector indexes and Forward-Push `IncrementalPprSession`s.
+#[derive(Default)]
+pub struct SotaFrontierRuntime {
+    pub acorn_rabitq: std::sync::RwLock<HashMap<String, joule_db_query::acorn_rabitq::AcornRabitqIndex>>,
+    pub incremental_ppr:
+        std::sync::RwLock<HashMap<String, joule_db_query::acorn_rabitq::IncrementalPprSession>>,
 }
 
 impl SimpleQueryExecutor {
@@ -600,6 +614,7 @@ impl SimpleQueryExecutor {
                 lock
             }),
             scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
+            sota_frontier: Arc::new(SotaFrontierRuntime::default()),
         }
     }
 
@@ -641,6 +656,7 @@ impl SimpleQueryExecutor {
             view_result_cache: Arc::new(std::sync::Mutex::new(rustc_hash::FxHashMap::default())),
             world_runtime: Arc::new(std::sync::OnceLock::new()),
             scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
+            sota_frontier: Arc::new(SotaFrontierRuntime::default()),
         }
     }
 
@@ -818,6 +834,7 @@ impl SimpleQueryExecutor {
                 lock
             }),
             scholar_morphic: Arc::new(crate::scholar_morphic_routes::ScholarMorphicRuntime::new()),
+            sota_frontier: Arc::new(SotaFrontierRuntime::default()),
         }
     }
 
@@ -1812,6 +1829,388 @@ impl SimpleQueryExecutor {
             energy_receipt: None,
         }))
     }
+
+    /// Execute Fused `ACORN-RaBitQ` (`SIGMOD 2024 ACORN-γ` + `SIGMOD 2025 Extended RaBitQ` `1/2/4/8`-bit) SQL TVF:
+    /// `SELECT * FROM ACORN_RABITQ('idx_or_table', '[0.1, 0.2, ...]', 'tenant=acme;tier=prod', 10 [, 2])`
+    pub fn try_execute_acorn_rabitq_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, after_paren) = match Self::parse_tvf_call_args(trimmed, "acorn_rabitq")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 2 || raw_args.len() > 5 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "ACORN_RABITQ expects 2 to 5 arguments: ACORN_RABITQ('index_or_table', '[q0, q1, ...]', ['filter_spec'], [top_k], [ex_bits])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let idx_or_tbl = raw_args[0].trim();
+        let q_vec: Vec<f32> = match serde_json::from_str::<Vec<f32>>(&raw_args[1]) {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                return Some(Err(QueryErrorResponse {
+                    code: "22P02".to_string(),
+                    message: "ACORN_RABITQ second argument must be a non-empty JSON float array, e.g. '[0.5, -0.2, ...]'".to_string(),
+                    line: None,
+                    column: None,
+                }));
+            }
+        };
+        let filter_spec = raw_args.get(2).map(|s| s.as_str()).unwrap_or("");
+        let mut top_k = raw_args
+            .get(3)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 1_000);
+        let ex_bits = raw_args
+            .get(4)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(2);
+        if let Some(lim_pos) = crate::pgwire::find_ascii_ci(after_paren.as_bytes(), b"limit ")
+            && let Some(tok) = after_paren[lim_pos + 6..].split_whitespace().next()
+            && let Ok(sql_lim) = tok.parse::<usize>()
+        {
+            top_k = top_k.min(sql_lim.max(1));
+        }
+        let preds =
+            joule_db_query::acorn_rabitq::AttributePredicate::parse_filter_spec(filter_spec);
+
+        let report_opt = {
+            let reg = self
+                .sota_frontier
+                .acorn_rabitq
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            reg.get(idx_or_tbl)
+                .map(|idx| idx.search(&q_vec, &preds, top_k, top_k.saturating_mul(6).max(32)))
+        };
+
+        let report = if let Some(rep) = report_opt {
+            rep
+        } else {
+            // Auto-index live SQL table on demand (`id`, `embedding`/`vector`/`vec`, + attribute columns!)
+            let safe_tbl: String = idx_or_tbl
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if safe_tbl.is_empty() {
+                return Some(Err(QueryErrorResponse::execution_error(
+                    "ACORN_RABITQ: invalid index or table name",
+                )));
+            }
+            let src_resp = match self.execute(&QueryRequest {
+                sql: format!("SELECT * FROM {safe_tbl}"),
+                session_id: session_id.map(String::from),
+                ..Default::default()
+            }) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            let vec_idx = src_resp
+                .columns
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c.to_ascii_lowercase().as_str(),
+                        "embedding" | "vector" | "vec" | "emb"
+                    )
+                });
+            let Some(v_col_idx) = vec_idx else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "ACORN_RABITQ: index '{idx_or_tbl}' not registered and table '{safe_tbl}' has no embedding/vector/vec/emb column"
+                ))));
+            };
+            let id_idx = src_resp
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("id"))
+                .unwrap_or(0);
+            let mut nodes = Vec::with_capacity(src_resp.rows.len());
+            for (ri, r) in src_resp.rows.iter().enumerate() {
+                let emb_opt: Option<Vec<f32>> = match r.get(v_col_idx) {
+                    Some(serde_json::Value::Array(arr)) => {
+                        Some(arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect())
+                    }
+                    Some(serde_json::Value::String(s)) => serde_json::from_str::<Vec<f32>>(s).ok(),
+                    _ => None,
+                };
+                let Some(emb) = emb_opt.filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                let nid = r
+                    .get(id_idx)
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+                    .unwrap_or((ri + 1) as u64);
+                let mut attrs = std::collections::BTreeMap::new();
+                for (ci, cname) in src_resp.columns.iter().enumerate() {
+                    if ci == v_col_idx || ci == id_idx {
+                        continue;
+                    }
+                    if let Some(val) = r.get(ci) {
+                        match val {
+                            serde_json::Value::String(s) => {
+                                attrs.insert(cname.clone(), s.clone());
+                            }
+                            serde_json::Value::Number(n) => {
+                                attrs.insert(cname.clone(), n.to_string());
+                            }
+                            serde_json::Value::Bool(b) => {
+                                attrs.insert(cname.clone(), b.to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                nodes.push(joule_db_query::acorn_rabitq::AcornRabitqNode {
+                    id: nid,
+                    vector: emb,
+                    attributes: attrs,
+                    neighbors: Vec::new(),
+                });
+            }
+            let mut cfg = joule_db_query::acorn_rabitq::AcornRabitqConfig::new(q_vec.len());
+            cfg.ex_bits = ex_bits;
+            let built = joule_db_query::acorn_rabitq::AcornRabitqIndex::build_batch(cfg, nodes);
+            let rep = built.search(&q_vec, &preds, top_k, top_k.saturating_mul(6).max(32));
+            let mut wreg = self
+                .sota_frontier
+                .acorn_rabitq
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wreg.insert(idx_or_tbl.to_string(), built);
+            rep
+        };
+
+        let q_evals = report.quantized_dist_evals as i64;
+        let skipped = report.filtered_nodes_skipped_zero_dist as i64;
+        let comp = f64::from(report.compression_ratio);
+        let rows: Vec<Vec<serde_json::Value>> = report
+            .hits
+            .into_iter()
+            .enumerate()
+            .map(|(rk, h)| {
+                vec![
+                    serde_json::json!((rk + 1) as i64),
+                    serde_json::json!(h.id),
+                    serde_json::json!(f64::from(h.squared_l2)),
+                    serde_json::json!(f64::from(h.cosine_similarity)),
+                    serde_json::json!(h.two_hop_rescued),
+                    serde_json::json!(q_evals),
+                    serde_json::json!(skipped),
+                    serde_json::json!(comp),
+                ]
+            })
+            .collect();
+
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "rank".to_string(),
+                "id".to_string(),
+                "squared_l2".to_string(),
+                "cosine_similarity".to_string(),
+                "two_hop_rescued".to_string(),
+                "quantized_dist_evals".to_string(),
+                "filtered_skipped_zero_dist".to_string(),
+                "compression_ratio".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2024_ACORN_x_SIGMOD2025_ExtendedRaBitQ".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Dynamic Signed Forward-Push Incremental Personalized PageRank SQL TVF:
+    /// `SELECT * FROM GRAPH_PPR_DELTA('session_or_edges_table', '1->2,2->5', '3->4', 10)`
+    pub fn try_execute_graph_ppr_delta_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, after_paren) = match Self::parse_tvf_call_args(trimmed, "graph_ppr_delta")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.is_empty() || raw_args.len() > 4 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "GRAPH_PPR_DELTA expects 1 to 4 arguments: GRAPH_PPR_DELTA('session_or_table', ['added_u->v,...'], ['removed_u->v,...'], [top_k])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        fn parse_edge_pairs(spec: &str) -> Vec<(u64, u64)> {
+            let mut out = Vec::new();
+            for item in spec.split([',', ';']) {
+                let t = item.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some((a, b)) = t.split_once("->").or_else(|| t.split_once(':'))
+                    && let (Ok(u), Ok(v)) = (a.trim().parse::<u64>(), b.trim().parse::<u64>())
+                {
+                    out.push((u, v));
+                }
+            }
+            out
+        }
+        let target_name = raw_args[0].trim();
+        let added = raw_args
+            .get(1)
+            .map(|s| parse_edge_pairs(s))
+            .unwrap_or_default();
+        let removed = raw_args
+            .get(2)
+            .map(|s| parse_edge_pairs(s))
+            .unwrap_or_default();
+        let mut top_k = raw_args
+            .get(3)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(10)
+            .clamp(1, 1_000);
+        if let Some(lim_pos) = crate::pgwire::find_ascii_ci(after_paren.as_bytes(), b"limit ")
+            && let Some(tok) = after_paren[lim_pos + 6..].split_whitespace().next()
+            && let Ok(sql_lim) = tok.parse::<usize>()
+        {
+            top_k = top_k.min(sql_lim.max(1));
+        }
+
+        let has_existing = {
+            let reg = self
+                .sota_frontier
+                .incremental_ppr
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            reg.contains_key(target_name)
+        };
+        if !has_existing {
+            let safe_tbl: String = target_name
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let mut base_edges: Vec<(u64, u64)> = Vec::new();
+            let mut seeds = std::collections::BTreeMap::new();
+            if !safe_tbl.is_empty()
+                && let Ok(resp) = self.execute(&QueryRequest {
+                    sql: format!("SELECT * FROM {safe_tbl}"),
+                    session_id: session_id.map(String::from),
+                    ..Default::default()
+                })
+                && resp.columns.len() >= 2
+            {
+                for r in &resp.rows {
+                    if let (Some(u), Some(v)) = (
+                        r.first().and_then(|x| x.as_u64()),
+                        r.get(1).and_then(|x| x.as_u64()),
+                    ) {
+                        if seeds.is_empty() {
+                            seeds.insert(u, 1.0);
+                        }
+                        base_edges.push((u, v));
+                    }
+                }
+            }
+            let init_sess = joule_db_query::acorn_rabitq::IncrementalPprSession::new(
+                &[],
+                &base_edges,
+                &seeds,
+                0.85,
+                1e-7,
+            );
+            let mut wreg = self
+                .sota_frontier
+                .incremental_ppr
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wreg.entry(target_name.to_string()).or_insert(init_sess);
+        }
+
+        let receipt = {
+            let mut wreg = self
+                .sota_frontier
+                .incremental_ppr
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(sess) = wreg.get_mut(target_name) else {
+                return Some(Err(QueryErrorResponse::execution_error(
+                    "GRAPH_PPR_DELTA: session missing",
+                )));
+            };
+            sess.apply_edge_deltas(&added, &removed, top_k)
+        };
+
+        let pushes = receipt.local_pushes as i64;
+        let saved = receipt.work_saved_ratio;
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .top_nodes
+            .into_iter()
+            .enumerate()
+            .map(|(rk, n)| {
+                vec![
+                    serde_json::json!((rk + 1) as i64),
+                    serde_json::json!(n.id),
+                    serde_json::json!(n.ppr_score),
+                    serde_json::json!(n.residual),
+                    serde_json::json!(n.is_seed),
+                    serde_json::json!(pushes),
+                    serde_json::json!(saved),
+                ]
+            })
+            .collect();
+
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "rank".to_string(),
+                "node_id".to_string(),
+                "ppr_score".to_string(),
+                "residual".to_string(),
+                "is_seed".to_string(),
+                "local_pushes".to_string(),
+                "work_saved_ratio".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2016_ForwardPush_Incremental_PPR".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
 }
 
 impl Default for SimpleQueryExecutor {
@@ -2064,6 +2463,10 @@ impl QueryExecutor for SimpleQueryExecutor {
         &self,
     ) -> Option<Arc<crate::scholar_morphic_routes::ScholarMorphicRuntime>> {
         Some(self.scholar_morphic.clone())
+    }
+
+    fn sota_frontier_runtime(&self) -> Option<Arc<SotaFrontierRuntime>> {
+        Some(self.sota_frontier.clone())
     }
 
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -3391,6 +3794,72 @@ impl SimpleQueryExecutor {
                 }
             }
         }
+        if (trimmed_raw
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SET "))
+            || trimmed_raw
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("RESET "))
+            || trimmed_raw
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("SHOW ")))
+            && (crate::pgwire::contains_ascii_ci(trimmed_raw.as_bytes(), b"synchronous_commit")
+                || crate::pgwire::contains_ascii_ci(trimmed_raw.as_bytes(), b"jouledb.sync_method"))
+        {
+            let clean = trimmed_raw.trim_end_matches(';').trim();
+            if clean
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("SHOW "))
+            {
+                let cur = joule_db_local::storage::wal::SyncMethod::current().as_pg_guc_str();
+                return Ok(QueryResponse {
+                    columns: vec!["synchronous_commit".into()],
+                    rows: vec![vec![serde_json::json!(cur)]],
+                    affected_rows: None,
+                    execution_time_ms: start.elapsed().as_millis() as u64,
+                    truncated: false,
+                    warnings: Vec::new(),
+                    energy_joules: None,
+                    power_watts: None,
+                    device_target: None,
+                    algorithm_type: None,
+                    session_id: request.session_id.clone(),
+                    viz_hint: None,
+                    energy_receipt: None,
+                });
+            }
+            if clean
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("RESET "))
+            {
+                joule_db_local::storage::wal::SyncMethod::set_runtime(None);
+            } else if let Some((_, rhs)) = clean.split_once('=') {
+                let val = rhs.trim().trim_matches('\'').trim_matches('"');
+                if val.eq_ignore_ascii_case("on")
+                    || val.eq_ignore_ascii_case("true")
+                    || val.eq_ignore_ascii_case("default")
+                {
+                    joule_db_local::storage::wal::SyncMethod::set_runtime(None);
+                } else if let Some(parsed) = joule_db_local::storage::wal::SyncMethod::parse(val) {
+                    joule_db_local::storage::wal::SyncMethod::set_runtime(Some(parsed));
+                }
+            }
+            return Ok(QueryResponse {
+                columns: vec!["status".into()],
+                rows: vec![vec![serde_json::json!("SET")]],
+                affected_rows: Some(0),
+                execution_time_ms: start.elapsed().as_millis() as u64,
+                truncated: false,
+                warnings: Vec::new(),
+                energy_joules: None,
+                power_watts: None,
+                device_target: None,
+                algorithm_type: None,
+                session_id: request.session_id.clone(),
+                viz_hint: None,
+                energy_receipt: None,
+            });
+        }
         if trimmed_raw
             .get(..12)
             .is_some_and(|p| p.eq_ignore_ascii_case("SET JOULEDB."))
@@ -3649,6 +4118,38 @@ impl SimpleQueryExecutor {
                 start,
             ) {
                 return sp_res;
+            }
+        }
+
+        // Native Fused ACORN-RaBitQ Predicate-Filtered Multi-Bit Quantized Vector TVF (`SELECT * FROM ACORN_RABITQ(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"acorn_rabitq(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(ar_res) = self.try_execute_acorn_rabitq_sql(
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            ) {
+                return ar_res;
+            }
+        }
+
+        // Native Dynamic Signed Forward-Push Incremental PPR TVF (`SELECT * FROM GRAPH_PPR_DELTA(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr_delta(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(pd_res) = self.try_execute_graph_ppr_delta_sql(
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            ) {
+                return pd_res;
             }
         }
 

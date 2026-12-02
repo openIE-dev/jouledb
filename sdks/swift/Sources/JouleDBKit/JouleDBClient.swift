@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.35.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.36.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.35.0"
+    public static let version = "0.36.0"
     private let baseURL: URL
     private let token: String?
 
@@ -171,6 +171,46 @@ public actor JouleDBClient {
 
     public func oltpCombinerStats() async throws -> [String: Any] {
         try await getJSON(path: "/api/v1/oltp/combiner-stats")
+    }
+
+    public func acornRabitqUpsert(index: String, nodes: [[String: Any]], exBits: Int = 2) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/vector/acorn-rabitq/upsert", body: [
+            "index": index,
+            "ex_bits": exBits,
+            "nodes": nodes,
+        ])
+    }
+
+    public func acornRabitqSearch(index: String, query: [Double], filter: String? = nil, topK: Int = 10) async throws -> [String: Any] {
+        var payload: [String: Any] = [
+            "index": index,
+            "query": query,
+            "top_k": topK,
+        ]
+        if let f = filter {
+            payload["filter"] = f
+        }
+        return try await postJSON(path: "/api/v1/vector/acorn-rabitq/search", body: payload)
+    }
+
+    public func pprIncrementalInit(session: String, nodes: [UInt64], edges: [[UInt64]], seedWeights: [String: Double], damping: Double = 0.85, topK: Int = 10) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/graphrag/ppr-incremental/init", body: [
+            "session": session,
+            "nodes": nodes,
+            "edges": edges,
+            "seed_weights": seedWeights,
+            "damping": damping,
+            "top_k": topK,
+        ])
+    }
+
+    public func pprIncrementalDelta(session: String, addedEdges: [[UInt64]] = [], removedEdges: [[UInt64]] = [], topK: Int = 10) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/graphrag/ppr-incremental/delta", body: [
+            "session": session,
+            "added_edges": addedEdges,
+            "removed_edges": removedEdges,
+            "top_k": topK,
+        ])
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

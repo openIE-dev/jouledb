@@ -59,7 +59,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":27}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":35}`))
 		case "/api/v1/semantic/cascade":
 			_, _ = w.Write([]byte(`{"ok":true,"oracle_calls_saved_pct":75.0}`))
 		case "/api/v1/query/free_join":
@@ -68,14 +68,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"pareto_frontier_size":4}}`))
 		case "/api/v1/oltp/combiner-stats":
 			_, _ = w.Write([]byte(`{"ok":true,"combiner":{"waves_executed":12}}`))
+		case "/api/v1/vector/acorn-rabitq/upsert":
+			_, _ = w.Write([]byte(`{"ok":true,"total_nodes":1}`))
+		case "/api/v1/vector/acorn-rabitq/search":
+			_, _ = w.Write([]byte(`{"ok":true,"report":{"filtered_nodes_skipped_zero_dist":42}}`))
+		case "/api/v1/graphrag/ppr-incremental/init":
+			_, _ = w.Write([]byte(`{"ok":true,"l1_error_vs_exact_power_iter":1.2e-8}`))
+		case "/api/v1/graphrag/ppr-incremental/delta":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"work_saved_ratio":18.4}}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.35.0" {
-		t.Fatalf("expected Version 0.35.0, got %s", Version)
+	if Version != "0.36.0" {
+		t.Fatalf("expected Version 0.36.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -152,6 +160,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	cs, err := c.OltpCombinerStats(ctx)
 	if err != nil || cs["ok"] != true {
 		t.Fatalf("oltp combiner stats error: %v", err)
+	}
+	aru, err := c.AcornRabitqUpsert(ctx, "idx1", []map[string]any{{"id": 7, "vector": []float64{1, 0, 0, 0}}}, 2)
+	if err != nil || aru["ok"] != true {
+		t.Fatalf("acorn rabitq upsert error: %v", err)
+	}
+	ars, err := c.AcornRabitqSearch(ctx, "idx1", []float64{1, 0, 0, 0}, "tenant=a", 5)
+	if err != nil || ars["ok"] != true {
+		t.Fatalf("acorn rabitq search error: %v", err)
+	}
+	pi, err := c.PprIncrementalInit(ctx, "s1", []uint64{1, 2, 3}, [][2]uint64{{1, 2}, {2, 3}}, map[string]float64{"1": 1.0}, 0.85, 5)
+	if err != nil || pi["ok"] != true {
+		t.Fatalf("ppr incremental init error: %v", err)
+	}
+	pd, err := c.PprIncrementalDelta(ctx, "s1", [][2]uint64{{3, 1}}, nil, 5)
+	if err != nil || pd["ok"] != true {
+		t.Fatalf("ppr incremental delta error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

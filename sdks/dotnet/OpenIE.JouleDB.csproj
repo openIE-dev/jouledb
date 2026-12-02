@@ -6,9 +6,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>OpenIE.JouleDB</PackageId>
-    <Version>0.35.0</Version>
+    <Version>0.36.0</Version>
     <Authors>Open Interface Engineering, Inc.</Authors>
-    <Description>In-tree .NET / C# client SDK for JouleDB v0.35.0 (pre-1.0 preview) — SQL, 27-Format Universal Binary CAS (.gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Free Join COLT, Palimpzest SEM_PLAN, Extended RaBitQ, LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
+    <Description>In-tree .NET / C# client SDK for JouleDB v0.36.0 (pre-1.0 preview) — SQL, 35-Format Universal Binary CAS (.macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, Sub-2.0x TPC-H Analytics, Free Join COLT, Palimpzest SEM_PLAN, LOTUS SEM_CASCADE, FlatDirIndex, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
     <PackageLicenseExpression>Apache-2.0 OR MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/openIE-dev/jouledb</RepositoryUrl>
   </PropertyGroup>

@@ -65,6 +65,24 @@ impl RaBitQConfig {
     }
 }
 
+/// Pre-rotated query state (`O(D log D)` FWHT + 8-plane `POPCNT` bit-planes) reusable across
+/// sub-linear graph beam searches (`ACORN-RaBitQ`) so only predicate-passing graph neighbors are scored!
+#[derive(Debug, Clone)]
+pub struct PreparedRaBitQQuery {
+    query_raw_norm: f32,
+    q_res_norm: f32,
+    q_res_norm_sq: f32,
+    q_padded: Vec<f32>,
+    q_sum: f32,
+    q_min: f32,
+    q_step: f32,
+    b_width: u8,
+    two_over_l: f32,
+    bitplanes: Vec<Vec<u64>>,
+    inv_sqrt_d: f32,
+    bound_scale: f32,
+}
+
 /// Search hit returned by [`RaBitQIndex`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct RaBitQSearchResult {
@@ -559,6 +577,209 @@ impl RaBitQIndex {
         }
         results.truncate(k);
         results
+    }
+
+    /// Precompute FWHT-rotated query residual & 8-plane `POPCNT` bit-planes once per query
+    /// for sub-linear graph beam traversal (`ACORN-RaBitQ`).
+    pub fn prepare_query(&self, query: &[f32]) -> Option<PreparedRaBitQQuery> {
+        if query.len() != self.config.dim || self.entries.is_empty() {
+            return None;
+        }
+        let query_raw_norm = l2_norm(query);
+        let mut q_padded = vec![0.0f32; self.padded_dim];
+        let mut q_res_norm_sq = 0.0f32;
+        for i in 0..self.config.dim {
+            let d = query[i] - self.centroid[i];
+            q_padded[i] = d;
+            q_res_norm_sq += d * d;
+        }
+        let q_res_norm = q_res_norm_sq.sqrt();
+        if q_res_norm > 1e-12 {
+            let inv = 1.0 / q_res_norm;
+            for v in &mut q_padded[..self.config.dim] {
+                *v *= inv;
+            }
+        }
+        self.apply_orthogonal_rotation(&mut q_padded);
+
+        let q_sum: f32 = q_padded.iter().sum();
+        let q_min = q_padded.iter().copied().fold(f32::INFINITY, f32::min);
+        let q_max = q_padded.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let q_span = (q_max - q_min).max(1e-12);
+        let q_step = q_span / 255.0;
+        let inv_step = 255.0 / q_span;
+
+        let b_width = match self.config.ex_bits {
+            0 | 1 => 1u8,
+            2..=3 => 2u8,
+            4..=6 => 4u8,
+            _ => 8u8,
+        };
+        let max_code_f = ((1u32 << b_width) - 1) as f32;
+        let two_over_l = 2.0 / max_code_f;
+
+        let mut bitplanes = if b_width == 1 {
+            vec![vec![0u64; self.num_words]; 8]
+        } else {
+            Vec::new()
+        };
+        if b_width == 1 {
+            for (i, &qv) in q_padded.iter().enumerate() {
+                let quant = ((qv - q_min) * inv_step).round().clamp(0.0, 255.0) as u8;
+                if quant != 0 {
+                    let word = i / 64;
+                    let mask = 1u64 << (i % 64);
+                    for plane in 0..8 {
+                        if (quant >> plane) & 1 != 0 {
+                            bitplanes[plane][word] |= mask;
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(PreparedRaBitQQuery {
+            query_raw_norm,
+            q_res_norm,
+            q_res_norm_sq,
+            q_padded,
+            q_sum,
+            q_min,
+            q_step,
+            b_width,
+            two_over_l,
+            bitplanes,
+            inv_sqrt_d: 1.0 / (self.padded_dim as f32).sqrt(),
+            bound_scale: 1.96 / ((self.padded_dim as f32 - 1.0).max(1.0)).sqrt(),
+        })
+    }
+
+    /// Estimate quantized (`1`/`2`/`4`/`8`-bit) squared L2, cosine similarity, and concentration bound
+    /// for a single external node `id` without touching any other vector in the index!
+    pub fn estimate_id(&self, id: u64, prep: &PreparedRaBitQQuery) -> Option<RaBitQSearchResult> {
+        let &slot = self.id_to_slot.get(&id)?;
+        let entry = self.entries.get(slot)?;
+        let o_bar_dot_q = if prep.b_width == 1 {
+            let mut ones_count: u32 = 0;
+            for &w in &entry.bits {
+                ones_count += w.count_ones();
+            }
+            let mut weighted_popcnt: u64 = 0;
+            for (plane, plane_words) in prep.bitplanes.iter().enumerate() {
+                let mut plane_ones: u32 = 0;
+                for (&xw, &qw) in entry.bits.iter().zip(plane_words.iter()) {
+                    plane_ones += (xw & qw).count_ones();
+                }
+                weighted_popcnt += u64::from(plane_ones) << plane;
+            }
+            let sum_q_where_one =
+                (ones_count as f32) * prep.q_min + (weighted_popcnt as f32) * prep.q_step;
+            (2.0 * sum_q_where_one - prep.q_sum) * prep.inv_sqrt_d
+        } else {
+            let mut sum_cq = 0.0f32;
+            match prep.b_width {
+                2 => {
+                    for (bi, &byte) in entry.ex_codes.iter().enumerate() {
+                        let base = bi * 4;
+                        if base + 4 <= self.padded_dim {
+                            sum_cq += f32::from(byte & 0x03) * prep.q_padded[base]
+                                + f32::from((byte >> 2) & 0x03) * prep.q_padded[base + 1]
+                                + f32::from((byte >> 4) & 0x03) * prep.q_padded[base + 2]
+                                + f32::from((byte >> 6) & 0x03) * prep.q_padded[base + 3];
+                        } else {
+                            for sub in 0..4 {
+                                if base + sub < self.padded_dim {
+                                    sum_cq += f32::from((byte >> (sub * 2)) & 0x03)
+                                        * prep.q_padded[base + sub];
+                                }
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    for (bi, &byte) in entry.ex_codes.iter().enumerate() {
+                        let base = bi * 2;
+                        if base + 2 <= self.padded_dim {
+                            sum_cq += f32::from(byte & 0x0F) * prep.q_padded[base]
+                                + f32::from((byte >> 4) & 0x0F) * prep.q_padded[base + 1];
+                        } else if base < self.padded_dim {
+                            sum_cq += f32::from(byte & 0x0F) * prep.q_padded[base];
+                        }
+                    }
+                }
+                _ => {
+                    for (i, &c) in entry.ex_codes.iter().take(self.padded_dim).enumerate() {
+                        sum_cq += f32::from(c) * prep.q_padded[i];
+                    }
+                }
+            }
+            (prep.two_over_l * sum_cq - prep.q_sum) / entry.ex_grid_norm.max(1e-6)
+        };
+
+        let est_unit_ip = if prep.q_res_norm > 1e-12 && entry.residual_norm > 1e-12 {
+            (o_bar_dot_q / entry.vertex_proj).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        let est_res_ip = entry.residual_norm * prep.q_res_norm * est_unit_ip;
+        let est_sq_l2 = (entry.residual_norm * entry.residual_norm + prep.q_res_norm_sq
+            - 2.0 * est_res_ip)
+            .max(0.0);
+        let x_dot_q = 0.5
+            * (entry.raw_norm * entry.raw_norm + prep.query_raw_norm * prep.query_raw_norm
+                - est_sq_l2);
+        let denom = (entry.raw_norm * prep.query_raw_norm).max(1e-12);
+        let est_cos = (x_dot_q / denom).clamp(-1.0, 1.0);
+        let err_bound = entry.residual_norm
+            * prep.q_res_norm
+            * prep.bound_scale
+            * ((1.0 - entry.vertex_proj * entry.vertex_proj)
+                .max(0.0)
+                .sqrt()
+                / entry.vertex_proj);
+        Some(RaBitQSearchResult {
+            id: entry.id,
+            squared_l2: est_sq_l2,
+            cosine_similarity: est_cos,
+            error_bound: err_bound,
+        })
+    }
+
+    /// Exact `f32` rescoring for `id` when `store_raw_for_rerank` is enabled (returns quantized fallback otherwise).
+    pub fn rescore_exact(
+        &self,
+        id: u64,
+        query: &[f32],
+        prep: &PreparedRaBitQQuery,
+    ) -> Option<RaBitQSearchResult> {
+        let &slot = self.id_to_slot.get(&id)?;
+        let entry = self.entries.get(slot)?;
+        if let Some(ref raw) = entry.raw
+            && raw.len() == query.len()
+        {
+            let exact_sq_l2: f32 = raw
+                .iter()
+                .zip(query.iter())
+                .map(|(a, b)| {
+                    let d = a - b;
+                    d * d
+                })
+                .sum();
+            let dot: f32 = raw.iter().zip(query.iter()).map(|(a, b)| a * b).sum();
+            let cos = if entry.raw_norm > 1e-12 && prep.query_raw_norm > 1e-12 {
+                (dot / (entry.raw_norm * prep.query_raw_norm)).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            Some(RaBitQSearchResult {
+                id: entry.id,
+                squared_l2: exact_sq_l2,
+                cosine_similarity: cos,
+                error_bound: 0.0,
+            })
+        } else {
+            self.estimate_id(id, prep)
+        }
     }
 
     /// Structured orthogonal rotation `P = (1/sqrt(D_p)) * D_post * H * D_pre`

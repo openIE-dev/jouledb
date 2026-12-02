@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.35.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.36.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.35.0";
+    public static final String VERSION = "0.36.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -182,6 +182,34 @@ public final class JouleDbClient {
 
     public String oltpCombinerStatsRawJson() throws IOException, InterruptedException {
         return getJson("/api/v1/oltp/combiner-stats");
+    }
+
+    public String acornRabitqUpsertRawJson(String index, String nodesJsonArray, int exBits) throws IOException, InterruptedException {
+        int eb = exBits <= 0 ? 2 : exBits;
+        String body = "{\"index\":\"" + escapeJson(index) + "\",\"ex_bits\":" + eb + ",\"nodes\":" + nodesJsonArray + "}";
+        return postJson("/api/v1/vector/acorn-rabitq/upsert", body);
+    }
+
+    public String acornRabitqSearchRawJson(String index, String queryJsonArray, String filter, int topK) throws IOException, InterruptedException {
+        int k = topK <= 0 ? 10 : topK;
+        String f = filter == null ? "null" : ("\"" + escapeJson(filter) + "\"");
+        String body = "{\"index\":\"" + escapeJson(index) + "\",\"query\":" + queryJsonArray + ",\"filter\":" + f + ",\"top_k\":" + k + "}";
+        return postJson("/api/v1/vector/acorn-rabitq/search", body);
+    }
+
+    public String pprIncrementalInitRawJson(String session, String nodesJsonArray, String edgesJsonArray, String seedWeightsJsonObject, double damping, int topK) throws IOException, InterruptedException {
+        double d = damping <= 0.0 ? 0.85 : damping;
+        int k = topK <= 0 ? 10 : topK;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"nodes\":" + nodesJsonArray + ",\"edges\":" + edgesJsonArray + ",\"seed_weights\":" + seedWeightsJsonObject + ",\"damping\":" + d + ",\"top_k\":" + k + "}";
+        return postJson("/api/v1/graphrag/ppr-incremental/init", body);
+    }
+
+    public String pprIncrementalDeltaRawJson(String session, String addedEdgesJsonArray, String removedEdgesJsonArray, int topK) throws IOException, InterruptedException {
+        int k = topK <= 0 ? 10 : topK;
+        String added = (addedEdgesJsonArray == null || addedEdgesJsonArray.isEmpty()) ? "[]" : addedEdgesJsonArray;
+        String removed = (removedEdgesJsonArray == null || removedEdgesJsonArray.isEmpty()) ? "[]" : removedEdgesJsonArray;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"added_edges\":" + added + ",\"removed_edges\":" + removed + ",\"top_k\":" + k + "}";
+        return postJson("/api/v1/graphrag/ppr-incremental/delta", body);
     }
 
     private static String escapeJson(String s) {

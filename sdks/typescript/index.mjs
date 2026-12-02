@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.35.0
+ * @openie/jouledb v0.36.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.35.0";
+export const VERSION = "0.36.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -507,7 +507,7 @@ export class JouleDBClient {
     return this.query(`SELECT * FROM GRAPH_PPR('${safeTbl}', '${safeSeed}', ${alpha}, ${topK})`);
   }
 
-  /** List all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS. */
+  /** List all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS. */
   async listWorldBinaryFormats() {
     return this._request("GET", "/api/v1/worlds/formats");
   }
@@ -554,6 +554,53 @@ export class JouleDBClient {
   /** Snapshot Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry. */
   async oltpCombinerStats() {
     return this._request("GET", "/api/v1/oltp/combiner-stats");
+  }
+
+  /** Upsert attributed vectors into a fused ACORN-gamma + Extended RaBitQ (1/2/4/8-bit) index. */
+  async acornRabitqUpsert(index, nodes, options = {}) {
+    return this._request("POST", "/api/v1/vector/acorn-rabitq/upsert", {
+      index,
+      dim: options.dim ?? null,
+      ex_bits: options.exBits ?? options.ex_bits ?? 2,
+      max_degree: options.maxDegree ?? options.max_degree ?? 16,
+      exact_rerank: options.exactRerank ?? options.exact_rerank ?? true,
+      nodes,
+    });
+  }
+
+  /** Search a fused ACORN-gamma + Extended RaBitQ index with zero vector decodes on filtered-out nodes. */
+  async acornRabitqSearch(index, query, options = {}) {
+    return this._request("POST", "/api/v1/vector/acorn-rabitq/search", {
+      index,
+      query,
+      filter: options.filter ?? null,
+      predicates: options.predicates ?? [],
+      top_k: options.topK ?? options.top_k ?? 10,
+      ef_search: options.efSearch ?? options.ef_search ?? null,
+    });
+  }
+
+  /** Initialize a stateful Forward-Push Incremental Personalized PageRank session. */
+  async pprIncrementalInit(session, nodes, edges, seedWeights, options = {}) {
+    return this._request("POST", "/api/v1/graphrag/ppr-incremental/init", {
+      session,
+      nodes,
+      edges,
+      seed_weights: seedWeights,
+      damping: options.damping ?? 0.85,
+      epsilon: options.epsilon ?? 1e-7,
+      top_k: options.topK ?? options.top_k ?? 10,
+    });
+  }
+
+  /** Apply dynamic edge additions/deletions to an IncrementalPprSession via signed Forward-Push. */
+  async pprIncrementalDelta(session, options = {}) {
+    return this._request("POST", "/api/v1/graphrag/ppr-incremental/delta", {
+      session,
+      added_edges: options.addedEdges ?? options.added_edges ?? [],
+      removed_edges: options.removedEdges ?? options.removed_edges ?? [],
+      top_k: options.topK ?? options.top_k ?? 10,
+    });
   }
 }
 

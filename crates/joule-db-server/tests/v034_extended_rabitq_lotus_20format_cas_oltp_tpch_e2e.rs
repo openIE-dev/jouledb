@@ -289,10 +289,22 @@ async fn test_v034_extended_rabitq_lotus_cascade_20_format_cas_named_pgwire_and_
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.34.0") || studio_html.contains("v0.35.0"));
-    assert!(studio_html.contains("108 Tools") || studio_html.contains("112 Tools"));
+    assert!(
+        studio_html.contains("v0.34.0")
+            || studio_html.contains("v0.35.0")
+            || studio_html.contains("v0.36.0")
+    );
+    assert!(
+        studio_html.contains("108 Tools")
+            || studio_html.contains("112 Tools")
+            || studio_html.contains("116 Tools")
+    );
     assert!(studio_html.contains("btn-world-bin-formats"));
-    assert!(studio_html.contains("20 formats") || studio_html.contains("27 formats"));
+    assert!(
+        studio_html.contains("20 formats")
+            || studio_html.contains("27 formats")
+            || studio_html.contains("35 formats")
+    );
 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(SimpleQueryExecutor::open(dir.path()));

@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.35.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.36.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.35.0"
+const Version = "0.36.0"
 
-// Client connects to a JouleDB v0.35.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.36.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -328,7 +328,7 @@ func (c *Client) StatWorldDirectoryTree(ctx context.Context, world, prefix strin
 	return out, err
 }
 
-// ListWorldBinaryFormats lists all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS.
+// ListWorldBinaryFormats lists all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS.
 func (c *Client) ListWorldBinaryFormats(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/formats", nil, &out)
@@ -389,5 +389,69 @@ func (c *Client) SemanticPalimpzestPlan(ctx context.Context, table, column, quer
 func (c *Client) OltpCombinerStats(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/oltp/combiner-stats", nil, &out)
+	return out, err
+}
+
+// AcornRabitqUpsert upserts attributed vectors into a fused ACORN-gamma + Extended RaBitQ (1/2/4/8-bit) index.
+func (c *Client) AcornRabitqUpsert(ctx context.Context, index string, nodes []map[string]any, exBits int) (map[string]any, error) {
+	if exBits <= 0 {
+		exBits = 2
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/vector/acorn-rabitq/upsert", map[string]any{
+		"index":   index,
+		"ex_bits": exBits,
+		"nodes":   nodes,
+	}, &out)
+	return out, err
+}
+
+// AcornRabitqSearch searches a fused ACORN-gamma + Extended RaBitQ index with zero vector decodes on filtered-out nodes.
+func (c *Client) AcornRabitqSearch(ctx context.Context, index string, query []float64, filter string, topK int) (map[string]any, error) {
+	if topK <= 0 {
+		topK = 10
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/vector/acorn-rabitq/search", map[string]any{
+		"index":  index,
+		"query":  query,
+		"filter": filter,
+		"top_k":  topK,
+	}, &out)
+	return out, err
+}
+
+// PprIncrementalInit initializes a stateful Forward-Push Incremental Personalized PageRank session.
+func (c *Client) PprIncrementalInit(ctx context.Context, session string, nodes []uint64, edges [][2]uint64, seedWeights map[string]float64, damping float64, topK int) (map[string]any, error) {
+	if damping <= 0 {
+		damping = 0.85
+	}
+	if topK <= 0 {
+		topK = 10
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/graphrag/ppr-incremental/init", map[string]any{
+		"session":      session,
+		"nodes":        nodes,
+		"edges":        edges,
+		"seed_weights": seedWeights,
+		"damping":      damping,
+		"top_k":        topK,
+	}, &out)
+	return out, err
+}
+
+// PprIncrementalDelta applies dynamic edge additions/deletions to an IncrementalPprSession via signed Forward-Push.
+func (c *Client) PprIncrementalDelta(ctx context.Context, session string, addedEdges, removedEdges [][2]uint64, topK int) (map[string]any, error) {
+	if topK <= 0 {
+		topK = 10
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/graphrag/ppr-incremental/delta", map[string]any{
+		"session":       session,
+		"added_edges":   addedEdges,
+		"removed_edges": removedEdges,
+		"top_k":         topK,
+	}, &out)
 	return out, err
 }

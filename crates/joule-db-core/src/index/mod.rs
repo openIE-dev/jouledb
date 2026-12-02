@@ -18,7 +18,7 @@ pub use btree::{BTreeIndex, BTreeUniqueIndex, HashUniqueIndex};
 pub use kdtree3::KdTree3;
 pub use minhash_lsh::MinHashLshIndex;
 pub use octree3::Octree3;
-pub use rabitq::{RaBitQConfig, RaBitQIndex, RaBitQSearchResult};
+pub use rabitq::{PreparedRaBitQQuery, RaBitQConfig, RaBitQIndex, RaBitQSearchResult};
 pub use rtree3::RTree3;
 pub use traits::{
     Bound, Index, IndexEntry, IndexIterator, OrderedIndex, ScanDirection, SimilarityIndex,

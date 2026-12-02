@@ -517,18 +517,24 @@ def main():
     }
 
     try:
-        # 1. JouleDB over TCP pgwire (clean isolated data dir per protocol mode!)
-        for mode_label, is_pipe, port_off in [
-            ("jouledb_pgwire", False, 0),
-            ("jouledb_pgwire_pipelined", True, 10),
+        # 1. JouleDB over TCP pgwire (both strict macOS `F_FULLFSYNC` hardware barrier AND
+        # apples-to-apples POSIX `fsync` matching PostgreSQL's default `wal_sync_method = fsync`!)
+        for mode_label, is_pipe, port_off, sync_method in [
+            ("jouledb_pgwire", False, 0, "fullfsync"),
+            ("jouledb_pgwire_pipelined", True, 10, "fullfsync"),
+            ("jouledb_pgwire_fsync", False, 30, "fsync"),
+            ("jouledb_pgwire_pipelined_fsync", True, 40, "fsync"),
         ]:
             jdb_dir = os.path.join(root_tmp, f"{mode_label}_data")
             os.makedirs(jdb_dir, exist_ok=True)
             p_port = args.pg_port + port_off
             http_port = p_port - 2
             jdb_log = open(os.path.join(root_tmp, f"{mode_label}.log"), "wb")
+            jdb_env = os.environ.copy()
+            jdb_env["JOULEDB_SYNC_METHOD"] = sync_method
             jdb_proc = subprocess.Popen(
                 [args.jouledb_bin, "-p", str(http_port), "-d", jdb_dir],
+                env=jdb_env,
                 stdout=jdb_log,
                 stderr=subprocess.STDOUT,
             )

@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.35.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.36.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.35.0"
+#define JOULEDB_SDK_VERSION "0.36.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -295,7 +295,7 @@ static inline int jouledb_world_stat_dir_tree_local(
     return jouledb_http_get_local(port, route, out_buf, out_cap);
 }
 
-/* Lists all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
+/* Lists all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
 static inline int jouledb_world_list_binary_formats_local(
     unsigned short port,
     char *out_buf,
@@ -358,6 +358,72 @@ static inline int jouledb_semantic_lotus_cascade_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/semantic/cascade", body, out_buf, out_cap);
+}
+
+/* Searches a fused ACORN-gamma + Extended RaBitQ index on 127.0.0.1:`port`. */
+static inline int jouledb_acorn_rabitq_search_local(
+    unsigned short port,
+    const char *index_name,
+    const char *query_json_array,
+    const char *filter_spec,
+    unsigned int top_k,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!index_name || !query_json_array) return -1;
+    if (top_k == 0) top_k = 10;
+    char body[1024];
+    int bn;
+    if (filter_spec && filter_spec[0] != '\0') {
+        bn = snprintf(
+            body,
+            sizeof(body),
+            "{\"index\":\"%s\",\"query\":%s,\"filter\":\"%s\",\"top_k\":%u}",
+            index_name,
+            query_json_array,
+            filter_spec,
+            top_k
+        );
+    } else {
+        bn = snprintf(
+            body,
+            sizeof(body),
+            "{\"index\":\"%s\",\"query\":%s,\"top_k\":%u}",
+            index_name,
+            query_json_array,
+            top_k
+        );
+    }
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/vector/acorn-rabitq/search", body, out_buf, out_cap);
+}
+
+/* Applies dynamic edge additions/deletions to an IncrementalPprSession on 127.0.0.1:`port`. */
+static inline int jouledb_ppr_incremental_delta_local(
+    unsigned short port,
+    const char *session,
+    const char *added_edges_json,
+    const char *removed_edges_json,
+    unsigned int top_k,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!session) return -1;
+    if (!added_edges_json) added_edges_json = "[]";
+    if (!removed_edges_json) removed_edges_json = "[]";
+    if (top_k == 0) top_k = 10;
+    char body[1024];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"session\":\"%s\",\"added_edges\":%s,\"removed_edges\":%s,\"top_k\":%u}",
+        session,
+        added_edges_json,
+        removed_edges_json,
+        top_k
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/graphrag/ppr-incremental/delta", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

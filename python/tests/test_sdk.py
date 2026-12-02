@@ -251,7 +251,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/worlds/formats":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 27, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 35, "formats": [{"format": "parquet"}]}).encode("utf-8")
                 )
             elif self.path == "/api/v1/oltp/combiner-stats":
                 self.wfile.write(
@@ -392,7 +392,15 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                     ).encode("utf-8")
                 )
             elif self.path == "/api/v1/worlds/formats":
-                self.wfile.write(_json.dumps({"ok": True, "format_count": 27}).encode("utf-8"))
+                self.wfile.write(_json.dumps({"ok": True, "format_count": 35}).encode("utf-8"))
+            elif self.path == "/api/v1/vector/acorn-rabitq/upsert":
+                self.wfile.write(_json.dumps({"ok": True, "index": body["index"], "total_nodes": len(body["nodes"])}).encode("utf-8"))
+            elif self.path == "/api/v1/vector/acorn-rabitq/search":
+                self.wfile.write(_json.dumps({"ok": True, "index": body["index"], "report": {"filtered_nodes_skipped_zero_dist": 42, "hits": [{"id": 7}]}}).encode("utf-8"))
+            elif self.path == "/api/v1/graphrag/ppr-incremental/init":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "l1_error_vs_exact_power_iter": 1.2e-8}).encode("utf-8"))
+            elif self.path == "/api/v1/graphrag/ppr-incremental/delta":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "receipt": {"work_saved_ratio": 18.4, "l1_error_vs_exact_power_iter": 2.4e-8}}).encode("utf-8"))
             elif self.path == "/api/v1/semantic/cascade":
                 self.wfile.write(
                     _json.dumps(
@@ -438,7 +446,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.35.0"
+        assert jouledb.__version__ == "0.36.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -476,7 +484,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
         fmts = conn.world_list_binary_formats()
-        assert fmts["format_count"] == 27
+        assert fmts["format_count"] == 35
         cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
         assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
         fj = conn.free_join("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", relations=[{"name": "edges", "rows": [[1, 2], [2, 3], [3, 4], [4, 1]]}])
@@ -485,6 +493,14 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         assert pz["receipt"]["pareto_frontier_size"] == 4
         cs = conn.oltp_combiner_stats()
         assert cs["combiner"]["txns_coalesced_followers"] == 64
+        aru = conn.acorn_rabitq_upsert("idx1", [{"id": 7, "vector": [1.0, 0.0, 0.0, 0.0], "attrs": {"tenant": "a"}}])
+        assert aru["total_nodes"] == 1
+        ars = conn.acorn_rabitq_search("idx1", [1.0, 0.0, 0.0, 0.0], filter_spec="tenant=a")
+        assert ars["report"]["filtered_nodes_skipped_zero_dist"] == 42
+        pi = conn.ppr_incremental_init("s1", [1, 2, 3], [[1, 2], [2, 3]], {"1": 1.0})
+        assert pi["l1_error_vs_exact_power_iter"] < 1e-6
+        pd = conn.ppr_incremental_delta("s1", added_edges=[[3, 1]])
+        assert pd["receipt"]["work_saved_ratio"] > 10.0
     finally:
         srv.shutdown()
         srv.server_close()

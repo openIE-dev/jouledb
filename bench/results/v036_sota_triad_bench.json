@@ -1,0 +1,81 @@
+{
+  "benchmark": "jouledb_v036_35format_cas_acorn_rabitq_incremental_ppr",
+  "version": "0.36.0",
+  "timestamp_utc": "2026-12-02T04:01:18Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_universal_35_format_binary_cas": {
+    "new_v036_formats_verified": [
+      "macho_universal",
+      "pe_coff",
+      "hdf5",
+      "netcdf_classic",
+      "pcap_network",
+      "openexr_hdr",
+      "avro_container",
+      "midi_smf"
+    ],
+    "total_supported_binary_formats": 35,
+    "files_indexed": 8,
+    "spans_extracted": 23,
+    "index_wall_ms": 1.847,
+    "index_reported_j": 0.05668,
+    "sparse_header_inspect_trio_us": 628.12,
+    "webdav_http206_macho_hdf5_zero_reassembly_seek_pair_us": 397.33
+  },
+  "experiment_2_fused_acorn_rabitq": {
+    "vectors_indexed": 4000,
+    "dimension": 64,
+    "predicate_selectivity_pct": 5.0,
+    "queries_per_bitwidth": 50,
+    "tiers": {
+      "1bit": {
+        "ex_bits": 1,
+        "recall_at_10": 0.912,
+        "compression_ratio_vs_fp32": 12.8,
+        "mean_filtered_nodes_skipped_zero_decode": 2349.5,
+        "p50_ms": 8.335,
+        "p99_ms": 9.791,
+        "mean_mj_per_query": 196.2391
+      },
+      "2bit": {
+        "ex_bits": 2,
+        "recall_at_10": 0.97,
+        "compression_ratio_vs_fp32": 8.0,
+        "mean_filtered_nodes_skipped_zero_decode": 2287.7,
+        "p50_ms": 8.282,
+        "p99_ms": 9.526,
+        "mean_mj_per_query": 191.199
+      },
+      "4bit": {
+        "ex_bits": 4,
+        "recall_at_10": 1.0,
+        "compression_ratio_vs_fp32": 5.33,
+        "mean_filtered_nodes_skipped_zero_decode": 2198.4,
+        "p50_ms": 7.943,
+        "p99_ms": 9.602,
+        "mean_mj_per_query": 218.8396
+      }
+    }
+  },
+  "experiment_3_incremental_forward_push_ppr": {
+    "graph_nodes": 10000,
+    "graph_edges": 29980,
+    "init_ms": 271.849,
+    "init_l1_error_vs_exact": 0.00997695,
+    "dynamic_edge_add_remove_updates": 50,
+    "delta_p50_ms": 1.553,
+    "delta_p99_ms": 15.362,
+    "mean_local_pushes_per_delta": 470.2,
+    "mean_work_saved_ratio_vs_power_iter": 3265.21,
+    "final_l1_error_vs_exact_after_50_mutations": 0.00490537,
+    "mean_mj_per_delta": 55.3326
+  }
+}

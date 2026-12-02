@@ -846,6 +846,10 @@ impl DatabaseToolHandler {
                 self.handle_world_inspect_binary_header(&request)
             }
             "db.oltp_combiner_stats" => self.handle_db_oltp_combiner_stats(&request),
+            "vector.acorn_rabitq_upsert" => self.handle_vector_acorn_rabitq_upsert(&request),
+            "vector.acorn_rabitq_search" => self.handle_vector_acorn_rabitq_search(&request),
+            "graph.ppr_incremental_init" => self.handle_graph_ppr_incremental_init(&request),
+            "graph.ppr_incremental_delta" => self.handle_graph_ppr_incremental_delta(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -3359,6 +3363,258 @@ impl DatabaseToolHandler {
             serde_json::json!({
                 "ok": true,
                 "combiner": stats,
+            }),
+        )
+    }
+
+    fn handle_vector_acorn_rabitq_upsert(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(index_name) = request.arguments.get("index").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `index`");
+        };
+        let Some(nodes_val) = request.arguments.get("nodes") else {
+            return Self::missing(&request.id, "missing required array `nodes`");
+        };
+        let Ok(nodes) = serde_json::from_value::<
+            Vec<joule_db_query::acorn_rabitq::AcornRabitqNode>,
+        >(nodes_val.clone()) else {
+            return Self::missing(&request.id, "invalid `nodes` array for ACORN-RaBitQ");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let inferred_dim = request
+            .arguments
+            .get("dim")
+            .and_then(|v| v.as_u64())
+            .map(|d| d as usize)
+            .or_else(|| nodes.first().map(|n| n.vector.len()))
+            .unwrap_or(16)
+            .max(4);
+        let ex_bits = request
+            .arguments
+            .get("ex_bits")
+            .and_then(|v| v.as_u64())
+            .map(|b| b as u8)
+            .unwrap_or(2);
+        let max_deg = request
+            .arguments
+            .get("max_degree")
+            .and_then(|v| v.as_u64())
+            .map(|d| d as usize)
+            .unwrap_or(24);
+        let exact_rerank = request
+            .arguments
+            .get("exact_rerank")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let mut wreg = rt.acorn_rabitq.write().unwrap_or_else(|p| p.into_inner());
+        let total_nodes = if let Some(existing) = wreg.get_mut(index_name) {
+            for n in nodes {
+                existing.upsert(n);
+            }
+            existing.len()
+        } else {
+            let mut cfg = joule_db_query::acorn_rabitq::AcornRabitqConfig::new(inferred_dim);
+            cfg.ex_bits = ex_bits;
+            cfg.max_degree = max_deg;
+            cfg.exact_rerank = exact_rerank;
+            let built = joule_db_query::acorn_rabitq::AcornRabitqIndex::build_batch(cfg, nodes);
+            let n_len = built.len();
+            wreg.insert(index_name.to_string(), built);
+            n_len
+        };
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "index": index_name,
+                "total_nodes": total_nodes,
+                "dim": inferred_dim,
+                "ex_bits": ex_bits,
+            }),
+        )
+    }
+
+    fn handle_vector_acorn_rabitq_search(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(index_name) = request.arguments.get("index").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `index`");
+        };
+        let Some(q_arr) = request.arguments.get("query").and_then(|v| v.as_array()) else {
+            return Self::missing(&request.id, "missing required float array `query`");
+        };
+        let q_vec: Vec<f32> = q_arr
+            .iter()
+            .filter_map(|x| x.as_f64().map(|f| f as f32))
+            .collect();
+        if q_vec.is_empty() {
+            return Self::missing(&request.id, "`query` vector must not be empty");
+        }
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let mut preds: Vec<joule_db_query::acorn_rabitq::AttributePredicate> = request
+            .arguments
+            .get("predicates")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if let Some(fs) = request.arguments.get("filter").and_then(|v| v.as_str()) {
+            preds.extend(joule_db_query::acorn_rabitq::AttributePredicate::parse_filter_spec(fs));
+        }
+        let top_k = request
+            .arguments
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10)
+            .clamp(1, 1_000);
+        let ef_search = request
+            .arguments
+            .get("ef_search")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or_else(|| top_k.saturating_mul(6).max(32));
+
+        let rreg = rt.acorn_rabitq.read().unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rreg.get(index_name) else {
+            return Self::missing(
+                &request.id,
+                &format!("ACORN-RaBitQ index '{index_name}' not found"),
+            );
+        };
+        let report = idx.search(&q_vec, &preds, top_k, ef_search);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "index": index_name,
+                "report": report,
+            }),
+        )
+    }
+
+    fn handle_graph_ppr_incremental_init(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session_name) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let nodes: Vec<u64> = request
+            .arguments
+            .get("nodes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let raw_edges: Vec<[u64; 2]> = request
+            .arguments
+            .get("edges")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let edges: Vec<(u64, u64)> = raw_edges.into_iter().map(|[u, v]| (u, v)).collect();
+        let mut seed_weights = std::collections::BTreeMap::new();
+        if let Some(obj) = request
+            .arguments
+            .get("seed_weights")
+            .and_then(|v| v.as_object())
+        {
+            for (k, val) in obj {
+                if let (Ok(nid), Some(w)) = (k.parse::<u64>(), val.as_f64()) {
+                    seed_weights.insert(nid, w);
+                }
+            }
+        }
+        let damping = request
+            .arguments
+            .get("damping")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.85);
+        let epsilon = request
+            .arguments
+            .get("epsilon")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1e-7);
+        let top_k = request
+            .arguments
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10)
+            .clamp(1, 1_000);
+
+        let sess = joule_db_query::acorn_rabitq::IncrementalPprSession::new(
+            &nodes,
+            &edges,
+            &seed_weights,
+            damping,
+            epsilon,
+        );
+        let top = sess.top_k(top_k);
+        let l1_err = sess.verify_l1_against_exact(80);
+        let mut wreg = rt.incremental_ppr.write().unwrap_or_else(|p| p.into_inner());
+        wreg.insert(session_name.to_string(), sess);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "l1_error_vs_exact_power_iter": l1_err,
+                "top_nodes": top,
+            }),
+        )
+    }
+
+    fn handle_graph_ppr_incremental_delta(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session_name) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let added_raw: Vec<[u64; 2]> = request
+            .arguments
+            .get("added_edges")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let removed_raw: Vec<[u64; 2]> = request
+            .arguments
+            .get("removed_edges")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let added: Vec<(u64, u64)> = added_raw.into_iter().map(|[u, v]| (u, v)).collect();
+        let removed: Vec<(u64, u64)> = removed_raw.into_iter().map(|[u, v]| (u, v)).collect();
+        let top_k = request
+            .arguments
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(10)
+            .clamp(1, 1_000);
+
+        let mut wreg = rt.incremental_ppr.write().unwrap_or_else(|p| p.into_inner());
+        let Some(sess) = wreg.get_mut(session_name) else {
+            return Self::missing(
+                &request.id,
+                &format!("Incremental PPR session '{session_name}' not found"),
+            );
+        };
+        let receipt = sess.apply_edge_deltas(&added, &removed, top_k);
+        let do_verify = request
+            .arguments
+            .get("verify_exact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(receipt.node_count <= 512);
+        let l1_err = if do_verify {
+            Some(sess.verify_l1_against_exact(80))
+        } else {
+            None
+        };
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "l1_error_vs_exact_power_iter": l1_err,
+                "receipt": receipt,
             }),
         )
     }

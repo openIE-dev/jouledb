@@ -1998,7 +1998,7 @@ fn is_sub10us_oltp_ram_stmt(sql: &str, in_explicit_tx: bool) -> bool {
 }
 
 #[inline]
-fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+pub(crate) fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
     if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
         return None;
     }
@@ -2204,6 +2204,29 @@ fn run_statement_inner(
                 return Ok(empty_response());
             }
             if first == "SET" || first == "RESET" {
+                if first == "RESET"
+                    && (u.contains("SYNCHRONOUS_COMMIT") || u.contains("JOULEDB.SYNC_METHOD"))
+                {
+                    joule_db_local::storage::wal::SyncMethod::set_runtime(None);
+                    return Ok(empty_response());
+                }
+                if first == "SET"
+                    && (u.contains("SYNCHRONOUS_COMMIT") || u.contains("JOULEDB.SYNC_METHOD"))
+                    && let Some((_, rhs)) = t.split_once('=')
+                {
+                    let val = rhs.trim().trim_matches('\'').trim_matches('"');
+                    if val.eq_ignore_ascii_case("on")
+                        || val.eq_ignore_ascii_case("true")
+                        || val.eq_ignore_ascii_case("default")
+                    {
+                        joule_db_local::storage::wal::SyncMethod::set_runtime(None);
+                    } else if let Some(parsed) =
+                        joule_db_local::storage::wal::SyncMethod::parse(val)
+                    {
+                        joule_db_local::storage::wal::SyncMethod::set_runtime(Some(parsed));
+                    }
+                    return Ok(empty_response());
+                }
                 if u.contains("JOULEDB.") {
                     if first == "RESET" && u.contains("JOULEDB.BRANCH") {
                         conn_state.active_branch = None;
@@ -2437,6 +2460,9 @@ fn show_setting(sql: &str) -> Option<QueryResponse> {
         "integer_datetimes" => "on",
         "search_path" => "\"$user\", public",
         "transaction_read_only" | "default_transaction_read_only" => "off",
+        "synchronous_commit" | "jouledb.sync_method" => {
+            joule_db_local::storage::wal::SyncMethod::current().as_pg_guc_str()
+        }
         "max_identifier_length" => "63",
         "is_superuser" => "on",
         _ => return None,

@@ -50,6 +50,7 @@ pub mod gremlin;
 #[cfg(feature = "timeseries")]
 pub mod timeseries;
 
+pub mod acorn_rabitq;
 pub mod adaptive;
 pub mod analytic_benchmarks;
 pub mod columnar;

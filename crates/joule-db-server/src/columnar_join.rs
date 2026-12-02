@@ -451,6 +451,7 @@ impl ColRel {
                             int_lfs.push(lf.clone());
                         } else if let LocalFilter::Expr(e) = lf
                             && let Some(tcol) = extract_raw_text_filter_col(self, dt, e)
+                            && !payload_cols.iter().any(|p| p.eq_ignore_ascii_case(&tcol))
                         {
                             raw_txt_lfs.push((tcol, e.clone()));
                         } else {
@@ -674,6 +675,15 @@ impl ColRel {
                 Some(Some((SegData::Owned(tc), sel)))
             }
             ColRel::Mem(_) => {
+                let mut fcols = HashSet::new();
+                for lf in filters {
+                    lf.collect_cols(self, &mut fcols);
+                }
+                for fc in &fcols {
+                    if self.load_segment(seg_idx, &[fc.as_str()]).is_none() {
+                        return None;
+                    }
+                }
                 let seg = self.load_segment(seg_idx, payload_cols)?;
                 let sel = filter_segment_rows(seg.tc(), filters)?;
                 if sel.is_empty() {
@@ -687,8 +697,93 @@ impl ColRel {
     }
 }
 
-/// ASCII `%` / `_` SQL `LIKE` byte glob matcher (`0` allocations).
+#[inline]
+fn find_subslice_fast(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle[0];
+    let last = needle[nlen - 1];
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i] == first && haystack[i + nlen - 1] == last {
+            if nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1] {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// ASCII `%` / `_` SQL `LIKE` byte glob matcher (`0` allocations, fast `%`-substring chain for `Q13`/`Q09`).
 fn raw_bytes_like_match(s: &[u8], pat: &[u8]) -> bool {
+    if !pat.contains(&b'_') {
+        if pat.is_empty() {
+            return s.is_empty();
+        }
+        if !pat.contains(&b'%') {
+            return s == pat;
+        }
+        let anchored_start = pat[0] != b'%';
+        let anchored_end = pat[pat.len() - 1] != b'%';
+        let mut p_cur = 0usize;
+        let mut s_cur = 0usize;
+        let mut s_end = s.len();
+
+        if anchored_start {
+            let mut p_tok_end = 0usize;
+            while p_tok_end < pat.len() && pat[p_tok_end] != b'%' {
+                p_tok_end += 1;
+            }
+            let prefix = &pat[..p_tok_end];
+            if s.len() < prefix.len() || &s[..prefix.len()] != prefix {
+                return false;
+            }
+            s_cur = prefix.len();
+            p_cur = p_tok_end;
+        }
+
+        let mut pat_limit = pat.len();
+        if anchored_end {
+            let mut p_suf_start = pat.len();
+            while p_suf_start > p_cur && pat[p_suf_start - 1] != b'%' {
+                p_suf_start -= 1;
+            }
+            let suffix = &pat[p_suf_start..];
+            if s_end - s_cur < suffix.len() || &s[s_end - suffix.len()..] != suffix {
+                return false;
+            }
+            s_end -= suffix.len();
+            pat_limit = p_suf_start;
+        }
+
+        while p_cur < pat_limit {
+            while p_cur < pat_limit && pat[p_cur] == b'%' {
+                p_cur += 1;
+            }
+            if p_cur >= pat_limit {
+                break;
+            }
+            let mut tok_end = p_cur;
+            while tok_end < pat_limit && pat[tok_end] != b'%' {
+                tok_end += 1;
+            }
+            let needle = &pat[p_cur..tok_end];
+            let Some(rel_pos) = find_subslice_fast(&s[s_cur..s_end], needle) else {
+                return false;
+            };
+            s_cur += rel_pos + needle.len();
+            p_cur = tok_end;
+        }
+        return true;
+    }
+
     let (mut si, mut pi) = (0usize, 0usize);
     let (mut star_pi, mut star_si) = (usize::MAX, 0usize);
     while si < s.len() {
@@ -3032,6 +3127,111 @@ fn filter_segment_rows_subset(
             None => (0..n as u32).collect(),
         });
     }
+    // Zero-dispatch tight loop for single `KeyIn(DenseKeyBits)` over non-null integer slices (`60M` rows in `Q03, Q05, Q07, Q08, Q09, Q10`)!
+    if filters.len() == 1
+        && let LocalFilter::KeyIn {
+            col,
+            set: IntKeySet::Dense(dbits),
+            negated,
+        } = &filters[0]
+        && let Some(cval) = tc
+            .cols
+            .get(col.as_str())
+            .or_else(|| {
+                tc.cols
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    .map(|(_, v)| v)
+            })
+        && let Col::Int(ints, nls) = cval
+        && nls.is_empty()
+    {
+        let lo = dbits.min_key;
+        let hi = dbits.max_key;
+        let words = dbits.words.as_slice();
+        let neg = *negated;
+        #[inline(always)]
+        fn bit_ok(k: i64, lo: i64, hi: i64, words: &[u64], neg: bool) -> bool {
+            let hit = if k >= lo && k <= hi {
+                let b = (k - lo) as usize;
+                ((words[b >> 6] >> (b & 63)) & 1) != 0
+            } else {
+                false
+            };
+            hit != neg
+        }
+        if let Some(sub) = subset {
+            let mut out = Vec::with_capacity(sub.len());
+            match ints {
+                Ints::I32(sl) => {
+                    for &r_u32 in sub {
+                        let i = r_u32 as usize;
+                        if i < n && bit_ok(sl[i] as i64, lo, hi, words, neg) {
+                            out.push(r_u32);
+                        }
+                    }
+                }
+                Ints::I64(sl) => {
+                    for &r_u32 in sub {
+                        let i = r_u32 as usize;
+                        if i < n && bit_ok(sl[i], lo, hi, words, neg) {
+                            out.push(r_u32);
+                        }
+                    }
+                }
+                Ints::I16(sl) => {
+                    for &r_u32 in sub {
+                        let i = r_u32 as usize;
+                        if i < n && bit_ok(sl[i] as i64, lo, hi, words, neg) {
+                            out.push(r_u32);
+                        }
+                    }
+                }
+                Ints::I8(sl) => {
+                    for &r_u32 in sub {
+                        let i = r_u32 as usize;
+                        if i < n && bit_ok(sl[i] as i64, lo, hi, words, neg) {
+                            out.push(r_u32);
+                        }
+                    }
+                }
+            }
+            return Some(out);
+        } else {
+            let mut out = Vec::new();
+            match ints {
+                Ints::I32(sl) => {
+                    for (i, &v) in sl.iter().take(n).enumerate() {
+                        if bit_ok(v as i64, lo, hi, words, neg) {
+                            out.push(i as u32);
+                        }
+                    }
+                }
+                Ints::I64(sl) => {
+                    for (i, &v) in sl.iter().take(n).enumerate() {
+                        if bit_ok(v, lo, hi, words, neg) {
+                            out.push(i as u32);
+                        }
+                    }
+                }
+                Ints::I16(sl) => {
+                    for (i, &v) in sl.iter().take(n).enumerate() {
+                        if bit_ok(v as i64, lo, hi, words, neg) {
+                            out.push(i as u32);
+                        }
+                    }
+                }
+                Ints::I8(sl) => {
+                    for (i, &v) in sl.iter().take(n).enumerate() {
+                        if bit_ok(v as i64, lo, hi, words, neg) {
+                            out.push(i as u32);
+                        }
+                    }
+                }
+            }
+            return Some(out);
+        }
+    }
     let col_slice: Vec<(&str, &Col)> = tc.cols.iter().map(|(k, v)| (k.as_str(), v)).collect();
     let find_ci = |cn: &str| -> Option<usize> {
         col_slice
@@ -3309,8 +3509,7 @@ impl BuiltBranch {
         let mut proved_duplicate = false;
         if n > 0
             && (0..=128_000_000).contains(&span)
-            && ((span as usize) <= n.saturating_mul(16).max(65_536)
-                || (n >= 250_000 && (span as usize) <= 64_000_000))
+            && (span as usize) <= n.saturating_mul(6).max(65_536)
         {
             let span_len = (span as usize) + 1;
             if n >= 200_000 && span_len >= 500_000 {
@@ -3387,35 +3586,101 @@ impl BuiltBranch {
             let cap = (n.saturating_mul(5) / 3 + 1).max(16).next_power_of_two();
             let shift = 64 - cap.trailing_zeros();
             let mask = cap - 1;
-            let mut slots = vec![u64::MAX; cap];
-            let mut all_unique = true;
-            for (ri, &k) in keys.iter().enumerate() {
-                let ku = k as u32;
-                let mut idx = (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize;
-                loop {
-                    let cur = slots[idx];
-                    if cur == u64::MAX {
-                        slots[idx] = (ku as u64) | ((ri as u64) << 32);
+            if n >= 131_072 {
+                // Parallel 32-way lock-free CAS build for cache-resident `PackedU32Unique1` (`8 MB..32 MB` vs `240 MB` sparse `DenseUnique1`!)
+                let atomic_slots: Vec<std::sync::atomic::AtomicU64> = (0..cap)
+                    .into_par_iter()
+                    .map(|_| std::sync::atomic::AtomicU64::new(u64::MAX))
+                    .collect();
+                let dup_flag = std::sync::atomic::AtomicBool::new(false);
+                const P_CHUNK: usize = 32_768;
+                keys.par_chunks(P_CHUNK)
+                    .enumerate()
+                    .for_each(|(ci, kchunk)| {
+                        if dup_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let base_ri = ci * P_CHUNK;
+                        for (off, &k) in kchunk.iter().enumerate() {
+                            let ku = k as u32;
+                            let entry = (ku as u64) | (((base_ri + off) as u64) << 32);
+                            let mut idx =
+                                (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift)
+                                    as usize;
+                            loop {
+                                let cur = atomic_slots[idx]
+                                    .load(std::sync::atomic::Ordering::Relaxed);
+                                if cur == u64::MAX {
+                                    match atomic_slots[idx].compare_exchange_weak(
+                                        u64::MAX,
+                                        entry,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    ) {
+                                        Ok(_) => break,
+                                        Err(actual) => {
+                                            if actual != u64::MAX && (actual as u32) == ku {
+                                                dup_flag.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
+                                } else if (cur as u32) == ku {
+                                    dup_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                idx = (idx + 1) & mask;
+                            }
+                        }
+                    });
+                if !dup_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let slots: Vec<u64> = atomic_slots
+                        .into_iter()
+                        .map(std::sync::atomic::AtomicU64::into_inner)
+                        .collect();
+                    return Self {
+                        probe_key_cols: vec![probe_key_col],
+                        num_rows: n,
+                        cols,
+                        lookup: BranchLookup::PackedU32Unique1 { mask, shift, slots },
+                    };
+                }
+                proved_duplicate = true;
+            } else {
+                let mut slots = vec![u64::MAX; cap];
+                let mut all_unique = true;
+                for (ri, &k) in keys.iter().enumerate() {
+                    let ku = k as u32;
+                    let mut idx =
+                        (((ku as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize;
+                    loop {
+                        let cur = slots[idx];
+                        if cur == u64::MAX {
+                            slots[idx] = (ku as u64) | ((ri as u64) << 32);
+                            break;
+                        }
+                        if (cur as u32) == ku {
+                            all_unique = false;
+                            proved_duplicate = true;
+                            break;
+                        }
+                        idx = (idx + 1) & mask;
+                    }
+                    if !all_unique {
                         break;
                     }
-                    if (cur as u32) == ku {
-                        all_unique = false;
-                        proved_duplicate = true;
-                        break;
-                    }
-                    idx = (idx + 1) & mask;
                 }
-                if !all_unique {
-                    break;
+                if all_unique {
+                    return Self {
+                        probe_key_cols: vec![probe_key_col],
+                        num_rows: n,
+                        cols,
+                        lookup: BranchLookup::PackedU32Unique1 { mask, shift, slots },
+                    };
                 }
-            }
-            if all_unique {
-                return Self {
-                    probe_key_cols: vec![probe_key_col],
-                    num_rows: n,
-                    cols,
-                    lookup: BranchLookup::PackedU32Unique1 { mask, shift, slots },
-                };
             }
         }
 
@@ -5126,9 +5391,6 @@ fn exec_left_outer_grouped_to_tc(
     r_needed.insert(right_key.clone());
     if !cnt_guaranteed_nonnull {
         r_needed.insert(cnt_col.clone());
-    }
-    for rf in &right_filters {
-        rf.collect_cols(&rels[1].rel, &mut r_needed);
     }
     let r_col_vec: Vec<String> = r_needed.into_iter().collect();
     let r_col_refs: Vec<&str> = r_col_vec.iter().map(String::as_str).collect();
@@ -10914,6 +11176,129 @@ fn exec_bushy_plan(
         }
         let branch_selective = subtree_filtered || built.num_rows.saturating_mul(2) < root_total;
         branches_tagged.push((branch_selective, built));
+
+        // 6b. Mid-Plan Selective Probe Materialization + Remaining-Branch FK Pushdown (`Q07` & `Q08`!):
+        // After an early selective dimension branch (`part` `0.67%` in `Q08`, `supplier` `8%` + `l_shipdate` `30%`
+        // = `2.4%` in `Q07`) pushes its `KeyIn` into `probe_ri` (`lineitem`), if a large (`>= 400K`-row) 1-key
+        // branch (`15M`-row `orders`) still remains ahead and segment `0` of `probe_ri` now yields `<= 3.125%`
+        // surviving rows, compact `probe_ri` ONCE into `PreFilteredSegs` and push surviving FK `IntKeySet`s into
+        // all remaining `>= 100K`-row 1-key branches (even when they already carry date/customer filters)!
+        if idx_ra + 1 < root_attachments.len()
+            && matches!(rels[probe_ri].rel, ColRel::Disk(_))
+            && !local_filters[probe_ri].is_empty()
+            && rels[probe_ri].rel.num_segments() > 0
+            && root_attachments[idx_ra + 1..]
+                .iter()
+                .any(|&(r_ri, ref att)| att.len() == 1 && rels[r_ri].rel.total_rows() >= 400_000)
+        {
+            let mid_probe_selective = match rels[probe_ri].rel.load_filtered_segment(
+                0,
+                &[],
+                &local_filters[probe_ri],
+            ) {
+                Some(Some((seg0, sel0))) => {
+                    let s0_rows = seg0.tc().len.max(1);
+                    sel0.len().saturating_mul(32) <= s0_rows
+                }
+                Some(None) => true,
+                None => false,
+            };
+            if mid_probe_selective {
+                let mut pre_cols_set = needed_cols_by_rel[probe_ri].clone();
+                for (_, attach_all) in &root_attachments {
+                    for (pcol, _) in attach_all {
+                        if let Some(rc) = rels[probe_ri].rel.resolve_col_name(pcol) {
+                            pre_cols_set.insert(rc);
+                        }
+                    }
+                }
+                if pre_cols_set.is_empty()
+                    && let Some(first_c) = rels[probe_ri].rel.col_order().first()
+                {
+                    pre_cols_set.insert(first_c.clone());
+                }
+                let pre_col_vec: Vec<String> = pre_cols_set.into_iter().collect();
+                let pre_col_refs: Vec<&str> = pre_col_vec.iter().map(String::as_str).collect();
+                let n_segs = rels[probe_ri].rel.num_segments();
+                let loaded_opt: Option<Vec<Option<TableColumns>>> = (0..n_segs)
+                    .into_par_iter()
+                    .map(|si| {
+                        let Some((seg, sel)) = rels[probe_ri].rel.load_filtered_segment(
+                            si,
+                            &pre_col_refs,
+                            &local_filters[probe_ri],
+                        )?
+                        else {
+                            return Some(None);
+                        };
+                        if sel.is_empty() {
+                            return Some(None);
+                        }
+                        compact_table_columns_selected(seg.tc(), &sel, &pre_col_vec).map(Some)
+                    })
+                    .collect();
+                if let Some(loaded_segs) = loaded_opt {
+                    let segs: Vec<TableColumns> = loaded_segs.into_iter().flatten().collect();
+                    let surviving_rows: usize = segs.iter().map(|tc| tc.len).sum();
+                    if surviving_rows == 0 {
+                        if is_agg_query && group_raw.is_empty() && having_compiled.is_none() {
+                            let gvals: Vec<OwnedVal> = Vec::new();
+                            let avals: Vec<OwnedVal> = agg_specs
+                                .iter()
+                                .map(|s| AggState::new(s.op).finalize(s.op))
+                                .collect();
+                            let row: Vec<serde_json::Value> = post_selects[..visible_cols]
+                                .iter()
+                                .map(|pe| pe.eval(&gvals, &avals).to_json())
+                                .collect();
+                            return Some((out_names, vec![row]));
+                        }
+                        return Some((out_names, Vec::new()));
+                    }
+                    for &(rem_root, ref rem_attach) in &root_attachments[idx_ra + 1..] {
+                        let r_tot = rels[rem_root].rel.total_rows();
+                        if rem_attach.len() == 1
+                            && r_tot >= 100_000
+                            && let Some(resolved_pk) =
+                                rels[probe_ri].rel.resolve_col_name(&rem_attach[0].0)
+                        {
+                            let mut fk_vals = Vec::with_capacity(surviving_rows);
+                            for tc in &segs {
+                                if let Some(kc) = tc.cols.get(&resolved_pk) {
+                                    for r in 0..tc.len {
+                                        if let BVal::Int(k) = read_col_bval(kc, r) {
+                                            fk_vals.push(k);
+                                        }
+                                    }
+                                }
+                            }
+                            let fk_set = IntKeySet::from_vec(fk_vals);
+                            if fk_set.estimated_len().saturating_mul(3) <= r_tot {
+                                local_filters[rem_root].push(LocalFilter::KeyIn {
+                                    col: rem_attach[0].1.clone(),
+                                    set: fk_set,
+                                    negated: false,
+                                });
+                            }
+                        }
+                    }
+                    let col_order = pre_col_vec;
+                    let mut int_cols = HashSet::new();
+                    for c in &col_order {
+                        if rels[probe_ri].rel.col_is_int(c) {
+                            int_cols.insert(c.clone());
+                        }
+                    }
+                    rels[probe_ri].rel = ColRel::PreFilteredSegs(Arc::new(PreFilteredRel {
+                        total_rows: surviving_rows,
+                        col_order,
+                        int_cols,
+                        segs,
+                    }));
+                    local_filters[probe_ri].clear();
+                }
+            }
+        }
     }
 
     // Probe selective/filtered branches BEFORE unfiltered 100%-match FK lookup dimensions!
@@ -12167,6 +12552,377 @@ fn exec_bushy_plan(
             };
 
             if let Some(ref grp_slot_cis) = grp_branch_map {
+                // Fast Path B0: Direct Unique-Branch-Row Flat Atomic Accumulator + Threshold Top-K (`Q03`!)
+                // When `branches[0]` is `1:1` unique on its 1-key join column AND a `GROUP BY` slot is that
+                // join key (`l_orderkey` or `o_orderkey`), `b_row` (`0..n_b`) is ALREADY `1:1` with groups!
+                // Eliminates `100%` of `FxMap`s, 64-shard repartitions, `BorrowKeyElem`s, and `99.99%` of `OwnedVal`s!
+                let b0_is_unique_1 = branches[0].probe_key_cols.len() == 1
+                    && matches!(
+                        branches[0].lookup,
+                        BranchLookup::DenseUnique1 { .. }
+                            | BranchLookup::PackedU32Unique1 { .. }
+                            | BranchLookup::HashUnique1(_)
+                    );
+                let grp_has_b0_unique_key = b0_is_unique_1 && {
+                    let (b_root_ri, ref b_attach) = root_attachments[0];
+                    b_attach.first().is_some_and(|(p_kcol, r_kcol)| {
+                        compiled_groups.iter().any(|ge| {
+                            if let JoinExpr::Slot(si) = *ge {
+                                match slot_srcs[si] {
+                                    SlotSource::Probe(pci) => {
+                                        probe_col_vec[pci].eq_ignore_ascii_case(p_kcol)
+                                    }
+                                    SlotSource::Branch(0, ci) => {
+                                        branches[0].cols[ci].id.0 == b_root_ri
+                                            && branches[0].cols[ci].id.1.eq_ignore_ascii_case(r_kcol)
+                                    }
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        })
+                    })
+                };
+
+                if grp_has_b0_unique_key
+                    && branches[0].num_rows <= 8_000_000
+                    && agg_specs.len() == 1
+                    && matches!(
+                        agg_specs[0].op,
+                        AggOp::CountStar | AggOp::Count | AggOp::Sum | AggOp::Avg
+                    )
+                {
+                    let n_b = branches[0].num_rows;
+                    let atomic_cnts: Vec<std::sync::atomic::AtomicU32> = (0..n_b)
+                        .into_par_iter()
+                        .map(|_| std::sync::atomic::AtomicU32::new(0))
+                        .collect();
+                    let need_sum_arr = matches!(agg_specs[0].op, AggOp::Sum | AggOp::Avg);
+                    let atomic_sums: Vec<std::sync::atomic::AtomicU64> = if need_sum_arr {
+                        (0..n_b)
+                            .into_par_iter()
+                            .map(|_| std::sync::atomic::AtomicU64::new(0.0f64.to_bits()))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let saw_float_any = std::sync::atomic::AtomicBool::new(false);
+                    let any_b0_err = std::sync::atomic::AtomicBool::new(false);
+                    let b0_key_pci = branch_probe_key_idxs[0][0];
+
+                    #[inline(always)]
+                    fn atomic_add_f64(slot: &std::sync::atomic::AtomicU64, delta: f64) {
+                        let mut cur = slot.load(std::sync::atomic::Ordering::Relaxed);
+                        loop {
+                            let next = (f64::from_bits(cur) + delta).to_bits();
+                            match slot.compare_exchange_weak(
+                                cur,
+                                next,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            ) {
+                                Ok(_) => break,
+                                Err(actual) => cur = actual,
+                            }
+                        }
+                    }
+
+                    let mut b0_agg_slots_vec: Vec<usize> = Vec::new();
+                    if let Some(ref je) = agg_specs[0].arg {
+                        let mut aset = HashSet::new();
+                        je.collect_slots(&mut aset);
+                        b0_agg_slots_vec.extend(aset);
+                        b0_agg_slots_vec.sort_unstable();
+                    }
+
+                    (0..n_probe_segs).into_par_iter().for_each(|si| {
+                        if any_b0_err.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        let Some(loaded) = rels[probe_ri].rel.load_filtered_segment(
+                            si,
+                            &probe_col_refs,
+                            &local_filters[probe_ri],
+                        ) else {
+                            any_b0_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        let Some((seg, sel)) = loaded else {
+                            return;
+                        };
+                        if sel.is_empty() {
+                            return;
+                        }
+                        let tc = seg.tc();
+                        let pcols: Vec<&Col> = probe_col_vec
+                            .iter()
+                            .filter_map(|c| tc.cols.get(c))
+                            .collect();
+                        if pcols.len() != probe_col_vec.len() {
+                            any_b0_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        let Col::Int(k_ints, k_nulls) = pcols[b0_key_pci] else {
+                            any_b0_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        };
+                        let flat_aggs =
+                            try_compile_join_flat_aggs(&agg_specs, &slot_srcs, &pcols, &branches);
+                        if let Some(ref fplan) = flat_aggs {
+                            if let Some(Some(p0)) = fplan.progs.first()
+                                && (p0.has_float || matches!(agg_specs[0].op, AggOp::Avg))
+                            {
+                                saw_float_any.store(true, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            // Coalesce consecutive rows sharing the same `b_row` (clustered `l_orderkey` in `lineitem`!)
+                            let mut run_brow: u32 = u32::MAX;
+                            let mut run_cnt: u32 = 0;
+                            let mut run_sum: f64 = 0.0;
+                            let k_no_null = k_nulls.is_empty();
+                            for &r_u32 in &sel {
+                                let r_idx = r_u32 as usize;
+                                if !k_no_null && k_nulls[r_idx] {
+                                    continue;
+                                }
+                                let Some(b_row) = branches[0].probe_single_1(k_ints.at(r_idx))
+                                else {
+                                    continue;
+                                };
+                                let v = match &fplan.progs[0] {
+                                    Some(p0) => {
+                                        let chosen = [b_row as usize];
+                                        fplan.eval_prog(p0, r_idx, &chosen)
+                                    }
+                                    None => 0.0,
+                                };
+                                if b_row == run_brow {
+                                    run_cnt += 1;
+                                    run_sum += v;
+                                } else {
+                                    if run_cnt > 0 {
+                                        let dst = run_brow as usize;
+                                        atomic_cnts[dst].fetch_add(
+                                            run_cnt,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        );
+                                        if need_sum_arr {
+                                            atomic_add_f64(&atomic_sums[dst], run_sum);
+                                        }
+                                    }
+                                    run_brow = b_row;
+                                    run_cnt = 1;
+                                    run_sum = v;
+                                }
+                            }
+                            if run_cnt > 0 {
+                                let dst = run_brow as usize;
+                                atomic_cnts[dst]
+                                    .fetch_add(run_cnt, std::sync::atomic::Ordering::Relaxed);
+                                if need_sum_arr {
+                                    atomic_add_f64(&atomic_sums[dst], run_sum);
+                                }
+                            }
+                            return;
+                        }
+
+                        let mut tuple = vec![BVal::Null; n_slots];
+                        let mut seg_saw_float = false;
+                        for &r_u32 in &sel {
+                            let r_idx = r_u32 as usize;
+                            if !k_nulls.is_empty() && k_nulls[r_idx] {
+                                continue;
+                            }
+                            let Some(b_row) = branches[0].probe_single_1(k_ints.at(r_idx)) else {
+                                continue;
+                            };
+                            let chosen = [b_row as usize];
+                            for &si_slot in &b0_agg_slots_vec {
+                                tuple[si_slot] =
+                                    slot_srcs[si_slot].read_val(r_idx, &pcols, &branches, &chosen);
+                            }
+                            let v = agg_specs[0]
+                                .arg
+                                .as_ref()
+                                .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                            match (agg_specs[0].op, v) {
+                                (AggOp::CountStar, _) => {
+                                    atomic_cnts[b_row as usize]
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                }
+                                (AggOp::Count, x) => {
+                                    if !matches!(x, BVal::Null) {
+                                        atomic_cnts[b_row as usize]
+                                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                }
+                                (AggOp::Sum | AggOp::Avg, BVal::Int(iv)) => {
+                                    atomic_cnts[b_row as usize]
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    atomic_add_f64(&atomic_sums[b_row as usize], iv as f64);
+                                }
+                                (AggOp::Sum | AggOp::Avg, BVal::Float(fv)) => {
+                                    seg_saw_float = true;
+                                    atomic_cnts[b_row as usize]
+                                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    atomic_add_f64(&atomic_sums[b_row as usize], fv);
+                                }
+                                _ => {}
+                            }
+                        }
+                        if seg_saw_float || matches!(agg_specs[0].op, AggOp::Avg) {
+                            saw_float_any.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    });
+
+                    if !any_b0_err.load(std::sync::atomic::Ordering::Relaxed) {
+                        let is_float_agg = saw_float_any.load(std::sync::atomic::Ordering::Relaxed)
+                            || matches!(agg_specs[0].op, AggOp::Avg);
+                        let top_k_lim: Option<usize> = query
+                            .limit
+                            .map(|lim| query.offset.unwrap_or(0).saturating_add(lim))
+                            .filter(|&k_lim| k_lim > 0 && k_lim <= 4096 && !order_specs.is_empty());
+                        let primary_agg0_order: Option<bool> = top_k_lim.and_then(|_| {
+                            if having_compiled.is_none()
+                                && let Some(&(col0, desc0, _)) = order_specs.first()
+                                && matches!(post_selects[col0], PostAggExpr::Agg(0))
+                            {
+                                Some(desc0)
+                            } else {
+                                None
+                            }
+                        });
+
+                        const B0_ROW_CHUNK: usize = 32_768;
+                        let n_chunks = n_b.div_ceil(B0_ROW_CHUNK);
+                        let chunk_rows: Vec<Vec<Vec<OwnedVal>>> = (0..n_chunks)
+                            .into_par_iter()
+                            .map(|chi| {
+                                let start_r = chi * B0_ROW_CHUNK;
+                                let end_r = (start_r + B0_ROW_CHUNK).min(n_b);
+                                let mut tuple = vec![BVal::Null; n_slots];
+                                let mut gvals = vec![OwnedVal::Null; compiled_groups.len()];
+                                let mut avals = vec![OwnedVal::Null; 1];
+                                let mut out_ch: Vec<Vec<OwnedVal>> = Vec::new();
+                                let mut worst_val: Option<f64> = None;
+
+                                for br in start_r..end_r {
+                                    let cnt =
+                                        atomic_cnts[br].load(std::sync::atomic::Ordering::Relaxed);
+                                    if cnt == 0 {
+                                        continue;
+                                    }
+                                    let raw_num = match agg_specs[0].op {
+                                        AggOp::CountStar | AggOp::Count => cnt as f64,
+                                        AggOp::Sum => f64::from_bits(
+                                            atomic_sums[br]
+                                                .load(std::sync::atomic::Ordering::Relaxed),
+                                        ),
+                                        AggOp::Avg => {
+                                            f64::from_bits(
+                                                atomic_sums[br]
+                                                    .load(std::sync::atomic::Ordering::Relaxed),
+                                            ) / (cnt as f64)
+                                        }
+                                        _ => unreachable!(),
+                                    };
+                                    // Fast 1-register Top-K bound filter BEFORE reading `o_orderdate` or allocating `OwnedVal`s!
+                                    if let (Some(keep_k), Some(desc0), Some(w_val)) =
+                                        (top_k_lim, primary_agg0_order, worst_val)
+                                        && out_ch.len() >= keep_k
+                                    {
+                                        if (desc0 && raw_num < w_val) || (!desc0 && raw_num > w_val)
+                                        {
+                                            continue;
+                                        }
+                                    }
+
+                                    avals[0] = match agg_specs[0].op {
+                                        AggOp::CountStar | AggOp::Count => {
+                                            OwnedVal::Int(cnt as i64)
+                                        }
+                                        AggOp::Sum if !is_float_agg => {
+                                            OwnedVal::Int(raw_num.round() as i64)
+                                        }
+                                        _ => OwnedVal::Float(raw_num),
+                                    };
+                                    for &(si_slot, ci) in grp_slot_cis {
+                                        tuple[si_slot] =
+                                            read_col_bval(&branches[0].cols[ci].data, br);
+                                    }
+                                    for (gi, ge) in compiled_groups.iter().enumerate() {
+                                        gvals[gi] = ge.eval(&tuple).to_owned_val();
+                                    }
+                                    if let Some(ref hc) = having_compiled
+                                        && !matches!(hc.eval(&gvals, &avals), OwnedVal::Bool(true))
+                                    {
+                                        continue;
+                                    }
+                                    let row: Vec<OwnedVal> = post_selects
+                                        .iter()
+                                        .map(|pe| pe.eval(&gvals, &avals))
+                                        .collect();
+                                    out_ch.push(row);
+
+                                    if let Some(keep_k) = top_k_lim
+                                        && out_ch.len() >= keep_k.saturating_mul(2).max(32)
+                                    {
+                                        sort_and_slice_owned(
+                                            &mut out_ch,
+                                            &order_specs,
+                                            None,
+                                            Some(keep_k),
+                                        );
+                                        if primary_agg0_order.is_some()
+                                            && let Some(last_r) = out_ch.last()
+                                        {
+                                            let col0 = order_specs[0].0;
+                                            worst_val = match &last_r[col0] {
+                                                OwnedVal::Float(f) => Some(*f),
+                                                OwnedVal::Int(i) => Some(*i as f64),
+                                                _ => None,
+                                            };
+                                        }
+                                    }
+                                }
+                                if let Some(keep_k) = top_k_lim
+                                    && out_ch.len() > keep_k
+                                {
+                                    sort_and_slice_owned(
+                                        &mut out_ch,
+                                        &order_specs,
+                                        None,
+                                        Some(keep_k),
+                                    );
+                                }
+                                out_ch
+                            })
+                            .collect();
+
+                        let total_out: usize = chunk_rows.iter().map(Vec::len).sum();
+                        let mut out_owned: Vec<Vec<OwnedVal>> = Vec::with_capacity(total_out);
+                        for ch_v in chunk_rows {
+                            out_owned.extend(ch_v);
+                        }
+                        sort_and_slice_owned(
+                            &mut out_owned,
+                            &order_specs,
+                            query.offset,
+                            query.limit,
+                        );
+                        let final_rows: Vec<Vec<serde_json::Value>> = out_owned
+                            .into_iter()
+                            .map(|r| {
+                                r.into_iter()
+                                    .take(visible_cols)
+                                    .map(|v| v.to_json())
+                                    .collect()
+                            })
+                            .collect();
+                        return Some((out_names, final_rows));
+                    }
+                }
+
                 const B_SHARDS: usize = 64;
                 let mut agg_slots_set = HashSet::new();
                 for sp in &agg_specs {

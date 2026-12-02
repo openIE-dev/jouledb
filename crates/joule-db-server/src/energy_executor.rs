@@ -271,6 +271,10 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.scholar_morphic_runtime()
     }
 
+    fn sota_frontier_runtime(&self) -> Option<Arc<crate::query::SotaFrontierRuntime>> {
+        self.inner.sota_frontier_runtime()
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

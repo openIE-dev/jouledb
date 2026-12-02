@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.35.0.
+/// Official async .NET client for JouleDB v0.36.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.35.0";
+    public const string SdkVersion = "0.36.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -110,6 +110,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> OltpCombinerStatsAsync(CancellationToken ct = default)
         => await GetJsonAsync("api/v1/oltp/combiner-stats", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> AcornRabitqUpsertAsync(string index, object nodes, int exBits = 2, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/vector/acorn-rabitq/upsert", new { index, ex_bits = exBits, nodes }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> AcornRabitqSearchAsync(string index, float[] query, string? filter = null, int topK = 10, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/vector/acorn-rabitq/search", new { index, query, filter, top_k = topK }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> PprIncrementalInitAsync(string session, ulong[] nodes, ulong[][] edges, Dictionary<string, double> seedWeights, double damping = 0.85, int topK = 10, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/graphrag/ppr-incremental/init", new { session, nodes, edges, seed_weights = seedWeights, damping, top_k = topK }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> PprIncrementalDeltaAsync(string session, ulong[][]? addedEdges = null, ulong[][]? removedEdges = null, int topK = 10, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/graphrag/ppr-incremental/delta", new { session, added_edges = addedEdges ?? Array.Empty<ulong[]>(), removed_edges = removedEdges ?? Array.Empty<ulong[]>(), top_k = topK }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

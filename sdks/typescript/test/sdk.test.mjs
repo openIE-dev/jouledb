@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.35.0");
+test("@openie/jouledb v0.36.0 client query, Lore 35-format binary CAS, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.36.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -100,7 +100,7 @@ test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else if (req.url === "/api/v1/worlds/formats") {
-      res.end(JSON.stringify({ ok: true, format_count: 27, formats: [{ format: "parquet" }] }));
+      res.end(JSON.stringify({ ok: true, format_count: 35, formats: [{ format: "parquet" }] }));
     } else if (req.url === "/api/v1/semantic/cascade") {
       res.end(JSON.stringify({ ok: true, receipt: { oracle_calls_saved_pct: 75.0 } }));
     } else if (req.url === "/api/v1/query/free_join") {
@@ -109,6 +109,14 @@ test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join
       res.end(JSON.stringify({ ok: true, receipt: { pareto_frontier_size: 4, energy_savings_vs_naive_pct: 88.5 } }));
     } else if (req.url === "/api/v1/oltp/combiner-stats") {
       res.end(JSON.stringify({ ok: true, combiner: { waves_executed: 12, txns_coalesced_followers: 64 } }));
+    } else if (req.url === "/api/v1/vector/acorn-rabitq/upsert") {
+      res.end(JSON.stringify({ ok: true, index: "idx1", total_nodes: 1 }));
+    } else if (req.url === "/api/v1/vector/acorn-rabitq/search") {
+      res.end(JSON.stringify({ ok: true, index: "idx1", report: { filtered_nodes_skipped_zero_dist: 42 } }));
+    } else if (req.url === "/api/v1/graphrag/ppr-incremental/init") {
+      res.end(JSON.stringify({ ok: true, session: "s1", l1_error_vs_exact_power_iter: 1.2e-8 }));
+    } else if (req.url === "/api/v1/graphrag/ppr-incremental/delta") {
+      res.end(JSON.stringify({ ok: true, session: "s1", receipt: { work_saved_ratio: 18.4 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -184,7 +192,7 @@ test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 27);
+    assert.equal(fmts.format_count, 35);
     const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
     assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
     const fj = await db.freeJoin("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", { relations: [{ name: "edges", rows: [[1, 2], [2, 3], [3, 4], [4, 1]] }] });
@@ -193,6 +201,14 @@ test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join
     assert.equal(pz.receipt.pareto_frontier_size, 4);
     const cs = await db.oltpCombinerStats();
     assert.equal(cs.combiner.txns_coalesced_followers, 64);
+    const aru = await db.acornRabitqUpsert("idx1", [{ id: 7, vector: [1, 0, 0, 0], attrs: { tenant: "a" } }]);
+    assert.equal(aru.total_nodes, 1);
+    const ars = await db.acornRabitqSearch("idx1", [1, 0, 0, 0], { filter: "tenant=a" });
+    assert.equal(ars.report.filtered_nodes_skipped_zero_dist, 42);
+    const pi = await db.pprIncrementalInit("s1", [1, 2, 3], [[1, 2], [2, 3]], { "1": 1.0 });
+    assert.ok(pi.l1_error_vs_exact_power_iter < 1e-6);
+    const pd = await db.pprIncrementalDelta("s1", { addedEdges: [[3, 1]] });
+    assert.ok(pd.receipt.work_saved_ratio > 10.0);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

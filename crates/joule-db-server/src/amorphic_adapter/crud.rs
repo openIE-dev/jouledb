@@ -68,6 +68,11 @@ impl DeferredBatchSync {
                 return std::task::Poll::Ready(done);
             }
             if let Some(permit) = g.try_claim_leader() {
+                if joule_db_local::storage::wal::SyncMethod::current()
+                    == joule_db_local::storage::wal::SyncMethod::Off
+                {
+                    return std::task::Poll::Ready(permit.run(lsn));
+                }
                 return std::task::Poll::Ready(tokio::task::block_in_place(|| permit.run(lsn)));
             }
             g.register_async_follower(lsn, cx.waker().clone());
@@ -75,6 +80,11 @@ impl DeferredBatchSync {
                 return std::task::Poll::Ready(done);
             }
             if let Some(permit) = g.try_claim_leader() {
+                if joule_db_local::storage::wal::SyncMethod::current()
+                    == joule_db_local::storage::wal::SyncMethod::Off
+                {
+                    return std::task::Poll::Ready(permit.run(lsn));
+                }
                 return std::task::Poll::Ready(tokio::task::block_in_place(|| permit.run(lsn)));
             }
             std::task::Poll::Pending

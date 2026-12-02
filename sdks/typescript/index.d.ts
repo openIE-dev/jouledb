@@ -330,6 +330,41 @@ export declare class JouleDBClient {
     topK?: number;
   }): Promise<Record<string, unknown>>;
   oltpCombinerStats(): Promise<Record<string, unknown>>;
+  acornRabitqUpsert(
+    index: string,
+    nodes: Array<{ id: number; vector: number[]; attrs?: Record<string, unknown> }>,
+    options?: {
+      dim?: number | null;
+      exBits?: number;
+      maxDegree?: number;
+      exactRerank?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  acornRabitqSearch(
+    index: string,
+    query: number[],
+    options?: {
+      filter?: string | null;
+      predicates?: Array<Record<string, unknown>>;
+      topK?: number;
+      efSearch?: number | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  pprIncrementalInit(
+    session: string,
+    nodes: number[],
+    edges: Array<[number, number]>,
+    seedWeights: Record<string, number>,
+    options?: { damping?: number; epsilon?: number; topK?: number }
+  ): Promise<Record<string, unknown>>;
+  pprIncrementalDelta(
+    session: string,
+    options?: {
+      addedEdges?: Array<[number, number]>;
+      removedEdges?: Array<[number, number]>;
+      topK?: number;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

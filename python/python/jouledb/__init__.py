@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.35.0"
+__version__ = "0.36.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1292,7 +1292,7 @@ class Connection:
         return self.execute(f"SELECT * FROM GRAPH_PPR('{safe_tbl}', '{safe_seed}', {float(alpha)}, {int(top_k)})")
 
     def world_list_binary_formats(self) -> Dict[str, Any]:
-        """List all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS."""
+        """List all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS."""
         return self._json_request("GET", "/api/v1/worlds/formats")
 
     def semantic_lotus_cascade(
@@ -1373,6 +1373,96 @@ class Connection:
     def oltp_combiner_stats(self) -> Dict[str, Any]:
         """Snapshot Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry."""
         return self._json_request("GET", "/api/v1/oltp/combiner-stats")
+
+    def acorn_rabitq_upsert(
+        self,
+        index: str,
+        nodes: List[Dict[str, Any]],
+        dim: Optional[int] = None,
+        ex_bits: int = 2,
+        max_degree: int = 16,
+        exact_rerank: bool = True,
+    ) -> Dict[str, Any]:
+        """Upsert attributed vectors into a fused ACORN-gamma + Extended RaBitQ (1/2/4/8-bit) index."""
+        return self._json_request(
+            "POST",
+            "/api/v1/vector/acorn-rabitq/upsert",
+            {
+                "index": index,
+                "dim": dim,
+                "ex_bits": int(ex_bits),
+                "max_degree": int(max_degree),
+                "exact_rerank": bool(exact_rerank),
+                "nodes": nodes,
+            },
+        )
+
+    def acorn_rabitq_search(
+        self,
+        index: str,
+        query: List[float],
+        filter_spec: Optional[str] = None,
+        predicates: Optional[List[Dict[str, Any]]] = None,
+        top_k: int = 10,
+        ef_search: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Search a fused ACORN-gamma + Extended RaBitQ index with zero vector decodes on filtered-out nodes."""
+        return self._json_request(
+            "POST",
+            "/api/v1/vector/acorn-rabitq/search",
+            {
+                "index": index,
+                "query": [float(x) for x in query],
+                "filter": filter_spec,
+                "predicates": predicates or [],
+                "top_k": int(top_k),
+                "ef_search": ef_search,
+            },
+        )
+
+    def ppr_incremental_init(
+        self,
+        session: str,
+        nodes: List[int],
+        edges: List[List[int]],
+        seed_weights: Dict[str, float],
+        damping: float = 0.85,
+        epsilon: float = 1e-7,
+        top_k: int = 10,
+    ) -> Dict[str, Any]:
+        """Initialize a stateful Forward-Push Incremental Personalized PageRank session."""
+        return self._json_request(
+            "POST",
+            "/api/v1/graphrag/ppr-incremental/init",
+            {
+                "session": session,
+                "nodes": [int(n) for n in nodes],
+                "edges": [[int(u), int(v)] for u, v in edges],
+                "seed_weights": {str(k): float(v) for k, v in seed_weights.items()},
+                "damping": float(damping),
+                "epsilon": float(epsilon),
+                "top_k": int(top_k),
+            },
+        )
+
+    def ppr_incremental_delta(
+        self,
+        session: str,
+        added_edges: Optional[List[List[int]]] = None,
+        removed_edges: Optional[List[List[int]]] = None,
+        top_k: int = 10,
+    ) -> Dict[str, Any]:
+        """Apply dynamic edge additions/deletions to an IncrementalPprSession via signed Forward-Push."""
+        return self._json_request(
+            "POST",
+            "/api/v1/graphrag/ppr-incremental/delta",
+            {
+                "session": session,
+                "added_edges": [[int(u), int(v)] for u, v in (added_edges or [])],
+                "removed_edges": [[int(u), int(v)] for u, v in (removed_edges or [])],
+                "top_k": int(top_k),
+            },
+        )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

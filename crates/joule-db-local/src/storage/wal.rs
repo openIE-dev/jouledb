@@ -335,7 +335,7 @@ pub struct WalManager {
     committed_lsn: std::sync::Arc<AtomicU64>,
 }
 
-/// How a commit is made durable (`JOULEDB_SYNC_METHOD`).
+/// How a commit is made durable (`JOULEDB_SYNC_METHOD` / `SET synchronous_commit`).
 ///
 /// * `fullfsync` (default): on macOS `fcntl(F_FULLFSYNC)`, which also flushes
 ///   the drive's write cache — survives power loss, ~4 ms per flush on Apple
@@ -343,11 +343,18 @@ pub struct WalManager {
 /// * `fsync`: plain `fsync`/`fdatasync`. On macOS this only reaches the
 ///   drive, whose cache may still lose the last commits on power loss
 ///   (PostgreSQL's macOS default, `wal_sync_method=fsync`), but is much faster.
+/// * `off`: flushes WAL bytes to the OS kernel page cache (`write()`), skipping
+///   only the physical `fsync` syscall (matches PostgreSQL `synchronous_commit = 'off'`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SyncMethod {
-    FullFsync,
-    Fsync,
+    FullFsync = 0,
+    Fsync = 1,
+    Off = 2,
 }
+
+static RUNTIME_SYNC_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0xFF);
 
 impl SyncMethod {
     /// From `JOULEDB_SYNC_METHOD` (default `fullfsync`; unknown values warn
@@ -363,22 +370,71 @@ impl SyncMethod {
         })
     }
 
+    /// Active runtime durability mode (`SET synchronous_commit` override, or `from_env()` default).
+    #[inline]
+    pub fn current() -> Self {
+        match RUNTIME_SYNC_OVERRIDE.load(Ordering::Relaxed) {
+            0 => Self::FullFsync,
+            1 => Self::Fsync,
+            2 => Self::Off,
+            _ => Self::from_env(),
+        }
+    }
+
+    /// Update or clear (`None` -> `from_env()`) the runtime WAL sync mode (`SET/RESET synchronous_commit`).
+    #[inline]
+    pub fn set_runtime(mode: Option<Self>) {
+        let code = match mode {
+            Some(Self::FullFsync) => 0,
+            Some(Self::Fsync) => 1,
+            Some(Self::Off) => 2,
+            None => 0xFF,
+        };
+        RUNTIME_SYNC_OVERRIDE.store(code, Ordering::Relaxed);
+    }
+
+    /// PostgreSQL-compatible `SHOW synchronous_commit` label.
+    pub fn as_pg_guc_str(self) -> &'static str {
+        match self {
+            Self::FullFsync => "fullfsync",
+            Self::Fsync => "local",
+            Self::Off => "off",
+        }
+    }
+
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
-            "fullfsync" | "full" | "f_fullfsync" => Some(Self::FullFsync),
-            "fsync" | "fdatasync" => Some(Self::Fsync),
+            "fullfsync" | "full" | "f_fullfsync" | "remote_apply" => Some(Self::FullFsync),
+            "fsync" | "fdatasync" | "local" | "remote_write" => Some(Self::Fsync),
+            "off" | "false" | "0" | "async" => Some(Self::Off),
             _ => None,
         }
     }
 }
 
 fn sync_file(file: &File) -> std::io::Result<()> {
+    let mode = SyncMethod::current();
+    if mode == SyncMethod::Off {
+        return Ok(());
+    }
     #[cfg(target_os = "macos")]
-    if SyncMethod::from_env() == SyncMethod::FullFsync {
+    {
         use std::os::unix::io::AsRawFd;
-        // fall back to fsync if the filesystem doesn't support F_FULLFSYNC
-        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
-            return Ok(());
+        if mode == SyncMethod::FullFsync {
+            // fall back to fsync if the filesystem doesn't support F_FULLFSYNC
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_FULLFSYNC) } != -1 {
+                return Ok(());
+            }
+        } else {
+            // `SyncMethod::Fsync`: invoke POSIX `fsync(2)` directly (matching PostgreSQL's
+            // macOS default `wal_sync_method = fsync`), because Rust's `File::sync_data()`
+            // unconditionally calls `fcntl(F_FULLFSYNC)` on macOS!
+            let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+            return if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            };
         }
     }
     file.sync_data()
