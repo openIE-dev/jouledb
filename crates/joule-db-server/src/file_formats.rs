@@ -244,23 +244,54 @@ where
         return Ok(());
     }
     let file_total_rows = usize::try_from(shared_meta.metadata().file_metadata().num_rows()).ok();
-    let step = groups_per_chunk.max(1);
-    const MAX_CHUNK_ROWS: usize = 262_144;
+    let num_cols = shared_meta.schema().fields().len().max(1);
+    let max_wave_rows: usize = (8usize.saturating_mul(524_288) / num_cols)
+        .clamp(262_144, 524_288);
+    // Preserve >= 32 `.jcol` segments on medium tables (`SF=1` `lineitem`/`orders`/`partsupp`) for
+    // full 32-core Rayon parallelism + fine ZoneMap skipping, while coalescing `262,144`-row
+    // segments on `> 20M`-row tables (`SF=10` `lineitem`)!
+    let target_seg_rows: usize = match file_total_rows {
+        Some(tr) if tr > 20_000_000 => 262_144,
+        Some(tr) => (tr / 32).clamp(65_536, 131_072),
+        None => 131_072,
+    };
+    let max_parallel_groups = groups_per_chunk.max(1);
     let mut g0 = 0usize;
     while g0 < groups {
-        let g1 = (g0 + step).min(groups);
-        let parts: Vec<Vec<RecordBatch>> = (g0..g1)
-            .into_par_iter()
-            .map(|g| {
-                let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
-                let rd = B::new_with_metadata(f, shared_meta.clone())
-                    .with_row_groups(vec![g])
-                    .with_batch_size(65536)
-                    .build()
-                    .map_err(err)?;
-                rd.collect::<Result<Vec<_>, _>>().map_err(err)
-            })
-            .collect::<Result<_, String>>()?;
+        let mut g1 = g0 + 1;
+        let mut wave_rows = usize::try_from(shared_meta.metadata().row_group(g0).num_rows())
+            .unwrap_or(max_wave_rows);
+        while g1 < groups && (g1 - g0) < max_parallel_groups {
+            let next_rg_rows = usize::try_from(shared_meta.metadata().row_group(g1).num_rows())
+                .unwrap_or(max_wave_rows);
+            if wave_rows.saturating_add(next_rg_rows) > max_wave_rows {
+                break;
+            }
+            wave_rows = wave_rows.saturating_add(next_rg_rows);
+            g1 += 1;
+        }
+        let parts: Vec<Vec<RecordBatch>> = if g1 - g0 == 1 {
+            let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+            let rd = B::new_with_metadata(f, shared_meta.clone())
+                .with_row_groups(vec![g0])
+                .with_batch_size(65536)
+                .build()
+                .map_err(err)?;
+            vec![rd.collect::<Result<Vec<_>, _>>().map_err(err)?]
+        } else {
+            (g0..g1)
+                .into_par_iter()
+                .map(|g| {
+                    let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
+                    let rd = B::new_with_metadata(f, shared_meta.clone())
+                        .with_row_groups(vec![g])
+                        .with_batch_size(65536)
+                        .build()
+                        .map_err(err)?;
+                    rd.collect::<Result<Vec<_>, _>>().map_err(err)
+                })
+                .collect::<Result<_, String>>()?
+        };
         let mut queue: std::collections::VecDeque<RecordBatch> =
             parts.into_iter().flatten().collect();
         while !queue.is_empty() {
@@ -268,7 +299,7 @@ where
             let mut sub = Vec::new();
             while let Some(front) = queue.front() {
                 let nr = front.num_rows();
-                if !sub.is_empty() && sub_rows.saturating_add(nr) > MAX_CHUNK_ROWS {
+                if !sub.is_empty() && sub_rows.saturating_add(nr) > target_seg_rows {
                     break;
                 }
                 if let Some(b) = queue.pop_front() {
@@ -591,6 +622,65 @@ pub fn batches_to_columns(
                                     };
                                     for i in 0..n {
                                         bytes.extend_from_slice(get(i).as_bytes());
+                                        offs.push(bytes.len() as u32);
+                                    }
+                                }
+                                DataType::Date32 => {
+                                    #[inline]
+                                    fn date32_to_iso10(days: i32) -> Option<[u8; 10]> {
+                                        let z = (days as i64) + 719_468;
+                                        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+                                        let doe = (z - era * 146_097) as u64;
+                                        let yoe =
+                                            (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+                                        let y = (yoe as i64) + era * 400;
+                                        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+                                        let mp = (5 * doy + 2) / 153;
+                                        let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+                                        let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+                                        let yr = y + if m <= 2 { 1 } else { 0 };
+                                        if !(1..=9999).contains(&yr) {
+                                            return None;
+                                        }
+                                        let yu = yr as u32;
+                                        Some([
+                                            b'0' + ((yu / 1000) as u8),
+                                            b'0' + (((yu / 100) % 10) as u8),
+                                            b'0' + (((yu / 10) % 10) as u8),
+                                            b'0' + ((yu % 10) as u8),
+                                            b'-',
+                                            b'0' + ((m / 10) as u8),
+                                            b'0' + ((m % 10) as u8),
+                                            b'-',
+                                            b'0' + ((d / 10) as u8),
+                                            b'0' + ((d % 10) as u8),
+                                        ])
+                                    }
+                                    let d_arr = a.as_primitive::<Date32Type>();
+                                    let d_vals = d_arr.values();
+                                    bytes.reserve(n.saturating_sub(a.null_count()) * 10);
+                                    let has_nl = a.null_count() > 0;
+                                    let mut fallback_fmt: Option<ArrayFormatter<'_>> = None;
+                                    for i in 0..n {
+                                        if !has_nl || !a.is_null(i) {
+                                            if let Some(iso10) = date32_to_iso10(d_vals[i]) {
+                                                bytes.extend_from_slice(&iso10);
+                                            } else {
+                                                if fallback_fmt.is_none() {
+                                                    fallback_fmt = Some(
+                                                        ArrayFormatter::try_new(
+                                                            *a,
+                                                            &FormatOptions::default(),
+                                                        )
+                                                        .ok()?,
+                                                    );
+                                                }
+                                                use std::io::Write;
+                                                if let Some(ref f) = fallback_fmt {
+                                                    write!(bytes, "{}", f.value(i)).ok()?;
+                                                }
+                                            }
+                                        }
                                         offs.push(bytes.len() as u32);
                                     }
                                 }

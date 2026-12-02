@@ -59,13 +59,19 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":43}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":51}`))
 		case "/api/v1/sql/reg-vm/eval":
 			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
 		case "/api/v1/dbsp/join-delta/init":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"max_abs_error_vs_full_join":0.0}}`))
 		case "/api/v1/dbsp/join-delta/apply":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"work_saved_ratio_est":24.5}}`))
+		case "/api/v1/dbsp/join-delta/sync-tables":
+			_, _ = w.Write([]byte(`{"ok":true,"sync_receipt":{"left_deltas_synthesized":2}}`))
+		case "/api/v1/index/roaring/upsert":
+			_, _ = w.Write([]byte(`{"ok":true,"stats":{"cardinality":1024}}`))
+		case "/api/v1/index/roaring/intersect":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"result_cardinality":512}}`))
 		case "/api/v1/semantic/abacus/calibrate":
 			_, _ = w.Write([]byte(`{"ok":true,"recommendation":{"selected_arm_id":"rabitq_int8"}}`))
 		case "/api/v1/semantic/cascade":
@@ -90,8 +96,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.37.0" {
-		t.Fatalf("expected Version 0.37.0, got %s", Version)
+	if Version != "0.38.0" {
+		t.Fatalf("expected Version 0.38.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -200,6 +206,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	abc, err := c.AbacusCalibrate(ctx, "ab1", []map[string]any{{"arm_id": "rabitq_int8", "prior_quality": 0.92, "prior_joules": 0.002, "prior_cost_usd": 1e-6}}, nil, 0.85)
 	if err != nil || abc["ok"] != true {
 		t.Fatalf("abacus calibrate error: %v", err)
+	}
+	djs, err := c.DbspJoinSyncTables(ctx, "js1", "orders", "id", "cust_id", "region", "amount", "customers", "id", "id", "region", "tier", "product", true)
+	if err != nil || djs["ok"] != true {
+		t.Fatalf("dbsp join sync tables error: %v", err)
+	}
+	rup, err := c.RoaringUpsert(ctx, "bm_a", nil, [][2]uint32{{1, 1024}}, false)
+	if err != nil || rup["ok"] != true {
+		t.Fatalf("roaring upsert error: %v", err)
+	}
+	rin, err := c.RoaringIntersect(ctx, []string{"bm_a", "bm_b"}, nil, "and", 16)
+	if err != nil || rin["ok"] != true {
+		t.Fatalf("roaring intersect error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

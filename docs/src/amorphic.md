@@ -2,7 +2,7 @@
 
 Un-siloing the digital world requires **maintaining exact semantic meaning while ditching arbitrary rigid structure**.
 
-Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.37.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
+Traditional databases force a false choice: rigid relational DDL (requiring brittle ETL pipelines whenever schemas drift) or untyped JSON blobs (losing units, identity, and algebraic queryability). `JouleDB v0.38.0` (`crates/joule-db-amorphic` & `crates/joule-db-viz`) explores an experimental alternative: the **Amorphous Semantic Continuum**.
 
 ---
 
@@ -56,7 +56,7 @@ The same underlying continuum morphs instantaneously into **8 visual lenses** wi
 
 ---
 
-## 5. `Scholar × JouleDB` Bit-Sliced Mitotic Attractor Basins, Universal `43`-Format Zero-Tag Binary CAS, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.37.0`)
+## 5. `Scholar × JouleDB` Bit-Sliced Mitotic Attractor Basins, Universal `51`-Format Zero-Tag Binary CAS, `JMS1` Durability, `OpenIE TV` (`WAI-1`), `COSE_Sign1` Receipts & 5-Sort `WorldCommit` (`v0.38.0`)
 
 `MorphicClaimStore` (`crates/joule-db-amorphic/src/scholar_morphic.rs`), `DeformableAttractorStore` (`crates/joule-db-amorphic/src/morphic_distinction.rs`), and `binary_media_cas` (`crates/joule-db-server/src/binary_media_cas.rs`) bind role-orthogonal VSA axes (`Semantic ⊕ Time ⊕ Frequency ⊕ Spatial ⊕ Stance`) into `1,280`-byte (`10,240`-bit) hyperdimensional holograms using vertical bit-sliced ripple-carry majority bundling (`SemanticHologram10K::bundle_slices` + thread-local `SymbolHvCache` + Rayon multi-core `ingest_states_batch`: `25,273` states in `260.4 ms` / `26.65 J` `reported_j`, `30.5×` faster & `14.1×` lower RAPL J than `v0.31.0`) routed across locally deformable mitotic attractor basins (`256` coarse roots splitting locally into `4,096` fine sub-basins on `MITOSIS_THRESHOLD = 48`), while indexing all `43` binary formats (`.mcap` ROS 2/Foxglove robotics, `.las` ASPRS LiDAR point clouds, `.ply` 3D Gaussian Splatting scenes, `.ktx2` WebGPU/XR mipmap textures, `.usdc` Pixar OpenUSD binary Crates, `.bam`/`.bcf` genomics alignments & variants, `.vcd` IEEE 1364 RTL simulation waveforms, `.macho`/`.dylib`/`.bundle` Mach-O Universal/64-bit, `.exe`/`.dll`/`.sys` PE32+/COFF, `.h5`/`.hdf5`/`.nc4` HDF5, `.nc`/`.cdf` NetCDF, `.pcap`/`.pcapng` network traces, `.exr` OpenEXR HDR, `.avro` Avro containers, `.mid`/`.midi` MIDI, `.npy` NumPy tensors, `.fits` astronomy, `.nii` NIfTI-1 neuroimaging, `.dcm` DICOM medical imaging, `.gds`/`.gds2` GDSII VLSI/photonics layouts, `.jpg`/`.jpeg` Exif, `.tar` OCI/WebDataset archives, `.parquet`, `.arrow`, `.zip`/`.usdz`, `.flac`, `.tiff` GeoTIFF, `.wasm`, `.elf`, `.gguf`, `.stl`, `.step`, `.mp4`, `.pdf`, `.sqlite`, `WAV`, `PPM`/`BMP`/`PNG`, `GLB`/`OBJ` 3D scenes, and `.safetensors` ML tensors) directly into `sys_world_media_spans` with seekable `WebDAV HTTP 206` `#bytes=start-end` citations:
 

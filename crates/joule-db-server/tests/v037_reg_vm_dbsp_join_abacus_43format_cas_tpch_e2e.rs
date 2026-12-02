@@ -277,7 +277,7 @@ $enddefinitions $end\n\
 async fn test_v037_reg_vm_dbsp_join_abacus_43_format_cas_and_tpch_e2e() {
     // 1. Verify `120` SOTA MCP tools & Responsive Studio UI (`v0.37.0 · 120 Tools`, `43 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 120);
+    assert_eq!(tools.len(), 124);
     for expected in [
         "sql.reg_vm_eval",
         "dbsp.join_delta_init",
@@ -290,10 +290,10 @@ async fn test_v037_reg_vm_dbsp_join_abacus_43_format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.37.0"));
-    assert!(studio_html.contains("120 Tools"));
-    assert!(studio_html.contains("43 Formats"));
-    assert!(studio_html.contains("43 formats"));
+    assert!(studio_html.contains("v0.38.0"));
+    assert!(studio_html.contains("124 Tools"));
+    assert!(studio_html.contains("51 Formats"));
+    assert!(studio_html.contains("51 formats"));
     assert!(studio_html.contains("REG_VM_EVAL"));
     assert!(studio_html.contains("DBSP_JOIN_DELTA"));
     assert!(studio_html.contains("ABACUS_CALIBRATE"));
@@ -304,8 +304,8 @@ async fn test_v037_reg_vm_dbsp_join_abacus_43_format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `43`-Format Zero-Tag Binary CAS (`8` new robotics, LiDAR, 3DGS, KTX2, OpenUSD, genomics & RTL formats)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(43));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 43);
+    assert_eq!(catalog["format_count"].as_u64(), Some(51));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 51);
 
     let mcap_bytes = build_synthetic_mcap();
     let las_bytes = build_synthetic_las12();

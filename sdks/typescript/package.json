@@ -1,7 +1,7 @@
 {
   "name": "@openie/jouledb",
-  "version": "0.37.0",
-  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.37.0 (pre-1.0 preview) — SQL, 120-Tool Claude/MCP Apps, 43-Format Universal Binary CAS (.mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), 512-Lane RegExprVM, Bilinear DBSP Join IVM, Abacus Bandit Optimizer, Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, FlatDirIndex, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.",
+  "version": "0.38.0",
+  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.38.0 (pre-1.0 preview) — SQL, 124-Tool Claude/MCP Apps, 51-Format Universal Binary CAS (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Auto-Synced DBSP Join IVM, Roaring 3-Container Bitmaps, 512-Lane RegExprVM, Abacus Bandit, Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, FlatDirIndex, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.",
   "license": "Apache-2.0 OR MIT",
   "type": "module",
   "main": "./index.mjs",

@@ -1,0 +1,59 @@
+{
+  "benchmark": "jouledb_v038_51format_cas_auto_dbsp_sync_roaring_hybrid",
+  "version": "0.38.0",
+  "timestamp_utc": "2026-12-02T15:11:10Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j",
+    "idle_watts": 63.36
+  },
+  "experiment_1_universal_51_format_binary_cas": {
+    "new_v038_formats_verified": [
+      "onnx_model",
+      "fbx_binary",
+      "blender_blend",
+      "apache_orc",
+      "zstd_seekable",
+      "ogg_opus_vorbis",
+      "webp_riff",
+      "jvm_dex_bytecode"
+    ],
+    "total_supported_binary_formats": 51,
+    "files_indexed": 9,
+    "spans_extracted": 29,
+    "index_wall_ms": 2.197,
+    "index_reported_j": 0.20125,
+    "sparse_dcc_ml_header_inspect_quartet_us": 1281.79,
+    "webdav_http206_fbx_blend_zero_reassembly_seek_pair_us": 580.0
+  },
+  "experiment_2_auto_synced_dbsp_join_ivm": {
+    "left_table_rows": 4000,
+    "right_table_rows": 1000,
+    "live_dml_sync_epochs": 40,
+    "auto_sync_http_p50_ms": 6.484,
+    "full_sql_join_http_p50_ms": 2.18,
+    "auto_sync_total_reported_j": 43.2136,
+    "full_sql_join_total_reported_j": 4.7111,
+    "final_max_abs_error_vs_full_join": 0.0
+  },
+  "experiment_3_roaring_hybrid_3container_bitmaps": {
+    "runs_bitmap_cardinality": 800000,
+    "runs_bitmap_encoded_bytes": 134,
+    "runs_compression_ratio_vs_u32": 23880.6,
+    "dense_bitmap_containers": 14,
+    "sparse_array_containers": 1,
+    "intersection_cardinality": 266602,
+    "iterations": 100,
+    "roaring_http_p50_ms": 0.31,
+    "python_set_p50_ms": 6.391,
+    "speedup_p50_vs_python_set_x": 20.62,
+    "roaring_total_reported_j": 3.3039,
+    "python_set_total_reported_j": 46.2581,
+    "energy_reduction_vs_python_set_x": 14.0
+  }
+}

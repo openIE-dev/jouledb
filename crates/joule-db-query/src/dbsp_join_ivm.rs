@@ -125,6 +125,21 @@ pub struct DbspJoinDeltaReceipt {
     pub max_abs_error_vs_full_join: Option<f64>,
 }
 
+/// Receipt produced when synchronizing live base-table snapshots (`INSERT`/`UPDATE`/`DELETE`)
+/// automatically into signed Z-set deltas without manual delta construction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbspJoinSyncReceipt {
+    pub left_inserted: usize,
+    pub left_updated: usize,
+    pub left_deleted: usize,
+    pub left_unchanged: usize,
+    pub right_inserted: usize,
+    pub right_updated: usize,
+    pub right_deleted: usize,
+    pub right_unchanged: usize,
+    pub delta_receipt: DbspJoinDeltaReceipt,
+}
+
 /// Stateful indexed Z-set bilinear join + `GROUP BY` incremental view session.
 #[derive(Debug, Clone)]
 pub struct DbspJoinIvmSession {
@@ -156,24 +171,28 @@ impl DbspJoinIvmSession {
     }
 
     fn coalesce_delta_map(deltas: &[DbspZTuple]) -> BTreeMap<String, Vec<DbspZTuple>> {
-        let mut by_key_row: BTreeMap<String, BTreeMap<String, DbspZTuple>> = BTreeMap::new();
+        type TupleStateKey = (String, String, u64);
+        let mut by_key_state: BTreeMap<String, BTreeMap<TupleStateKey, DbspZTuple>> =
+            BTreeMap::new();
         for d in deltas {
             if d.weight == 0 {
                 continue;
             }
-            let bucket = by_key_row.entry(d.join_key.clone()).or_default();
+            let bucket = by_key_state.entry(d.join_key.clone()).or_default();
+            let skey = (d.row_id.clone(), d.group_key.clone(), d.measure.to_bits());
             bucket
-                .entry(d.row_id.clone())
+                .entry(skey)
                 .and_modify(|e| {
                     e.weight += d.weight;
-                    e.measure = d.measure;
-                    e.group_key.clone_from(&d.group_key);
                 })
                 .or_insert_with(|| d.clone());
         }
         let mut out = BTreeMap::new();
-        for (k, rmap) in by_key_row {
-            let non_zero: Vec<DbspZTuple> = rmap.into_values().filter(|t| t.weight != 0).collect();
+        for (k, rmap) in by_key_state {
+            let mut non_zero: Vec<DbspZTuple> =
+                rmap.into_values().filter(|t| t.weight != 0).collect();
+            // Apply retractions (`weight < 0`) before insertions (`weight > 0`) so in-place `row_id` updates replace cleanly!
+            non_zero.sort_by_key(|t| i32::from(t.weight > 0));
             if !non_zero.is_empty() {
                 out.insert(k, non_zero);
             }
@@ -372,6 +391,108 @@ impl DbspJoinIvmSession {
         }
         max_err
     }
+
+    fn diff_snapshot_side(
+        prev_index: &BTreeMap<String, BTreeMap<String, StoredRow>>,
+        next_rows: &[DbspZTuple],
+    ) -> (Vec<DbspZTuple>, usize, usize, usize, usize) {
+        let mut prev_by_id: BTreeMap<&str, (&str, &StoredRow)> = BTreeMap::new();
+        for (jkey, bucket) in prev_index {
+            for (rid, srow) in bucket {
+                if srow.weight != 0 {
+                    prev_by_id.insert(rid.as_str(), (jkey.as_str(), srow));
+                }
+            }
+        }
+        let mut next_coalesced: BTreeMap<String, DbspZTuple> = BTreeMap::new();
+        for nr in next_rows {
+            if nr.weight == 0 {
+                continue;
+            }
+            next_coalesced
+                .entry(nr.row_id.clone())
+                .and_modify(|e| {
+                    e.weight += nr.weight;
+                    e.join_key.clone_from(&nr.join_key);
+                    e.group_key.clone_from(&nr.group_key);
+                    e.measure = nr.measure;
+                })
+                .or_insert_with(|| nr.clone());
+        }
+        next_coalesced.retain(|_, v| v.weight != 0);
+
+        let mut deltas: Vec<DbspZTuple> = Vec::new();
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut deleted = 0usize;
+        let mut unchanged = 0usize;
+
+        for (rid, nxt) in &next_coalesced {
+            if let Some((old_jk, old_sr)) = prev_by_id.remove(rid.as_str()) {
+                let same_jk = old_jk == nxt.join_key;
+                let same_gk = old_sr.group_key == nxt.group_key;
+                let same_w = old_sr.weight == nxt.weight;
+                let same_m = (old_sr.measure - nxt.measure).abs() <= 1e-12;
+                if same_jk && same_gk && same_w && same_m {
+                    unchanged += 1;
+                } else {
+                    updated += 1;
+                    // Retract previous tuple state (`-old_sr.weight`) and insert updated tuple state (`+nxt.weight`)!
+                    deltas.push(DbspZTuple {
+                        row_id: rid.clone(),
+                        join_key: old_jk.to_string(),
+                        group_key: old_sr.group_key.clone(),
+                        measure: old_sr.measure,
+                        weight: -old_sr.weight,
+                    });
+                    deltas.push(nxt.clone());
+                }
+            } else {
+                inserted += 1;
+                deltas.push(nxt.clone());
+            }
+        }
+
+        for (rid, (old_jk, old_sr)) in prev_by_id {
+            deleted += 1;
+            deltas.push(DbspZTuple {
+                row_id: rid.to_string(),
+                join_key: old_jk.to_string(),
+                group_key: old_sr.group_key.clone(),
+                measure: old_sr.measure,
+                weight: -old_sr.weight,
+            });
+        }
+
+        (deltas, inserted, updated, deleted, unchanged)
+    }
+
+    /// Automatically diff current SQL base-table snapshots `(next_left, next_right)` against the
+    /// session's indexed Z-sets to synthesize minimal `INSERT` (`+1`), `DELETE` (`-1`), and
+    /// `UPDATE` (`-1` + `+1`, even across changed join keys!) deltas, then execute the exact
+    /// bilinear `DBSP` incremental join update.
+    pub fn sync_snapshots(
+        &mut self,
+        next_left: &[DbspZTuple],
+        next_right: &[DbspZTuple],
+        verify_exact: bool,
+    ) -> DbspJoinSyncReceipt {
+        let (dl, l_ins, l_upd, l_del, l_unc) = Self::diff_snapshot_side(&self.left_index, next_left);
+        let (dr, r_ins, r_upd, r_del, r_unc) =
+            Self::diff_snapshot_side(&self.right_index, next_right);
+        let delta_receipt = self.apply_deltas(&dl, &dr, verify_exact);
+        DbspJoinSyncReceipt {
+            left_inserted: l_ins,
+            left_updated: l_upd,
+            left_deleted: l_del,
+            left_unchanged: l_unc,
+            right_inserted: r_ins,
+            right_updated: r_upd,
+            right_deleted: r_del,
+            right_unchanged: r_unc,
+            delta_receipt,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -457,5 +578,54 @@ mod tests {
             .unwrap();
         assert_eq!(bldg.tuple_multiplicity, 2);
         assert!((bldg.weighted_sum - 270.0).abs() < 1e-9);
+
+        // Verify `sync_snapshots` automatic INSERT + in-place UPDATE (same `row_id`) + DELETE!
+        let next_orders = vec![
+            DbspZTuple {
+                row_id: "o1b".into(),
+                join_key: "c1".into(),
+                group_key: "ignored".into(),
+                measure: 225.0, // in-place UPDATE from 180.0 -> 225.0!
+                weight: 1,
+            },
+            // o2 deleted!
+            DbspZTuple {
+                row_id: "o3".into(),
+                join_key: "c2".into(), // join_key reassigned from c3 -> c2!
+                group_key: "ignored".into(),
+                measure: 90.0,
+                weight: 1,
+            },
+            DbspZTuple {
+                row_id: "o4".into(), // new INSERT!
+                join_key: "c3".into(),
+                group_key: "ignored".into(),
+                measure: 50.0,
+                weight: 1,
+            },
+        ];
+        let next_custs = vec![
+            init_custs[0].clone(),
+            init_custs[1].clone(),
+            DbspZTuple {
+                row_id: "u3".into(),
+                join_key: "c3".into(),
+                group_key: "BUILDING".into(),
+                measure: 1.0,
+                weight: 1,
+            },
+        ];
+        let sync_rec = sess.sync_snapshots(&next_orders, &next_custs, true);
+        assert_eq!(sync_rec.left_inserted, 1);
+        assert_eq!(sync_rec.left_updated, 2);
+        assert_eq!(sync_rec.left_deleted, 1);
+        assert_eq!(sync_rec.right_unchanged, 3);
+        assert!(
+            sync_rec
+                .delta_receipt
+                .max_abs_error_vs_full_join
+                .unwrap_or(1.0)
+                < 1e-9
+        );
     }
 }

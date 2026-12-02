@@ -571,6 +571,8 @@ pub struct SotaFrontierRuntime {
         std::sync::RwLock<HashMap<String, joule_db_query::dbsp_join_ivm::DbspJoinIvmSession>>,
     pub abacus_bandit:
         std::sync::RwLock<HashMap<String, joule_db_query::abacus_bandit::AbacusBanditSession>>,
+    pub roaring_bitmaps:
+        std::sync::RwLock<HashMap<String, joule_db_query::roaring_hybrid::RoaringBitmap32>>,
 }
 
 impl SimpleQueryExecutor {
@@ -2427,6 +2429,327 @@ impl SimpleQueryExecutor {
             power_watts: None,
             device_target: None,
             algorithm_type: Some("VLDB2023_DBSP_Bilinear_ZSet_Join_IVM".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Read `(id_col, join_col, group_col, measure_col)` from a live SQL base table as `DbspZTuple`s.
+    pub fn read_table_as_dbsp_tuples(
+        executor: &dyn QueryExecutor,
+        table: &str,
+        id_col: &str,
+        join_col: &str,
+        group_col: &str,
+        measure_col: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>, QueryErrorResponse> {
+        let clean = |raw: &str| -> String {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let t = clean(table);
+        let ic = clean(id_col);
+        let jc = clean(join_col);
+        let gc = clean(group_col);
+        let mc = clean(measure_col);
+        if t.is_empty() || ic.is_empty() || jc.is_empty() || gc.is_empty() || mc.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "DBSP_JOIN_SYNC table and column identifiers must be non-empty alphanumeric names",
+            ));
+        }
+        let resp = executor.execute(&QueryRequest {
+            sql: format!("SELECT {ic}, {jc}, {gc}, {mc} FROM {t}"),
+            session_id: session_id.map(String::from),
+            ..Default::default()
+        })?;
+        let val_to_str = |v: &serde_json::Value| -> String {
+            match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Null => "NULL".to_string(),
+                other => other.to_string(),
+            }
+        };
+        let mut out = Vec::with_capacity(resp.rows.len());
+        for row in &resp.rows {
+            if row.len() < 4 {
+                continue;
+            }
+            let m = row[3]
+                .as_f64()
+                .or_else(|| row[3].as_i64().map(|i| i as f64))
+                .or_else(|| row[3].as_str().and_then(|s| s.parse::<f64>().ok()))
+                .unwrap_or(0.0);
+            out.push(joule_db_query::dbsp_join_ivm::DbspZTuple {
+                row_id: val_to_str(&row[0]),
+                join_key: val_to_str(&row[1]),
+                group_key: val_to_str(&row[2]),
+                measure: m,
+                weight: 1,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Execute Automatic Base-Table Snapshot-Diff `DBSP` Z-Set Join IVM TVF:
+    /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'])`
+    pub fn try_execute_dbsp_join_sync_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "dbsp_join_sync")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 11 || raw_args.len() > 12 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DBSP_JOIN_SYNC expects 11 or 12 arguments: DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let next_left = match Self::read_table_as_dbsp_tuples(
+            self,
+            raw_args[1].trim(),
+            raw_args[2].trim(),
+            raw_args[3].trim(),
+            raw_args[4].trim(),
+            raw_args[5].trim(),
+            session_id,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let next_right = match Self::read_table_as_dbsp_tuples(
+            self,
+            raw_args[6].trim(),
+            raw_args[7].trim(),
+            raw_args[8].trim(),
+            raw_args[9].trim(),
+            raw_args[10].trim(),
+            session_id,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        let mop = raw_args
+            .get(11)
+            .map(|s| joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str(s))
+            .unwrap_or_default();
+        let sync_rec = {
+            let mut wreg = self
+                .sota_frontier
+                .dbsp_join_ivm
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let sess = wreg
+                .entry(sess_name.to_string())
+                .or_insert_with(|| joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, true));
+            sess.sync_snapshots(&next_left, &next_right, true)
+        };
+        let dr = sync_rec.delta_receipt;
+        let max_err = dr.max_abs_error_vs_full_join.unwrap_or(0.0);
+        let total_diff = (sync_rec.left_inserted
+            + sync_rec.left_updated
+            + sync_rec.left_deleted
+            + sync_rec.right_inserted
+            + sync_rec.right_updated
+            + sync_rec.right_deleted) as i64;
+        let rows: Vec<Vec<serde_json::Value>> = dr
+            .groups
+            .into_iter()
+            .map(|g| {
+                vec![
+                    serde_json::json!(g.group_key),
+                    serde_json::json!(g.tuple_multiplicity),
+                    serde_json::json!(g.weighted_sum),
+                    serde_json::json!(g.mean),
+                    serde_json::json!(dr.epoch as i64),
+                    serde_json::json!(total_diff),
+                    serde_json::json!(dr.bilinear_join_terms_emitted as i64),
+                    serde_json::json!(max_err),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "group_key".to_string(),
+                "multiplicity".to_string(),
+                "weighted_sum".to_string(),
+                "mean".to_string(),
+                "epoch".to_string(),
+                "auto_diff_rows".to_string(),
+                "bilinear_terms".to_string(),
+                "max_abs_err_vs_full".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("VLDB2023_DBSP_Auto_Table_Sync_ZSet_IVM".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute 3-Container Hybrid `RoaringBitmap32` (`Array` / `Bitmap` / `Runs`) Set Algebra TVF:
+    /// `SELECT * FROM ROARING_INTERSECT('bm_a=1..50000;bm_b=25000..75000;!bm_excl=30000..30009', [sample_limit])`
+    pub fn try_execute_roaring_intersect_sql(
+        &self,
+        sql: &str,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        use joule_db_query::roaring_hybrid::RoaringBitmap32;
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "roaring_intersect")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.is_empty() || raw_args.len() > 2 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "ROARING_INTERSECT expects 1 or 2 arguments: ROARING_INTERSECT('bm_a[=1..1000];bm_b[=500..1500][;!bm_not]', [sample_limit])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let expr_str = raw_args[0].trim();
+        let sample_limit = raw_args
+            .get(1)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(16)
+            .clamp(1, 4096);
+
+        let mut pos_names: Vec<String> = Vec::new();
+        let mut neg_names: Vec<String> = Vec::new();
+        {
+            let mut wmap = self
+                .sota_frontier
+                .roaring_bitmaps
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            for clause in expr_str.split(';') {
+                let c = clause.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                let (is_neg, body) = match c.strip_prefix('!') {
+                    Some(rest) => (true, rest.trim()),
+                    None => (false, c),
+                };
+                if let Some((nm_raw, spec_str)) = body.split_once('=') {
+                    let nm = nm_raw.trim().to_string();
+                    let bm = RoaringBitmap32::from_spec(spec_str.trim());
+                    wmap.insert(nm.clone(), bm);
+                    if is_neg {
+                        neg_names.push(nm);
+                    } else {
+                        pos_names.push(nm);
+                    }
+                } else {
+                    for sub in body.split(',') {
+                        let st = sub.trim();
+                        if st.is_empty() {
+                            continue;
+                        }
+                        if let Some(neg_s) = st.strip_prefix('!') {
+                            neg_names.push(neg_s.trim().to_string());
+                        } else if is_neg {
+                            neg_names.push(st.to_string());
+                        } else {
+                            pos_names.push(st.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if pos_names.is_empty() {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "ROARING_INTERSECT requires at least one positive bitmap operand",
+            )));
+        }
+        let rmap = self
+            .sota_frontier
+            .roaring_bitmaps
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut pos_refs: Vec<&RoaringBitmap32> = Vec::with_capacity(pos_names.len());
+        for nm in &pos_names {
+            let Some(bm) = rmap.get(nm) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "RoaringBitmap32 '{nm}' not found"
+                ))));
+            };
+            pos_refs.push(bm);
+        }
+        let jaccard_opt = if pos_refs.len() == 2 && neg_names.is_empty() {
+            Some(pos_refs[0].jaccard(pos_refs[1]))
+        } else {
+            None
+        };
+        let mut res_bm = RoaringBitmap32::intersect_all(&pos_refs);
+        for nn in &neg_names {
+            if let Some(nbm) = rmap.get(nn) {
+                res_bm = res_bm.bitand_not(nbm);
+            }
+        }
+        res_bm.run_optimize();
+        let st = res_bm.stats();
+        let sample = res_bm.to_vec_limit(sample_limit);
+        let row = vec![
+            serde_json::json!(st.cardinality as i64),
+            serde_json::json!(jaccard_opt.unwrap_or(0.0)),
+            serde_json::json!(st.run_containers as i64),
+            serde_json::json!(st.bitmap_containers as i64),
+            serde_json::json!(st.array_containers as i64),
+            serde_json::json!(st.encoded_bytes as i64),
+            serde_json::json!(st.compression_ratio_vs_u32),
+            serde_json::json!(serde_json::to_string(&sample).unwrap_or_default()),
+        ];
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "cardinality".to_string(),
+                "jaccard_01".to_string(),
+                "run_containers".to_string(),
+                "bitmap_containers".to_string(),
+                "array_containers".to_string(),
+                "encoded_bytes".to_string(),
+                "compression_ratio_vs_u32".to_string(),
+                "sample_ids".to_string(),
+            ],
+            rows: vec![row],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SPE2018_RoaringBitmap32_Hybrid_Runs_Bitmap_Array".to_string()),
             session_id: None,
             viz_hint: None,
             energy_receipt: None,
@@ -4538,6 +4861,35 @@ impl SimpleQueryExecutor {
                 };
                 if let Some(ab_res) = self.try_execute_abacus_calibrate_sql(&effective_sql, start) {
                     return ab_res;
+                }
+            }
+
+            // Native Automatic Base-Table Snapshot-Diff DBSP Z-Set Join IVM TVF (`SELECT * FROM DBSP_JOIN_SYNC(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dbsp_join_sync(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ds_res) = self.try_execute_dbsp_join_sync_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return ds_res;
+                }
+            }
+
+            // Native 3-Container Hybrid `RoaringBitmap32` (`Array` / `Bitmap` / `Runs`) TVF (`SELECT * FROM ROARING_INTERSECT(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"roaring_intersect(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ri_res) = self.try_execute_roaring_intersect_sql(&effective_sql, start)
+                {
+                    return ri_res;
                 }
             }
         }

@@ -2869,7 +2869,7 @@ fn copy_file(
             let mut chunk_err: Option<(String, String)> = None;
             crate::file_formats::for_each_parquet_batch_group_owned(
                 p_str,
-                1,
+                16,
                 |chunk, total_hint| match executor.bulk_insert_arrow_owned_with_hint(
                     &spec.target,
                     &spec.columns,

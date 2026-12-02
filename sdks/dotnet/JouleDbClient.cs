@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.37.0.
+/// Official async .NET client for JouleDB v0.38.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.37.0";
+    public const string SdkVersion = "0.38.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -134,6 +134,15 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> AbacusCalibrateAsync(string session, object? arms = null, object? observations = null, double minQuality = 0.85, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/semantic/abacus/calibrate", new { session, arms = arms ?? Array.Empty<object>(), observations = observations ?? Array.Empty<object>(), min_quality = minQuality }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspJoinSyncTablesAsync(string session, string leftTable, string leftIdCol, string leftJoinCol, string leftGroupCol, string leftMeasureCol, string rightTable, string rightIdCol, string rightJoinCol, string rightGroupCol, string rightMeasureCol, string measureOp = "product", bool verifyExact = true, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/join-delta/sync-tables", new { session, left_table = leftTable, left_id_col = leftIdCol, left_join_col = leftJoinCol, left_group_col = leftGroupCol, left_measure_col = leftMeasureCol, right_table = rightTable, right_id_col = rightIdCol, right_join_col = rightJoinCol, right_group_col = rightGroupCol, right_measure_col = rightMeasureCol, measure_op = measureOp, verify_exact = verifyExact }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> RoaringUpsertAsync(string name, uint[]? ids = null, uint[][]? ranges = null, bool replace = false, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/roaring/upsert", new { name, ids = ids ?? Array.Empty<uint>(), ranges = ranges ?? Array.Empty<uint[]>(), replace }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> RoaringIntersectAsync(string[] bitmaps, string[]? excludeBitmaps = null, string op = "and", int sampleLimit = 32, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/roaring/intersect", new { bitmaps, exclude_bitmaps = excludeBitmaps ?? Array.Empty<string>(), op, sample_limit = sampleLimit }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

@@ -6920,6 +6920,51 @@ struct DbspJoinApplyHttpReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct DbspJoinSyncTablesHttpReq {
+    session: String,
+    left_table: String,
+    left_id_col: String,
+    left_join_col: String,
+    left_group_col: String,
+    left_measure_col: String,
+    right_table: String,
+    right_id_col: String,
+    right_join_col: String,
+    right_group_col: String,
+    right_measure_col: String,
+    #[serde(default)]
+    measure_op: Option<String>,
+    #[serde(default)]
+    use_right_group_key: Option<bool>,
+    #[serde(default)]
+    verify_exact: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RoaringUpsertHttpReq {
+    name: String,
+    #[serde(default)]
+    ids: Vec<u32>,
+    #[serde(default)]
+    ranges: Vec<[u32; 2]>,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default)]
+    replace: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RoaringIntersectHttpReq {
+    bitmaps: Vec<String>,
+    #[serde(default)]
+    exclude_bitmaps: Vec<String>,
+    #[serde(default)]
+    op: Option<String>,
+    #[serde(default)]
+    sample_limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
     #[serde(default)]
@@ -8262,6 +8307,172 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                             "session": req.session,
                             "observations_accepted": accepted,
                             "recommendation": recommendation,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/join-delta/sync-tables",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DbspJoinSyncTablesHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let next_l = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
+                        st.executor.as_ref(),
+                        &req.left_table,
+                        &req.left_id_col,
+                        &req.left_join_col,
+                        &req.left_group_col,
+                        &req.left_measure_col,
+                        None,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return lore_err_resp(e),
+                    };
+                    let next_r = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
+                        st.executor.as_ref(),
+                        &req.right_table,
+                        &req.right_id_col,
+                        &req.right_join_col,
+                        &req.right_group_col,
+                        &req.right_measure_col,
+                        None,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return lore_err_resp(e),
+                    };
+                    let mop = req
+                        .measure_op
+                        .as_deref()
+                        .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+                        .unwrap_or_default();
+                    let use_r = req.use_right_group_key.unwrap_or(true);
+                    let verify = req.verify_exact.unwrap_or(true);
+                    let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+                    let sess = wreg.entry(req.session.clone()).or_insert_with(|| {
+                        joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r)
+                    });
+                    let sync_receipt = sess.sync_snapshots(&next_l, &next_r, verify);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "sync_receipt": sync_receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/roaring/upsert",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<RoaringUpsertHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let mut wmap = rt.roaring_bitmaps.write().unwrap_or_else(|p| p.into_inner());
+                    if req.replace.unwrap_or(false) {
+                        wmap.remove(&req.name);
+                    }
+                    let bm = wmap.entry(req.name.clone()).or_default();
+                    bm.insert_slice(&req.ids);
+                    for &[lo, hi] in &req.ranges {
+                        bm.insert_range_inclusive(lo, hi);
+                    }
+                    if let Some(ref sp) = req.spec {
+                        bm.insert_spec(sp);
+                    }
+                    bm.run_optimize();
+                    let stats = bm.stats();
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "name": req.name,
+                            "stats": stats,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/roaring/intersect",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<RoaringIntersectHttpReq>| async move {
+                    use joule_db_query::roaring_hybrid::{RoaringBitmap32, RoaringSetOpReceipt};
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    if req.bitmaps.is_empty() {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "bitmaps must contain at least one named RoaringBitmap32",
+                        ));
+                    }
+                    let rmap = rt.roaring_bitmaps.read().unwrap_or_else(|p| p.into_inner());
+                    let mut refs: Vec<&RoaringBitmap32> = Vec::with_capacity(req.bitmaps.len());
+                    for nm in &req.bitmaps {
+                        let Some(b) = rmap.get(nm) else {
+                            return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                                "RoaringBitmap32 '{nm}' not found"
+                            )));
+                        };
+                        refs.push(b);
+                    }
+                    let op_mode = req
+                        .op
+                        .as_deref()
+                        .unwrap_or("and")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let jaccard_opt = if refs.len() == 2 && req.exclude_bitmaps.is_empty() {
+                        Some(refs[0].jaccard(refs[1]))
+                    } else {
+                        None
+                    };
+                    let mut out_bm = if op_mode == "or" || op_mode == "union" {
+                        let mut u = refs[0].clone();
+                        for &b in &refs[1..] {
+                            u = u.bitor(b);
+                        }
+                        u
+                    } else {
+                        RoaringBitmap32::intersect_all(&refs)
+                    };
+                    for ex in &req.exclude_bitmaps {
+                        if let Some(eb) = rmap.get(ex) {
+                            out_bm = out_bm.bitand_not(eb);
+                        }
+                    }
+                    out_bm.run_optimize();
+                    let stats = out_bm.stats();
+                    let sample_ids =
+                        out_bm.to_vec_limit(req.sample_limit.unwrap_or(32).clamp(1, 4096));
+                    let receipt = RoaringSetOpReceipt {
+                        operation: op_mode,
+                        result_cardinality: stats.cardinality,
+                        pairwise_jaccard_01: jaccard_opt,
+                        stats,
+                        sample_ids,
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "receipt": receipt,
                         })),
                     )
                         .into_response()

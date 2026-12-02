@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.37.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.38.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.37.0";
+    public static final String VERSION = "0.38.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -241,6 +241,45 @@ public final class JouleDbClient {
         double mq = minQuality <= 0.0 ? 0.85 : minQuality;
         String body = "{\"session\":\"" + escapeJson(session) + "\",\"arms\":" + arms + ",\"observations\":" + obs + ",\"min_quality\":" + mq + "}";
         return postJson("/api/v1/semantic/abacus/calibrate", body);
+    }
+
+    public String dbspJoinSyncTablesRawJson(
+            String session,
+            String leftTable, String leftIdCol, String leftJoinCol, String leftGroupCol, String leftMeasureCol,
+            String rightTable, String rightIdCol, String rightJoinCol, String rightGroupCol, String rightMeasureCol,
+            String measureOp, boolean verifyExact
+    ) throws IOException, InterruptedException {
+        String mop = (measureOp == null || measureOp.isEmpty()) ? "product" : measureOp;
+        String body = "{\"session\":\"" + escapeJson(session)
+                + "\",\"left_table\":\"" + escapeJson(leftTable)
+                + "\",\"left_id_col\":\"" + escapeJson(leftIdCol)
+                + "\",\"left_join_col\":\"" + escapeJson(leftJoinCol)
+                + "\",\"left_group_col\":\"" + escapeJson(leftGroupCol)
+                + "\",\"left_measure_col\":\"" + escapeJson(leftMeasureCol)
+                + "\",\"right_table\":\"" + escapeJson(rightTable)
+                + "\",\"right_id_col\":\"" + escapeJson(rightIdCol)
+                + "\",\"right_join_col\":\"" + escapeJson(rightJoinCol)
+                + "\",\"right_group_col\":\"" + escapeJson(rightGroupCol)
+                + "\",\"right_measure_col\":\"" + escapeJson(rightMeasureCol)
+                + "\",\"measure_op\":\"" + escapeJson(mop)
+                + "\",\"verify_exact\":" + verifyExact + "}";
+        return postJson("/api/v1/dbsp/join-delta/sync-tables", body);
+    }
+
+    public String roaringUpsertRawJson(String name, String idsJsonArray, String rangesJsonArray, boolean replace) throws IOException, InterruptedException {
+        String ids = (idsJsonArray == null || idsJsonArray.isEmpty()) ? "[]" : idsJsonArray;
+        String ranges = (rangesJsonArray == null || rangesJsonArray.isEmpty()) ? "[]" : rangesJsonArray;
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"ids\":" + ids + ",\"ranges\":" + ranges + ",\"replace\":" + replace + "}";
+        return postJson("/api/v1/index/roaring/upsert", body);
+    }
+
+    public String roaringIntersectRawJson(String bitmapsJsonArray, String excludeBitmapsJsonArray, String op, int sampleLimit) throws IOException, InterruptedException {
+        String bms = (bitmapsJsonArray == null || bitmapsJsonArray.isEmpty()) ? "[]" : bitmapsJsonArray;
+        String ex = (excludeBitmapsJsonArray == null || excludeBitmapsJsonArray.isEmpty()) ? "[]" : excludeBitmapsJsonArray;
+        String mode = (op == null || op.isEmpty()) ? "and" : op;
+        int sl = sampleLimit <= 0 ? 32 : sampleLimit;
+        String body = "{\"bitmaps\":" + bms + ",\"exclude_bitmaps\":" + ex + ",\"op\":\"" + escapeJson(mode) + "\",\"sample_limit\":" + sl + "}";
+        return postJson("/api/v1/index/roaring/intersect", body);
     }
 
     private static String escapeJson(String s) {

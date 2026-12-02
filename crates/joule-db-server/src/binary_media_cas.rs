@@ -185,25 +185,41 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".bam",
         ".bcf",
         ".vcd",
+        ".onnx",
+        ".fbx",
+        ".blend",
+        ".orc",
+        ".zst",
+        ".zstd",
+        ".ogg",
+        ".opus",
+        ".oga",
+        ".webp",
+        ".class",
+        ".dex",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `43` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `51` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
         { "format": "flac", "extensions": [".flac"], "domain": "audio_lossless", "magic": "fLaC" },
+        { "format": "ogg_opus_vorbis", "extensions": [".ogg", ".opus", ".oga"], "domain": "audio_opus_vorbis_bitstream", "magic": "OggS (OpusHead | \\x01vorbis)" },
         { "format": "midi_smf", "extensions": [".mid", ".midi"], "domain": "audio_symbolic_daw", "magic": "MThd....MTrk" },
         { "format": "ppm", "extensions": [".ppm"], "domain": "image_raw", "magic": "P6" },
         { "format": "bmp", "extensions": [".bmp"], "domain": "image_raster", "magic": "BM" },
         { "format": "png", "extensions": [".png"], "domain": "image_lossless", "magic": "\\x89PNG\\r\\n\\x1a\\n" },
+        { "format": "webp_riff", "extensions": [".webp"], "domain": "image_web_lossy_lossless_anim", "magic": "RIFF....WEBP (VP8 /VP8L/VP8X)" },
         { "format": "jpeg_exif", "extensions": [".jpg", ".jpeg"], "domain": "image_photographic_exif", "magic": "\\xff\\xd8\\xff" },
         { "format": "tiff_geotiff", "extensions": [".tif", ".tiff"], "domain": "geospatial_scientific_raster", "magic": "II*\\x00 | MM\\x00*" },
         { "format": "openexr_hdr", "extensions": [".exr"], "domain": "vfx_cinema_hdr_frame", "magic": "v/1\\x01 (0x762f3101)" },
         { "format": "ktx2_gpu_tex", "extensions": [".ktx2"], "domain": "gpu_webgpu_xr_mipmap_texture", "magic": "\\xabKTX 20\\xbb\\r\\n\\x1a\\n" },
         { "format": "glb_gltf2", "extensions": [".glb"], "domain": "3d_spatial_scene", "magic": "glTF" },
+        { "format": "fbx_binary", "extensions": [".fbx"], "domain": "3d_dcc_rig_animation_kaydara", "magic": "Kaydara FBX Binary  \\x00\\x1a\\x00" },
+        { "format": "blender_blend", "extensions": [".blend"], "domain": "3d_dcc_blender_sdna_blocks", "magic": "BLENDER-v | BLENDER_v | BLENDER1" },
         { "format": "usdc_openusd", "extensions": [".usdc"], "domain": "openusd_crate_3d_scene_graph", "magic": "PXR-USDC" },
         { "format": "ply_3dgs", "extensions": [".ply"], "domain": "3d_gaussian_splatting_point_mesh", "magic": "ply\\n" },
         { "format": "las_lidar", "extensions": [".las"], "domain": "lidar_3d_point_cloud_asprs", "magic": "LASF" },
@@ -217,6 +233,7 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "pdf", "extensions": [".pdf"], "domain": "document_literature", "magic": "%PDF-" },
         { "format": "safetensors", "extensions": [".safetensors"], "domain": "ml_weights", "magic": "u64_le json_len + JSON" },
         { "format": "gguf", "extensions": [".gguf"], "domain": "llm_quantized_weights", "magic": "GGUF" },
+        { "format": "onnx_model", "extensions": [".onnx"], "domain": "ml_inference_graph_protobuf", "magic": "Protobuf ModelProto (ir_version + GraphProto)" },
         { "format": "numpy_npy", "extensions": [".npy"], "domain": "scientific_ndarray", "magic": "\\x93NUMPY" },
         { "format": "hdf5", "extensions": [".h5", ".hdf5", ".nc4"], "domain": "scientific_hierarchical_array", "magic": "\\x89HDF\\r\\n\\x1a\\n" },
         { "format": "netcdf_classic", "extensions": [".nc", ".cdf"], "domain": "climate_ocean_ndarray", "magic": "CDF\\x01 | CDF\\x02 | CDF\\x05" },
@@ -226,20 +243,23 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "bam_genomics", "extensions": [".bam"], "domain": "genomics_dna_rna_alignment_bgzf", "magic": "BAM\\x01 | BGZF(1f8b0804..BC)" },
         { "format": "bcf2_variants", "extensions": [".bcf"], "domain": "genomics_binary_variant_calls", "magic": "BCF\\x02\\x02 | BGZF(1f8b0804..BC)" },
         { "format": "parquet", "extensions": [".parquet"], "domain": "columnar_lakehouse", "magic": "PAR1...PAR1" },
+        { "format": "apache_orc", "extensions": [".orc"], "domain": "columnar_lakehouse_orc", "magic": "ORC...PostScript" },
         { "format": "arrow_ipc", "extensions": [".arrow", ".feather", ".ipc"], "domain": "columnar_ipc", "magic": "ARROW1\\x00\\x00" },
         { "format": "avro_container", "extensions": [".avro"], "domain": "streaming_row_container", "magic": "Obj\\x01" },
         { "format": "sqlite3", "extensions": [".sqlite", ".sqlite3", ".db"], "domain": "embedded_btree_db", "magic": "SQLite format 3\\x00" },
         { "format": "pcap_network", "extensions": [".pcap", ".pcapng"], "domain": "network_forensics_packets", "magic": "0xa1b2c3d4 | 0x0a0d0d0a" },
         { "format": "wasm", "extensions": [".wasm"], "domain": "bytecode_sandbox", "magic": "\\x00asm\\x01\\x00\\x00\\x00" },
+        { "format": "jvm_dex_bytecode", "extensions": [".class", ".dex"], "domain": "jvm_android_dalvik_bytecode", "magic": "0xcafebabe (major>=45) | dex\\n03x\\x00" },
         { "format": "elf", "extensions": [".elf", ".so"], "domain": "native_executable_firmware", "magic": "\\x7fELF" },
-        { "format": "macho_universal", "extensions": [".macho", ".dylib", ".bundle"], "domain": "apple_native_universal_binary", "magic": "0xfeedfacf | 0xcafebabe" },
+        { "format": "macho_universal", "extensions": [".macho", ".dylib", ".bundle"], "domain": "apple_native_universal_binary", "magic": "0xfeedfacf | 0xcafebabe (fat)" },
         { "format": "pe_coff", "extensions": [".exe", ".dll", ".sys"], "domain": "windows_pe32_executable", "magic": "MZ...PE\\x00\\x00" },
+        { "format": "zstd_seekable", "extensions": [".zst", ".zstd"], "domain": "compressed_seekable_frames", "magic": "0xfd2fb528 / 0x8f92eab1" },
         { "format": "zip_archive", "extensions": [".zip", ".whl", ".jar", ".apk", ".mcpb", ".usdz", ".epub", ".docx"], "domain": "package_bundle_spatial_usdz", "magic": "PK\\x03\\x04 / PK\\x05\\x06" },
         { "format": "tar_posix", "extensions": [".tar"], "domain": "oci_layer_webdataset_shard", "magic": "ustar (@257)" }
     ]);
     serde_json::json!({
         "ok": true,
-        "format_count": 43,
+        "format_count": 51,
         "formats": formats,
     })
 }
@@ -553,6 +573,12 @@ fn extract_spans_for_world_file(
     if low.ends_with(".las") {
         return extract_las_lidar_sparse(world_rt, world, path);
     }
+    if low.ends_with(".orc") {
+        return extract_apache_orc_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".zst") || low.ends_with(".zstd") {
+        return extract_zstd_seekable_sparse(world_rt, world, path, max_spans);
+    }
 
     // Read up to 64 MiB for acoustic/image/CAD/EDA/PDF/Wasm/ELF inspection via sparse range read:
     let Some((bytes, logical_size)) =
@@ -676,6 +702,45 @@ fn extract_spans_for_world_file(
             path,
             max_spans,
         ))
+    } else if low.ends_with(".webp") || is_webp_riff_magic(&bytes) {
+        Ok(extract_webp_riff_spans(&bytes, logical_size, path, max_spans))
+    } else if low.ends_with(".ogg")
+        || low.ends_with(".opus")
+        || low.ends_with(".oga")
+        || bytes.starts_with(b"OggS")
+    {
+        Ok(extract_ogg_opus_vorbis_spans(
+            &bytes,
+            logical_size,
+            path,
+            window_ms,
+            max_spans,
+        ))
+    } else if low.ends_with(".fbx") || is_fbx_binary_magic(&bytes) {
+        Ok(extract_fbx_binary_spans(&bytes, logical_size, path, max_spans))
+    } else if low.ends_with(".blend") || bytes.starts_with(b"BLENDER") {
+        Ok(extract_blender_blend_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".class")
+        || low.ends_with(".dex")
+        || is_jvm_or_dex_magic(&bytes)
+    {
+        Ok(extract_jvm_dex_bytecode_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".onnx") {
+        Ok(extract_onnx_model_spans(&bytes, logical_size, path, max_spans))
+    } else if bytes.starts_with(b"ORC") {
+        extract_apache_orc_sparse(world_rt, world, path, max_spans)
+    } else if is_zstd_magic(&bytes) {
+        extract_zstd_seekable_sparse(world_rt, world, path, max_spans)
     } else if bytes.starts_with(b"PXR-USDC") {
         extract_usdc_openusd_sparse(world_rt, world, path, max_spans)
     } else if bytes.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
@@ -799,6 +864,22 @@ pub fn inspect_world_binary_header(
             }
         } else if is_vcd_waveform_magic(&magic_buf) {
             "vcd_waveform"
+        } else if is_fbx_binary_magic(&magic_buf) {
+            "fbx_binary"
+        } else if magic_buf.starts_with(b"BLENDER") {
+            "blender_blend"
+        } else if magic_buf.starts_with(b"ORC") {
+            "apache_orc"
+        } else if is_zstd_magic(&magic_buf) {
+            "zstd_seekable"
+        } else if magic_buf.starts_with(b"OggS") {
+            "ogg_opus_vorbis"
+        } else if is_webp_riff_magic(&magic_buf) {
+            "webp_riff"
+        } else if is_jvm_or_dex_magic(&magic_buf) {
+            "jvm_dex_bytecode"
+        } else if path.to_ascii_lowercase().ends_with(".onnx") {
+            "onnx_model"
         } else if magic_buf.starts_with(b"PK\x03\x04") || magic_buf.starts_with(b"PK\x05\x06") {
             "zip_archive"
         } else if magic_buf.starts_with(b"fLaC") {
@@ -6945,6 +7026,1417 @@ fn extract_vcd_waveform_spans(
                 matter_tags: vec!["medium:vcd_waveform".to_string()],
             });
         }
+    }
+    out
+}
+
+
+// ── 44. ONNX Protobuf ML Inference Graph & Initializer Weights (`.onnx`) ─────
+
+fn pb_read_varint(buf: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *buf.get(pos)?;
+        pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn pb_skip_field(buf: &[u8], wire_type: u64, pos: usize) -> Option<usize> {
+    match wire_type {
+        0 => pb_read_varint(buf, pos).map(|(_, next)| next),
+        1 => pos.checked_add(8).filter(|&e| e <= buf.len()),
+        2 => {
+            let (len_u64, p2) = pb_read_varint(buf, pos)?;
+            let len = usize::try_from(len_u64).ok()?;
+            p2.checked_add(len).filter(|&e| e <= buf.len())
+        }
+        5 => pos.checked_add(4).filter(|&e| e <= buf.len()),
+        _ => None,
+    }
+}
+
+fn extract_onnx_model_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 4 {
+        return Vec::new();
+    }
+    let mut ir_version: u64 = 0;
+    let mut producer = String::new();
+    let mut graph_range: Option<(usize, usize)> = None;
+    let mut opset_ver: u64 = 0;
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        let Some((tag, p1)) = pb_read_varint(bytes, pos) else {
+            break;
+        };
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        match (field_num, wire_type) {
+            (1, 0) => {
+                let Some((v, p2)) = pb_read_varint(bytes, p1) else {
+                    break;
+                };
+                ir_version = v;
+                pos = p2;
+            }
+            (2, 2) => {
+                let Some((slen, p2)) = pb_read_varint(bytes, p1) else {
+                    break;
+                };
+                let sl = slen as usize;
+                if p2.saturating_add(sl) > bytes.len() {
+                    break;
+                }
+                producer = String::from_utf8_lossy(&bytes[p2..p2 + sl]).to_string();
+                pos = p2 + sl;
+            }
+            (7, 2) => {
+                let Some((glen, p2)) = pb_read_varint(bytes, p1) else {
+                    break;
+                };
+                let gl = glen as usize;
+                let gend = p2.saturating_add(gl).min(bytes.len());
+                graph_range = Some((p2, gend));
+                pos = gend;
+            }
+            (8, 2) => {
+                let Some((olen, p2)) = pb_read_varint(bytes, p1) else {
+                    break;
+                };
+                let ol = olen as usize;
+                let oend = p2.saturating_add(ol).min(bytes.len());
+                let mut op_pos = p2;
+                while op_pos < oend {
+                    let Some((otag, op1)) = pb_read_varint(bytes, op_pos) else {
+                        break;
+                    };
+                    if (otag >> 3) == 2 && (otag & 7) == 0 {
+                        if let Some((ov, op2)) = pb_read_varint(bytes, op1) {
+                            opset_ver = ov;
+                            op_pos = op2;
+                            continue;
+                        }
+                    }
+                    let Some(next_op) = pb_skip_field(bytes, otag & 7, op1) else {
+                        break;
+                    };
+                    op_pos = next_op;
+                }
+                pos = oend;
+            }
+            _ => {
+                let Some(next_p) = pb_skip_field(bytes, wire_type, p1) else {
+                    break;
+                };
+                pos = next_p;
+            }
+        }
+    }
+
+    if ir_version == 0 && graph_range.is_none() {
+        return Vec::new();
+    }
+    let prod_label = if producer.is_empty() {
+        "onnx".to_string()
+    } else {
+        producer.clone()
+    };
+    let hdr_end = graph_range.map_or(bytes.len().min(64), |(gs, _)| gs.max(1));
+    let mut out = vec![RawExtractedSpan {
+        format: "onnx_model",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "neural_graph",
+        label: format!("onnx:model:ir{ir_version}:opset{opset_ver}"),
+        summary_text: format!(
+            "ONNX ModelProto (ir_version={ir_version}, opset={opset_ver}, producer='{prod_label}') in {path}"
+        ),
+        byte_start: 0,
+        byte_end: (hdr_end as u64).min(logical_size),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![ir_version as f32, opset_ver as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:onnx_model".to_string(),
+            format!("onnx_ir:{ir_version}"),
+            format!("producer:{prod_label}"),
+        ],
+    }];
+
+    if let Some((gs, ge)) = graph_range {
+        let mut gpos = gs;
+        let mut node_idx = 0usize;
+        let mut init_idx = 0usize;
+        while gpos < ge && out.len() < max_spans {
+            let field_start = gpos;
+            let Some((gtag, gp1)) = pb_read_varint(bytes, gpos) else {
+                break;
+            };
+            let gf = gtag >> 3;
+            let gw = gtag & 7;
+            if gw == 2 && (gf == 1 || gf == 5) {
+                let Some((mlen, gp2)) = pb_read_varint(bytes, gp1) else {
+                    break;
+                };
+                let mend = gp2.saturating_add(mlen as usize).min(ge);
+                if gf == 1 {
+                    // NodeProto: 3=name, 4=op_type
+                    let mut n_name = String::new();
+                    let mut op_type = String::from("Op");
+                    let mut np = gp2;
+                    while np < mend {
+                        let Some((ntag, np1)) = pb_read_varint(bytes, np) else {
+                            break;
+                        };
+                        if (ntag & 7) == 2 && matches!(ntag >> 3, 3 | 4) {
+                            let Some((sl, np2)) = pb_read_varint(bytes, np1) else {
+                                break;
+                            };
+                            let send = np2.saturating_add(sl as usize).min(mend);
+                            let s = String::from_utf8_lossy(&bytes[np2..send]).to_string();
+                            if (ntag >> 3) == 3 {
+                                n_name = s;
+                            } else {
+                                op_type = s;
+                            }
+                            np = send;
+                        } else {
+                            let Some(nx) = pb_skip_field(bytes, ntag & 7, np1) else {
+                                break;
+                            };
+                            np = nx;
+                        }
+                    }
+                    node_idx += 1;
+                    let lbl_name = if n_name.is_empty() {
+                        format!("node_{node_idx}")
+                    } else {
+                        n_name
+                    };
+                    out.push(RawExtractedSpan {
+                        format: "onnx_model",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "neural_op",
+                        label: format!("onnx:node:{op_type}:{lbl_name}"),
+                        summary_text: format!(
+                            "ONNX operator '{op_type}' ({lbl_name}, {} B) in {path}",
+                            mend - field_start
+                        ),
+                        byte_start: field_start as u64,
+                        byte_end: (mend as u64).min(logical_size),
+                        t_start_ms: 0,
+                        t_end_ms: 0,
+                        media_duration_ms: 0,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![node_idx as f32, (mend - field_start) as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec![
+                            "medium:onnx_model".to_string(),
+                            format!("onnx_op:{op_type}"),
+                        ],
+                    });
+                } else {
+                    // TensorProto initializer: 1=dims, 2=data_type, 8=name
+                    let mut t_name = String::new();
+                    let mut dtype = 0u64;
+                    let mut tp = gp2;
+                    while tp < mend {
+                        let Some((ttag, tp1)) = pb_read_varint(bytes, tp) else {
+                            break;
+                        };
+                        match (ttag >> 3, ttag & 7) {
+                            (2, 0) => {
+                                let Some((dt, tp2)) = pb_read_varint(bytes, tp1) else {
+                                    break;
+                                };
+                                dtype = dt;
+                                tp = tp2;
+                            }
+                            (8, 2) => {
+                                let Some((sl, tp2)) = pb_read_varint(bytes, tp1) else {
+                                    break;
+                                };
+                                let send = tp2.saturating_add(sl as usize).min(mend);
+                                t_name = String::from_utf8_lossy(&bytes[tp2..send]).to_string();
+                                tp = send;
+                            }
+                            _ => {
+                                let Some(nx) = pb_skip_field(bytes, ttag & 7, tp1) else {
+                                    break;
+                                };
+                                tp = nx;
+                            }
+                        }
+                    }
+                    init_idx += 1;
+                    let t_lbl = if t_name.is_empty() {
+                        format!("tensor_{init_idx}")
+                    } else {
+                        t_name
+                    };
+                    out.push(RawExtractedSpan {
+                        format: "onnx_model",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "neural_weight",
+                        label: format!("onnx:tensor:{t_lbl}"),
+                        summary_text: format!(
+                            "ONNX initializer tensor '{t_lbl}' (dtype={dtype}, {} B) in {path}",
+                            mend - field_start
+                        ),
+                        byte_start: field_start as u64,
+                        byte_end: (mend as u64).min(logical_size),
+                        t_start_ms: 0,
+                        t_end_ms: 0,
+                        media_duration_ms: 0,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![dtype as f32, (mend - field_start) as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec![
+                            "medium:onnx_model".to_string(),
+                            format!("tensor:{t_lbl}"),
+                        ],
+                    });
+                }
+                gpos = mend;
+            } else {
+                let Some(nx) = pb_skip_field(bytes, gw, gp1) else {
+                    break;
+                };
+                gpos = nx;
+            }
+        }
+    }
+    out
+}
+
+// ── 45. Autodesk / Kaydara Binary FBX 3D Rigging & Animation (`.fbx`) ────────
+
+fn is_fbx_binary_magic(b: &[u8]) -> bool {
+    b.len() >= 27 && &b[0..21] == b"Kaydara FBX Binary  \x00"
+}
+
+fn extract_fbx_binary_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if !is_fbx_binary_magic(bytes) {
+        return Vec::new();
+    }
+    let version = u32::from_le_bytes([bytes[23], bytes[24], bytes[25], bytes[26]]);
+    let is_64 = version >= 7500;
+    let mut out = vec![RawExtractedSpan {
+        format: "fbx_binary",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "3d_rig_animation",
+        label: format!("fbx:header:v{version}"),
+        summary_text: format!("Kaydara Binary FBX v{version} scene header (27 B) in {path}"),
+        byte_start: 0,
+        byte_end: 27,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![version as f32],
+        spatial_xyz: Some([0.0, 0.0, 0.0]),
+        matter_tags: vec![
+            "medium:fbx_binary".to_string(),
+            format!("fbx_version:{version}"),
+        ],
+    }];
+
+    let mut pos = 27usize;
+    let hdr_bytes = if is_64 { 25usize } else { 13usize };
+    while pos.saturating_add(hdr_bytes) <= bytes.len() && out.len() < max_spans {
+        let (end_off, num_props, name_len) = if is_64 {
+            let mut e = [0u8; 8];
+            let mut np = [0u8; 8];
+            e.copy_from_slice(&bytes[pos..pos + 8]);
+            np.copy_from_slice(&bytes[pos + 8..pos + 16]);
+            (u64::from_le_bytes(e), u64::from_le_bytes(np), bytes[pos + 24] as usize)
+        } else {
+            let e = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as u64;
+            let np = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as u64;
+            (e, np, bytes[pos + 12] as usize)
+        };
+        if end_off == 0 && name_len == 0 {
+            break;
+        }
+        let name_start = pos + hdr_bytes;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end > bytes.len() || (end_off as usize) <= pos {
+            break;
+        }
+        let node_name = String::from_utf8_lossy(&bytes[name_start..name_end]).to_string();
+        let clamped_end = end_off.min(logical_size);
+        out.push(RawExtractedSpan {
+            format: "fbx_binary",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "3d_rig_animation",
+            label: format!("fbx:node:{node_name}"),
+            summary_text: format!(
+                "FBX v{version} node '{node_name}' (props={num_props}, {} B) in {path}",
+                clamped_end.saturating_sub(pos as u64)
+            ),
+            byte_start: pos as u64,
+            byte_end: clamped_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![num_props as f32, (clamped_end - pos as u64) as f32],
+            spatial_xyz: Some([0.0, 0.0, 0.0]),
+            matter_tags: vec![
+                "medium:fbx_binary".to_string(),
+                format!("fbx_node:{node_name}"),
+            ],
+        });
+        if (end_off as usize) > bytes.len() {
+            break;
+        }
+        pos = end_off as usize;
+    }
+    out
+}
+
+// ── 46. Blender DNA Scene & BHead Block Indexer (`.blend`) ───────────────────
+
+fn extract_blender_blend_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 12 || !bytes.starts_with(b"BLENDER") {
+        return Vec::new();
+    }
+    let ptr_ch = bytes[7];
+    let end_ch = bytes[8];
+    let is_64 = ptr_ch != b'_';
+    let le = end_ch != b'V';
+    let ver_str = String::from_utf8_lossy(&bytes[9..12]).trim().to_string();
+    let ptr_bits = if is_64 { 64 } else { 32 };
+
+    let mut out = vec![RawExtractedSpan {
+        format: "blender_blend",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "3d_dcc_scene",
+        label: format!("blend:header:v{ver_str}:{ptr_bits}bit"),
+        summary_text: format!(
+            "Blender .blend header (version={ver_str}, {ptr_bits}-bit, little_endian={le}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: 12,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![ptr_bits as f32],
+        spatial_xyz: Some([0.0, 0.0, 0.0]),
+        matter_tags: vec![
+            "medium:blender_blend".to_string(),
+            format!("blend_ver:{ver_str}"),
+        ],
+    }];
+
+    if !matches!(ptr_ch, b'-' | b'_') {
+        return out;
+    }
+    let bhead_len = if is_64 { 24usize } else { 20usize };
+    let mut pos = 12usize;
+    let mut blk_idx = 0usize;
+
+    while pos.saturating_add(bhead_len) <= bytes.len() && out.len() < max_spans {
+        let code_raw = &bytes[pos..pos + 4];
+        let code_trim = String::from_utf8_lossy(code_raw)
+            .trim_end_matches('\0')
+            .trim()
+            .to_string();
+        let data_len = if le {
+            u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize
+        } else {
+            u32::from_be_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize
+        };
+        let nr_off = if is_64 { pos + 20 } else { pos + 16 };
+        let nr = if le {
+            u32::from_le_bytes([
+                bytes[nr_off],
+                bytes[nr_off + 1],
+                bytes[nr_off + 2],
+                bytes[nr_off + 3],
+            ])
+        } else {
+            u32::from_be_bytes([
+                bytes[nr_off],
+                bytes[nr_off + 1],
+                bytes[nr_off + 2],
+                bytes[nr_off + 3],
+            ])
+        };
+        let blk_end = pos.saturating_add(bhead_len).saturating_add(data_len);
+        if code_trim == "ENDB" {
+            out.push(RawExtractedSpan {
+                format: "blender_blend",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "3d_dcc_scene",
+                label: "blend:block:ENDB".to_string(),
+                summary_text: format!("Blender ENDB sentinel block in {path}"),
+                byte_start: pos as u64,
+                byte_end: (blk_end as u64).min(logical_size),
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![0.0],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:blender_blend".to_string()],
+            });
+            break;
+        }
+        if code_trim.is_empty() || blk_end > bytes.len() {
+            break;
+        }
+        if code_trim != "DATA" || out.len() <= 8 {
+            blk_idx += 1;
+            out.push(RawExtractedSpan {
+                format: "blender_blend",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "3d_dcc_scene",
+                label: format!("blend:block:{code_trim}:{blk_idx}"),
+                summary_text: format!(
+                    "Blender BHead '{code_trim}' (structs={nr}, payload={data_len} B) in {path}"
+                ),
+                byte_start: pos as u64,
+                byte_end: (blk_end as u64).min(logical_size),
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![nr as f32, data_len as f32],
+                spatial_xyz: Some([0.0, 0.0, 0.0]),
+                matter_tags: vec![
+                    "medium:blender_blend".to_string(),
+                    format!("blend_code:{code_trim}"),
+                ],
+            });
+        }
+        pos = blk_end;
+    }
+    out
+}
+
+// ── 47. Apache ORC Columnar Lakehouse PostScript & Stripe Indexer (`.orc`) ───
+
+fn extract_apache_orc_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((head, logical_size)) = world_rt.read_effective_range(world, path, 0, 16)? else {
+        return Ok(Vec::new());
+    };
+    if head.len() < 4 || !head.starts_with(b"ORC") || logical_size < 6 {
+        return Ok(Vec::new());
+    }
+    let tail_read = logical_size.min(65_536);
+    let tail_off = logical_size - tail_read;
+    let Some((tail, _)) = world_rt.read_effective_range(world, path, tail_off, tail_read as usize)?
+    else {
+        return Ok(Vec::new());
+    };
+    if tail.len() < 2 {
+        return Ok(Vec::new());
+    }
+    let ps_len = *tail.last().unwrap_or(&0) as usize;
+    if ps_len == 0 || ps_len + 1 > tail.len() {
+        return Ok(Vec::new());
+    }
+    let ps_slice_start = tail.len() - 1 - ps_len;
+    let ps_slice = &tail[ps_slice_start..tail.len() - 1];
+    let ps_file_start = logical_size - 1 - (ps_len as u64);
+
+    // Parse ORC PostScript Protobuf: 1=footerLength (varint), 2=compression (varint)
+    let mut footer_len: u64 = 0;
+    let mut comp_kind: u64 = 0;
+    let mut p = 0usize;
+    while p < ps_slice.len() {
+        let Some((tag, p1)) = pb_read_varint(ps_slice, p) else {
+            break;
+        };
+        match (tag >> 3, tag & 7) {
+            (1, 0) => {
+                let Some((fl, p2)) = pb_read_varint(ps_slice, p1) else {
+                    break;
+                };
+                footer_len = fl;
+                p = p2;
+            }
+            (2, 0) => {
+                let Some((ck, p2)) = pb_read_varint(ps_slice, p1) else {
+                    break;
+                };
+                comp_kind = ck;
+                p = p2;
+            }
+            _ => {
+                let Some(nx) = pb_skip_field(ps_slice, tag & 7, p1) else {
+                    break;
+                };
+                p = nx;
+            }
+        }
+    }
+    let comp_name = match comp_kind {
+        0 => "NONE",
+        1 => "ZLIB",
+        2 => "SNAPPY",
+        3 => "LZO",
+        4 => "LZ4",
+        5 => "ZSTD",
+        _ => "CUSTOM",
+    };
+    let footer_start = ps_file_start.saturating_sub(footer_len).max(3);
+    let mut out = Vec::new();
+    if footer_start > 3 {
+        out.push(RawExtractedSpan {
+            format: "apache_orc",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "columnar_lakehouse",
+            label: "orc:stripes_body".to_string(),
+            summary_text: format!(
+                "Apache ORC columnar stripe body (compression={comp_name}, {} B) in {path}",
+                footer_start - 3
+            ),
+            byte_start: 3,
+            byte_end: footer_start,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(footer_start - 3) as f32, comp_kind as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:apache_orc".to_string(),
+                format!("orc_codec:{comp_name}"),
+            ],
+        });
+    }
+    // If uncompressed Footer fits in `tail`, also parse `StripeInformation` (field 3) & `numberOfRows` (field 6)
+    if comp_kind == 0
+        && footer_len > 0
+        && (footer_len as usize) <= ps_slice_start
+        && out.len() < max_spans
+    {
+        let f_slice = &tail[ps_slice_start - (footer_len as usize)..ps_slice_start];
+        let mut num_rows: u64 = 0;
+        let mut fp = 0usize;
+        let mut stripe_idx = 0usize;
+        while fp < f_slice.len() && out.len() + 1 < max_spans {
+            let Some((ftag, fp1)) = pb_read_varint(f_slice, fp) else {
+                break;
+            };
+            match (ftag >> 3, ftag & 7) {
+                (3, 2) => {
+                    let Some((slen, fp2)) = pb_read_varint(f_slice, fp1) else {
+                        break;
+                    };
+                    let send = fp2.saturating_add(slen as usize).min(f_slice.len());
+                    let (mut s_off, mut i_len, mut d_len, mut sf_len, mut s_rows) =
+                        (0u64, 0u64, 0u64, 0u64, 0u64);
+                    let mut sp = fp2;
+                    while sp < send {
+                        let Some((stag, sp1)) = pb_read_varint(f_slice, sp) else {
+                            break;
+                        };
+                        if (stag & 7) == 0 {
+                            let Some((sv, sp2)) = pb_read_varint(f_slice, sp1) else {
+                                break;
+                            };
+                            match stag >> 3 {
+                                1 => s_off = sv,
+                                2 => i_len = sv,
+                                3 => d_len = sv,
+                                4 => sf_len = sv,
+                                5 => s_rows = sv,
+                                _ => {}
+                            }
+                            sp = sp2;
+                        } else {
+                            let Some(nx) = pb_skip_field(f_slice, stag & 7, sp1) else {
+                                break;
+                            };
+                            sp = nx;
+                        }
+                    }
+                    let s_total = i_len.saturating_add(d_len).saturating_add(sf_len);
+                    if s_off >= 3 && s_total > 0 {
+                        stripe_idx += 1;
+                        out.push(RawExtractedSpan {
+                            format: "apache_orc",
+                            modality: MorphicModality::PhysicalSensor,
+                            modality_label: "columnar_lakehouse",
+                            label: format!("orc:stripe:{stripe_idx}"),
+                            summary_text: format!(
+                                "Apache ORC stripe #{stripe_idx} (rows={s_rows}, {s_total} B) in {path}"
+                            ),
+                            byte_start: s_off.min(logical_size),
+                            byte_end: s_off.saturating_add(s_total).min(logical_size),
+                            t_start_ms: 0,
+                            t_end_ms: 0,
+                            media_duration_ms: 0,
+                            spectral: Vec::new(),
+                            visual: Vec::new(),
+                            sensor: vec![s_rows as f32, s_total as f32],
+                            spatial_xyz: None,
+                            matter_tags: vec!["medium:apache_orc".to_string()],
+                        });
+                    }
+                    fp = send;
+                }
+                (6, 0) => {
+                    let Some((nr, fp2)) = pb_read_varint(f_slice, fp1) else {
+                        break;
+                    };
+                    num_rows = nr;
+                    fp = fp2;
+                }
+                _ => {
+                    let Some(nx) = pb_skip_field(f_slice, ftag & 7, fp1) else {
+                        break;
+                    };
+                    fp = nx;
+                }
+            }
+        }
+        let _ = num_rows;
+    }
+    out.push(RawExtractedSpan {
+        format: "apache_orc",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "columnar_lakehouse",
+        label: format!("orc:footer_postscript:{comp_name}"),
+        summary_text: format!(
+            "Apache ORC Footer ({footer_len} B) + PostScript ({ps_len} B, codec={comp_name}) in {path}"
+        ),
+        byte_start: footer_start,
+        byte_end: logical_size,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![footer_len as f32, ps_len as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:apache_orc".to_string(),
+            format!("orc_codec:{comp_name}"),
+        ],
+    });
+    Ok(out)
+}
+
+// ── 48. RFC 8878 Zstandard Frames & Seekable Frame Table (`.zst`, `.zstd`) ───
+
+fn is_zstd_magic(b: &[u8]) -> bool {
+    if b.len() < 4 {
+        return false;
+    }
+    let m = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    m == 0xFD2F_B528 || (0x184D_2A50..=0x184D_2A5F).contains(&m)
+}
+
+fn extract_zstd_seekable_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((head, logical_size)) = world_rt.read_effective_range(world, path, 0, 65_536)? else {
+        return Ok(Vec::new());
+    };
+    if !is_zstd_magic(&head) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+
+    // Check tail for Zstd Seekable Format footer (`0x8F92EAB1` at `logical_size - 4`)
+    if logical_size >= 17 {
+        let tail_len = logical_size.min(65_536);
+        let tail_off = logical_size - tail_len;
+        if let Some((tail, _)) =
+            world_rt.read_effective_range(world, path, tail_off, tail_len as usize)?
+            && tail.len() >= 9
+        {
+            let tl = tail.len();
+            let seek_magic =
+                u32::from_le_bytes([tail[tl - 4], tail[tl - 3], tail[tl - 2], tail[tl - 1]]);
+            if seek_magic == 0x8F92_EAB1 {
+                let sfd = tail[tl - 5];
+                let has_checksum = (sfd & 0x80) != 0;
+                let entry_size = if has_checksum { 12usize } else { 8usize };
+                let num_frames =
+                    u32::from_le_bytes([tail[tl - 9], tail[tl - 8], tail[tl - 7], tail[tl - 6]])
+                        as usize;
+                let table_bytes = num_frames.saturating_mul(entry_size);
+                if table_bytes + 9 <= tl {
+                    let entries_start = tl - 9 - table_bytes;
+                    let mut comp_cursor: u64 = 0;
+                    for fi in 0..num_frames.min(max_spans.saturating_sub(1)) {
+                        let eo = entries_start + fi * entry_size;
+                        let c_size = u32::from_le_bytes([
+                            tail[eo],
+                            tail[eo + 1],
+                            tail[eo + 2],
+                            tail[eo + 3],
+                        ]) as u64;
+                        let d_size = u32::from_le_bytes([
+                            tail[eo + 4],
+                            tail[eo + 5],
+                            tail[eo + 6],
+                            tail[eo + 7],
+                        ]) as u64;
+                        let frame_end = comp_cursor.saturating_add(c_size).min(logical_size);
+                        out.push(RawExtractedSpan {
+                            format: "zstd_seekable",
+                            modality: MorphicModality::PhysicalSensor,
+                            modality_label: "compressed_frame",
+                            label: format!("zstd:frame:{fi}"),
+                            summary_text: format!(
+                                "Zstandard seekable frame #{fi} (compressed={c_size} B, decompressed={d_size} B) in {path}"
+                            ),
+                            byte_start: comp_cursor,
+                            byte_end: frame_end,
+                            t_start_ms: 0,
+                            t_end_ms: 0,
+                            media_duration_ms: 0,
+                            spectral: Vec::new(),
+                            visual: Vec::new(),
+                            sensor: vec![c_size as f32, d_size as f32],
+                            spatial_xyz: None,
+                            matter_tags: vec!["medium:zstd_seekable".to_string()],
+                        });
+                        comp_cursor = frame_end;
+                    }
+                    let seek_frame_start =
+                        (tail_off + entries_start as u64).saturating_sub(8);
+                    out.push(RawExtractedSpan {
+                        format: "zstd_seekable",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "compressed_frame",
+                        label: format!("zstd:seek_table:{num_frames}frames"),
+                        summary_text: format!(
+                            "Zstandard skippable seek-table index (frames={num_frames}, checksum={has_checksum}) in {path}"
+                        ),
+                        byte_start: seek_frame_start,
+                        byte_end: logical_size,
+                        t_start_ms: 0,
+                        t_end_ms: 0,
+                        media_duration_ms: 0,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![num_frames as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec!["medium:zstd_seekable".to_string()],
+                    });
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
+    // Standard RFC 8878 Zstd frame header inspection at byte 0
+    let m0 = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+    if m0 == 0xFD2F_B528 && head.len() >= 5 {
+        let fhd = head[4];
+        let fcs_flag = fhd >> 6;
+        let single_seg = ((fhd >> 5) & 1) != 0;
+        let has_crc = ((fhd >> 2) & 1) != 0;
+        let did_flag = fhd & 3;
+        let win_bytes = if single_seg { 0usize } else { 1usize };
+        let did_bytes = match did_flag {
+            0 => 0usize,
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        };
+        let fcs_bytes = match fcs_flag {
+            0 => usize::from(single_seg),
+            1 => 2,
+            2 => 4,
+            _ => 8,
+        };
+        let fcs_off = 5 + win_bytes + did_bytes;
+        let mut content_size: u64 = 0;
+        if fcs_bytes > 0 && fcs_off + fcs_bytes <= head.len() {
+            content_size = match fcs_bytes {
+                1 => u64::from(head[fcs_off]),
+                2 => u64::from(u16::from_le_bytes([head[fcs_off], head[fcs_off + 1]])) + 256,
+                4 => u64::from(u32::from_le_bytes([
+                    head[fcs_off],
+                    head[fcs_off + 1],
+                    head[fcs_off + 2],
+                    head[fcs_off + 3],
+                ])),
+                8 => {
+                    let mut a = [0u8; 8];
+                    a.copy_from_slice(&head[fcs_off..fcs_off + 8]);
+                    u64::from_le_bytes(a)
+                }
+                _ => 0,
+            };
+        }
+        out.push(RawExtractedSpan {
+            format: "zstd_seekable",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "compressed_frame",
+            label: "zstd:rfc8878_frame0".to_string(),
+            summary_text: format!(
+                "RFC 8878 Zstandard frame (compressed={logical_size} B, content_size={content_size} B, checksum={has_crc}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32, content_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:zstd_seekable".to_string(),
+                format!("zstd_crc:{has_crc}"),
+            ],
+        });
+    } else {
+        out.push(RawExtractedSpan {
+            format: "zstd_seekable",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "compressed_frame",
+            label: "zstd:skippable_frame".to_string(),
+            summary_text: format!("Zstandard skippable frame ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:zstd_seekable".to_string()],
+        });
+    }
+    Ok(out)
+}
+
+// ── 49. Ogg Opus / Vorbis Audio Bitstream Pages (`.ogg`, `.opus`, `.oga`) ────
+
+fn extract_ogg_opus_vorbis_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    window_ms: u64,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 27 || !bytes.starts_with(b"OggS") {
+        return Vec::new();
+    }
+    let mut codec = "ogg_bitstream";
+    let mut sample_rate: u32 = 48_000;
+    let mut channels: u8 = 2;
+    let mut pages: Vec<(usize, usize, u64, u32)> = Vec::new();
+    let mut pos = 0usize;
+
+    while pos + 27 <= bytes.len() {
+        if &bytes[pos..pos + 4] != b"OggS" {
+            break;
+        }
+        let mut gp_arr = [0u8; 8];
+        gp_arr.copy_from_slice(&bytes[pos + 6..pos + 14]);
+        let granule_pos = u64::from_le_bytes(gp_arr);
+        let serial = u32::from_le_bytes([
+            bytes[pos + 14],
+            bytes[pos + 15],
+            bytes[pos + 16],
+            bytes[pos + 17],
+        ]);
+        let n_segs = bytes[pos + 26] as usize;
+        let seg_tbl_end = pos + 27 + n_segs;
+        if seg_tbl_end > bytes.len() {
+            break;
+        }
+        let body_len: usize = bytes[pos + 27..seg_tbl_end]
+            .iter()
+            .map(|&b| b as usize)
+            .sum();
+        let page_end = seg_tbl_end.saturating_add(body_len);
+        if page_end > bytes.len() {
+            break;
+        }
+        let body = &bytes[seg_tbl_end..page_end];
+        if pages.is_empty() {
+            if body.len() >= 16 && body.starts_with(b"OpusHead") {
+                codec = "opus";
+                channels = body[9].max(1);
+                sample_rate = 48_000;
+            } else if body.len() >= 16 && body.starts_with(b"\x01vorbis") {
+                codec = "vorbis";
+                channels = body[11].max(1);
+                let sr = u32::from_le_bytes([body[12], body[13], body[14], body[15]]);
+                if sr > 0 {
+                    sample_rate = sr;
+                }
+            }
+        }
+        pages.push((pos, page_end, granule_pos, serial));
+        pos = page_end;
+    }
+
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let max_granule = pages
+        .iter()
+        .filter_map(|&(_, _, gp, _)| (gp != u64::MAX).then_some(gp))
+        .max()
+        .unwrap_or(0);
+    let total_dur_ms = (max_granule.saturating_mul(1_000)) / u64::from(sample_rate.max(1));
+
+    let mut out = vec![RawExtractedSpan {
+        format: "ogg_opus_vorbis",
+        modality: MorphicModality::Audio,
+        modality_label: "audio",
+        label: format!("ogg:bos:{codec}:{sample_rate}hz:{channels}ch"),
+        summary_text: format!(
+            "Ogg {codec} BOS header (rate={sample_rate} Hz, channels={channels}, pages={}) in {path}",
+            pages.len()
+        ),
+        byte_start: 0,
+        byte_end: (pages[0].1 as u64).min(logical_size),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: total_dur_ms,
+        spectral: vec![sample_rate as f32, f32::from(channels)],
+        visual: Vec::new(),
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:ogg_opus_vorbis".to_string(),
+            format!("audio_codec:{codec}"),
+        ],
+    }];
+
+    // Coalesce audio packet pages into `>= window_ms` seekable temporal spans
+    let mut win_byte_start: Option<usize> = None;
+    let mut win_t_start_ms: u64 = 0;
+    let mut last_t_ms: u64 = 0;
+    let mut win_idx = 0usize;
+
+    for &(p_start, p_end, gp, _) in pages.iter().skip(1) {
+        if out.len() >= max_spans {
+            break;
+        }
+        if win_byte_start.is_none() {
+            win_byte_start = Some(p_start);
+            win_t_start_ms = last_t_ms;
+        }
+        if gp != u64::MAX && gp > 0 {
+            let cur_ms = (gp.saturating_mul(1_000)) / u64::from(sample_rate.max(1));
+            last_t_ms = cur_ms.max(last_t_ms);
+            if last_t_ms.saturating_sub(win_t_start_ms) >= window_ms {
+                if let Some(ws) = win_byte_start.take() {
+                    win_idx += 1;
+                    out.push(RawExtractedSpan {
+                        format: "ogg_opus_vorbis",
+                        modality: MorphicModality::Audio,
+                        modality_label: "audio",
+                        label: format!("ogg:{codec}:win_{win_idx}:{win_t_start_ms}_{last_t_ms}ms"),
+                        summary_text: format!(
+                            "Ogg {codec} audio window #{win_idx} ({win_t_start_ms}..{last_t_ms} ms, {} B) in {path}",
+                            p_end - ws
+                        ),
+                        byte_start: ws as u64,
+                        byte_end: (p_end as u64).min(logical_size),
+                        t_start_ms: win_t_start_ms,
+                        t_end_ms: last_t_ms.max(win_t_start_ms + 1),
+                        media_duration_ms: total_dur_ms.max(last_t_ms),
+                        spectral: vec![sample_rate as f32, f32::from(channels)],
+                        visual: Vec::new(),
+                        sensor: Vec::new(),
+                        spatial_xyz: None,
+                        matter_tags: vec![
+                            "medium:ogg_opus_vorbis".to_string(),
+                            format!("audio_codec:{codec}"),
+                        ],
+                    });
+                }
+            }
+        }
+    }
+    if let Some(ws) = win_byte_start
+        && out.len() < max_spans
+    {
+        let last_end = pages.last().map_or(bytes.len(), |p| p.1);
+        let t_end = last_t_ms.max(win_t_start_ms + 1);
+        win_idx += 1;
+        out.push(RawExtractedSpan {
+            format: "ogg_opus_vorbis",
+            modality: MorphicModality::Audio,
+            modality_label: "audio",
+            label: format!("ogg:{codec}:win_{win_idx}:{win_t_start_ms}_{t_end}ms"),
+            summary_text: format!(
+                "Ogg {codec} audio window #{win_idx} ({win_t_start_ms}..{t_end} ms, {} B) in {path}",
+                last_end - ws
+            ),
+            byte_start: ws as u64,
+            byte_end: (last_end as u64).min(logical_size),
+            t_start_ms: win_t_start_ms,
+            t_end_ms: t_end,
+            media_duration_ms: total_dur_ms.max(t_end),
+            spectral: vec![sample_rate as f32, f32::from(channels)],
+            visual: Vec::new(),
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:ogg_opus_vorbis".to_string(),
+                format!("audio_codec:{codec}"),
+            ],
+        });
+    }
+    out
+}
+
+// ── 50. RIFF WebP Lossy / Lossless / Animated Raster (`.webp`) ───────────────
+
+fn is_webp_riff_magic(b: &[u8]) -> bool {
+    b.len() >= 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP"
+}
+
+fn extract_webp_riff_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if !is_webp_riff_magic(bytes) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 12usize;
+    let mut canvas_w: u32 = 0;
+    let mut canvas_h: u32 = 0;
+
+    while pos + 8 <= bytes.len() && out.len() < max_spans {
+        let fourcc = &bytes[pos..pos + 4];
+        let tag = String::from_utf8_lossy(fourcc).trim().to_string();
+        let ch_len = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(ch_len).min(bytes.len());
+        let payload = &bytes[payload_start..payload_end];
+
+        if fourcc == b"VP8X" && payload.len() >= 10 {
+            canvas_w = (u32::from(payload[4])
+                | (u32::from(payload[5]) << 8)
+                | (u32::from(payload[6]) << 16))
+                + 1;
+            canvas_h = (u32::from(payload[7])
+                | (u32::from(payload[8]) << 8)
+                | (u32::from(payload[9]) << 16))
+                + 1;
+        } else if fourcc == b"VP8 "
+            && payload.len() >= 10
+            && payload[3] == 0x9D
+            && payload[4] == 0x01
+            && payload[5] == 0x2A
+        {
+            canvas_w = u32::from(u16::from_le_bytes([payload[6], payload[7]]) & 0x3FFF);
+            canvas_h = u32::from(u16::from_le_bytes([payload[8], payload[9]]) & 0x3FFF);
+        } else if fourcc == b"VP8L" && payload.len() >= 5 && payload[0] == 0x2F {
+            let bits = u32::from_le_bytes([payload[1], payload[2], payload[3], payload[4]]);
+            canvas_w = (bits & 0x3FFF) + 1;
+            canvas_h = ((bits >> 14) & 0x3FFF) + 1;
+        }
+
+        out.push(RawExtractedSpan {
+            format: "webp_riff",
+            modality: MorphicModality::Image,
+            modality_label: "image",
+            label: format!("webp:{tag}"),
+            summary_text: format!(
+                "WebP '{tag}' chunk ({canvas_w}x{canvas_h}, {ch_len} B) in {path}"
+            ),
+            byte_start: pos as u64,
+            byte_end: (payload_end as u64).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![canvas_w as f32, canvas_h as f32, ch_len as f32],
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:webp_riff".to_string(),
+                format!("webp_chunk:{tag}"),
+                format!("dims:{canvas_w}x{canvas_h}"),
+            ],
+        });
+
+        let padded = ch_len + (ch_len & 1);
+        let next_pos = payload_start.saturating_add(padded);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    out
+}
+
+// ── 51. JVM Classfile (`0xCAFEBABE`) & Android Dalvik (`.dex`) Bytecode ──────
+
+fn is_jvm_or_dex_magic(b: &[u8]) -> bool {
+    if b.len() >= 8 && &b[0..4] == b"dex\n" && b[7] == 0 {
+        return true;
+    }
+    if b.len() >= 10 && b[0..4] == [0xCA, 0xFE, 0xBA, 0xBE] && !is_macho_magic(b) {
+        let major = u16::from_be_bytes([b[6], b[7]]);
+        return major >= 45;
+    }
+    false
+}
+
+fn extract_jvm_dex_bytecode_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    // Branch A: Android Dalvik Executable (`.dex`, 112-byte header)
+    if bytes.len() >= 112 && &bytes[0..4] == b"dex\n" && bytes[7] == 0 {
+        let ver = String::from_utf8_lossy(&bytes[4..7]).to_string();
+        let rd32 = |o: usize| -> u32 {
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        };
+        let str_cnt = rd32(56);
+        let str_off = u64::from(rd32(60));
+        let method_cnt = rd32(88);
+        let method_off = u64::from(rd32(92));
+        let class_cnt = rd32(96);
+        let class_off = u64::from(rd32(100));
+        let data_size = u64::from(rd32(104));
+        let data_off = u64::from(rd32(108));
+
+        let mut out = vec![RawExtractedSpan {
+            format: "jvm_dex_bytecode",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "bytecode_module",
+            label: format!("dex:header:v{ver}:{class_cnt}classes:{method_cnt}methods"),
+            summary_text: format!(
+                "Android Dalvik DEX v{ver} header (classes={class_cnt}, methods={method_cnt}, strings={str_cnt}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: 112.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![class_cnt as f32, method_cnt as f32, str_cnt as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:jvm_dex_bytecode".to_string(),
+                format!("dex_ver:{ver}"),
+            ],
+        }];
+
+        let sections = [
+            ("string_ids", str_off, u64::from(str_cnt) * 4),
+            ("method_ids", method_off, u64::from(method_cnt) * 8),
+            ("class_defs", class_off, u64::from(class_cnt) * 32),
+            ("bytecode_data", data_off, data_size),
+        ];
+        for (name, off, blen) in sections {
+            if out.len() >= max_spans {
+                break;
+            }
+            if off >= 112 && blen > 0 && off < logical_size {
+                out.push(RawExtractedSpan {
+                    format: "jvm_dex_bytecode",
+                    modality: MorphicModality::PhysicalSensor,
+                    modality_label: "bytecode_module",
+                    label: format!("dex:{name}"),
+                    summary_text: format!("Android DEX section '{name}' ({blen} B) in {path}"),
+                    byte_start: off,
+                    byte_end: off.saturating_add(blen).min(logical_size),
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: Vec::new(),
+                    sensor: vec![blen as f32],
+                    spatial_xyz: None,
+                    matter_tags: vec![
+                        "medium:jvm_dex_bytecode".to_string(),
+                        format!("dex_sec:{name}"),
+                    ],
+                });
+            }
+        }
+        return out;
+    }
+
+    // Branch B: JVM Classfile (`0xCAFEBABE`, `major_version >= 45`)
+    if bytes.len() < 10 || bytes[0..4] != [0xCA, 0xFE, 0xBA, 0xBE] || is_macho_magic(bytes) {
+        return Vec::new();
+    }
+    let minor = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let major = u16::from_be_bytes([bytes[6], bytes[7]]);
+    if major < 45 {
+        return Vec::new();
+    }
+    let cp_count = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
+    let java_ver = major.saturating_sub(44);
+
+    // Walk `cp_info[1..cp_count]` to find exact end of JVM constant pool
+    let mut pos = 10usize;
+    let mut idx = 1usize;
+    let mut cp_valid = true;
+    while idx < cp_count {
+        let Some(&tag) = bytes.get(pos) else {
+            cp_valid = false;
+            break;
+        };
+        pos += 1;
+        let step = match tag {
+            1 => {
+                if pos + 2 > bytes.len() {
+                    cp_valid = false;
+                    break;
+                }
+                let ulen = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+                2 + ulen
+            }
+            3 | 4 | 9 | 10 | 11 | 12 | 17 | 18 => 4,
+            5 | 6 => {
+                idx += 1; // Long / Double occupy two constant-pool slots per JVMS §4.4.5
+                8
+            }
+            7 | 8 | 16 | 19 | 20 => 2,
+            15 => 3,
+            _ => {
+                cp_valid = false;
+                break;
+            }
+        };
+        if pos.saturating_add(step) > bytes.len() {
+            cp_valid = false;
+            break;
+        }
+        pos += step;
+        idx += 1;
+    }
+
+    let cp_end = if cp_valid {
+        (pos as u64).min(logical_size)
+    } else {
+        logical_size
+    };
+    let mut out = vec![RawExtractedSpan {
+        format: "jvm_dex_bytecode",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "bytecode_module",
+        label: format!("jvm:constant_pool:java{java_ver}"),
+        summary_text: format!(
+            "JVM Classfile v{major}.{minor} (Java {java_ver}, cp_entries={cp_count}) constant pool in {path}"
+        ),
+        byte_start: 0,
+        byte_end: cp_end.max(10.min(logical_size)),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![major as f32, cp_count as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:jvm_dex_bytecode".to_string(),
+            format!("jvm_major:{major}"),
+        ],
+    }];
+
+    if cp_valid && pos + 8 <= bytes.len() && out.len() < max_spans {
+        let access_flags = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]);
+        let iface_cnt = u16::from_be_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize;
+        let fields_pos = pos + 8 + iface_cnt * 2;
+        let fields_cnt = if fields_pos + 2 <= bytes.len() {
+            u16::from_be_bytes([bytes[fields_pos], bytes[fields_pos + 1]])
+        } else {
+            0
+        };
+        out.push(RawExtractedSpan {
+            format: "jvm_dex_bytecode",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "bytecode_module",
+            label: "jvm:class_members_bytecode".to_string(),
+            summary_text: format!(
+                "JVM Classfile body (access=0x{access_flags:04x}, interfaces={iface_cnt}, fields={fields_cnt}) in {path}"
+            ),
+            byte_start: pos as u64,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![f32::from(fields_cnt), f32::from(iface_cnt as u16)],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:jvm_dex_bytecode".to_string()],
+        });
     }
     out
 }

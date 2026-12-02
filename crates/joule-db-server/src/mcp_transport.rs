@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 43 formats (.mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 51 formats (.onnx, .fbx, .blend, .orc, .zst/.zstd, .ogg/.opus/.oga, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1740,6 +1740,75 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
                 "min_quality": { "type": "number", "description": "Target minimum quality threshold in [0.0, 1.0] (default 0.85)" },
                 "max_joules": { "type": "number", "description": "Optional per-invocation Joule ceiling" },
                 "max_cost_usd": { "type": "number", "description": "Optional per-invocation USD cost ceiling" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.join_sync_tables",
+        "Automatically diff live SQL base tables (INSERT / in-place UPDATE / DELETE) into signed Z-set deltas and advance a VLDB 2023 DBSP bilinear join + GROUP BY incremental view with verified 0.0 drift",
+        serde_json::json!({
+            "type": "object",
+            "required": [
+                "session",
+                "left_table", "left_id_col", "left_join_col", "left_group_col", "left_measure_col",
+                "right_table", "right_id_col", "right_join_col", "right_group_col", "right_measure_col"
+            ],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful DBSP join IVM session name" },
+                "left_table": { "type": "string", "description": "Left SQL base table name" },
+                "left_id_col": { "type": "string", "description": "Primary/row ID column on left table" },
+                "left_join_col": { "type": "string", "description": "Join key column on left table" },
+                "left_group_col": { "type": "string", "description": "Group key column on left table" },
+                "left_measure_col": { "type": "string", "description": "Numeric measure column on left table" },
+                "right_table": { "type": "string", "description": "Right SQL base table name" },
+                "right_id_col": { "type": "string", "description": "Primary/row ID column on right table" },
+                "right_join_col": { "type": "string", "description": "Join key column on right table" },
+                "right_group_col": { "type": "string", "description": "Group key column on right table" },
+                "right_measure_col": { "type": "string", "description": "Numeric measure column on right table" },
+                "measure_op": { "type": "string", "description": "Measure combination mode: product (default), sum, left_only, right_only" },
+                "use_right_group_key": { "type": "boolean", "description": "Group by right relation's group_key (default true)" },
+                "verify_exact": { "type": "boolean", "description": "Verify 0.0 drift vs full recomputation (default true)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.roaring_upsert",
+        "Build or update a named SPE 2018 3-container hybrid RoaringBitmap32 (Array <= 4096, 65536-bit Bitmap, and RLE Runs) from integer IDs, [start,end] ranges, or range spec strings",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "Bitmap index name" },
+                "ids": { "type": "array", "description": "Array of u32 row/entity IDs", "items": { "type": "integer" } },
+                "ranges": { "type": "array", "description": "Inclusive [start, end] u32 ranges", "items": { "type": "array" } },
+                "spec": { "type": "string", "description": "Compact range/id spec such as '1..50000, 90000'" },
+                "replace": { "type": "boolean", "description": "Replace existing bitmap if true (default false)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.roaring_intersect",
+        "Execute multi-bitmap AND / OR / AND NOT set algebra, POPCNT cardinality, and Jaccard similarity over named 3-container RoaringBitmap32 indexes",
+        serde_json::json!({
+            "type": "object",
+            "required": ["bitmaps"],
+            "properties": {
+                "bitmaps": { "type": "array", "description": "Named positive RoaringBitmap32 operands", "items": { "type": "string" } },
+                "exclude_bitmaps": { "type": "array", "description": "Optional named bitmaps to subtract via AND NOT", "items": { "type": "string" } },
+                "op": { "type": "string", "description": "Set operation: 'and' (default) or 'or'" },
+                "sample_limit": { "type": "integer", "description": "Max matching u32 IDs returned in sample_ids (default 32)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_dcc_ml_spans",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for 3D DCC, ML inference, lakehouse, audio, raster, and bytecode formats (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex) across all 51 supported Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" }
             }
         }),
     ));

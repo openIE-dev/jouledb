@@ -1,7 +1,7 @@
 [book]
-title = "JouleDB v0.37.0 (Pre-1.0 Research Preview)"
+title = "JouleDB v0.38.0 (Pre-1.0 Research Preview)"
 authors = ["David Charlot <david@openie.dev>"]
-description = "JouleDB v0.37.0 — Energy-Metered Multi-Model Database, 43-Format Universal Binary CAS (.mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .npy, .fits, .nii, .dcm, .gds, .jpg, .tar, .parquet, .arrow, .usdz, .flac, .tiff, .wasm, .elf, .gguf, .stl, .step, .mp4, .pdf, .sqlite) + FlatDirIndex + 5-Sort WorldCommit WASI Sandboxes, 512-Lane RegExprVM + Bilinear DBSP Join IVM + Abacus Bandit + Fused ACORN-RaBitQ (1/2/4/8-bit) + Incremental GRAPH_PPR_DELTA + Sub-2.0x TPC-H Analytics + Free Join COLT + Palimpzest SEM_PLAN + LOTUS SEM_CASCADE, Flat-Combining OLTP, Bit-Sliced Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 120-Tool MCP Studio, and Honest Empirical Benchmarks."
+description = "JouleDB v0.38.0 — Energy-Metered Multi-Model Database, 51-Format Universal Binary CAS (.onnx, .fbx, .blend, .orc, .zst, .ogg, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .npy, .fits, .nii, .dcm, .gds, .jpg, .tar, .parquet, .arrow, .usdz, .flac, .tiff, .wasm, .elf, .gguf, .stl, .step, .mp4, .pdf, .sqlite) + FlatDirIndex + 5-Sort WorldCommit WASI Sandboxes, RoaringBitmap32 + Auto-Synced & Bilinear DBSP Join IVM + 512-Lane RegExprVM + Abacus Bandit + Fused ACORN-RaBitQ (1/2/4/8-bit) + Incremental GRAPH_PPR_DELTA + Sub-1.5x TPC-H Analytics + Free Join COLT + Palimpzest SEM_PLAN + LOTUS SEM_CASCADE, Flat-Combining OLTP, Bit-Sliced Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 124-Tool MCP Studio, and Honest Empirical Benchmarks."
 language = "en"
 src = "src"
 

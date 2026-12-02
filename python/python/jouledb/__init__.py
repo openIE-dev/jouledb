@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.37.0"
+__version__ = "0.38.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1547,6 +1547,87 @@ class Connection:
                 "min_quality": float(min_quality),
                 "max_joules": max_joules,
                 "max_cost_usd": max_cost_usd,
+            },
+        )
+
+    # ── v0.38.0: Auto-Synced DBSP Join IVM & Roaring 3-Container Hybrid Bitmaps ──
+
+    def dbsp_join_sync_tables(
+        self,
+        session: str,
+        left_table: str,
+        left_id_col: str,
+        left_join_col: str,
+        left_group_col: str,
+        left_measure_col: str,
+        right_table: str,
+        right_id_col: str,
+        right_join_col: str,
+        right_group_col: str,
+        right_measure_col: str,
+        measure_op: str = "product",
+        use_right_group_key: bool = True,
+        verify_exact: bool = True,
+    ) -> Dict[str, Any]:
+        """Auto-diff two live SQL tables across INSERT/UPDATE/DELETE and maintain exact bilinear DBSP Z-set join IVM."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/join-delta/sync-tables",
+            {
+                "session": session,
+                "left_table": left_table,
+                "left_id_col": left_id_col,
+                "left_join_col": left_join_col,
+                "left_group_col": left_group_col,
+                "left_measure_col": left_measure_col,
+                "right_table": right_table,
+                "right_id_col": right_id_col,
+                "right_join_col": right_join_col,
+                "right_group_col": right_group_col,
+                "right_measure_col": right_measure_col,
+                "measure_op": measure_op,
+                "use_right_group_key": bool(use_right_group_key),
+                "verify_exact": bool(verify_exact),
+            },
+        )
+
+    def roaring_upsert(
+        self,
+        name: str,
+        ids: Optional[List[int]] = None,
+        ranges: Optional[List[List[int]]] = None,
+        spec: Optional[str] = None,
+        replace: bool = False,
+    ) -> Dict[str, Any]:
+        """Upsert a 3-container RoaringBitmap32 (Array / Bitmap / Runs RLE) and run-optimize."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/roaring/upsert",
+            {
+                "name": name,
+                "ids": [int(x) for x in (ids or [])],
+                "ranges": [[int(lo), int(hi)] for lo, hi in (ranges or [])],
+                "spec": spec,
+                "replace": bool(replace),
+            },
+        )
+
+    def roaring_intersect(
+        self,
+        bitmaps: List[str],
+        exclude_bitmaps: Optional[List[str]] = None,
+        op: str = "and",
+        sample_limit: int = 32,
+    ) -> Dict[str, Any]:
+        """Execute SIMD/branchless AND / OR / AND-NOT across named RoaringBitmap32 containers."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/roaring/intersect",
+            {
+                "bitmaps": bitmaps,
+                "exclude_bitmaps": exclude_bitmaps or [],
+                "op": op,
+                "sample_limit": int(sample_limit),
             },
         )
 

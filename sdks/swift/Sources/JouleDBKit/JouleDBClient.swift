@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.37.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.38.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.37.0"
+    public static let version = "0.38.0"
     private let baseURL: URL
     private let token: String?
 
@@ -248,6 +248,42 @@ public actor JouleDBClient {
             "arms": arms,
             "observations": observations,
             "min_quality": minQuality,
+        ])
+    }
+
+    public func dbspJoinSyncTables(session: String, leftTable: String, leftIdCol: String, leftJoinCol: String, leftGroupCol: String, leftMeasureCol: String, rightTable: String, rightIdCol: String, rightJoinCol: String, rightGroupCol: String, rightMeasureCol: String, measureOp: String = "product", verifyExact: Bool = true) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/dbsp/join-delta/sync-tables", body: [
+            "session": session,
+            "left_table": leftTable,
+            "left_id_col": leftIdCol,
+            "left_join_col": leftJoinCol,
+            "left_group_col": leftGroupCol,
+            "left_measure_col": leftMeasureCol,
+            "right_table": rightTable,
+            "right_id_col": rightIdCol,
+            "right_join_col": rightJoinCol,
+            "right_group_col": rightGroupCol,
+            "right_measure_col": rightMeasureCol,
+            "measure_op": measureOp,
+            "verify_exact": verifyExact,
+        ])
+    }
+
+    public func roaringUpsert(name: String, ids: [UInt32] = [], ranges: [[UInt32]] = [], replace: Bool = false) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/roaring/upsert", body: [
+            "name": name,
+            "ids": ids,
+            "ranges": ranges,
+            "replace": replace,
+        ])
+    }
+
+    public func roaringIntersect(bitmaps: [String], excludeBitmaps: [String] = [], op: String = "and", sampleLimit: Int = 32) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/roaring/intersect", body: [
+            "bitmaps": bitmaps,
+            "exclude_bitmaps": excludeBitmaps,
+            "op": op,
+            "sample_limit": sampleLimit,
         ])
     }
 

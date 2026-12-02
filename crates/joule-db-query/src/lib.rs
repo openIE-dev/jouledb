@@ -72,6 +72,7 @@ pub mod planner;
 pub mod prepared;
 pub mod reg_expr_vm;
 pub mod rel_rfm;
+pub mod roaring_hybrid;
 pub mod secdb_napa;
 pub mod semantic_cascade;
 pub mod sql2023_powerhouse;

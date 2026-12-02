@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.37.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.38.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.37.0"
+#define JOULEDB_SDK_VERSION "0.38.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -295,7 +295,7 @@ static inline int jouledb_world_stat_dir_tree_local(
     return jouledb_http_get_local(port, route, out_buf, out_cap);
 }
 
-/* Lists all 43 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
+/* Lists all 51 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
 static inline int jouledb_world_list_binary_formats_local(
     unsigned short port,
     char *out_buf,
@@ -499,6 +499,53 @@ static inline int jouledb_abacus_calibrate_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/semantic/abacus/calibrate", body, out_buf, out_cap);
+}
+
+/* Upserts a 3-container RoaringBitmap32 (Array / Bitmap / Runs RLE) on 127.0.0.1:`port`. */
+static inline int jouledb_roaring_upsert_local(
+    unsigned short port,
+    const char *name,
+    const char *ids_json,
+    const char *ranges_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (!ids_json) ids_json = "[]";
+    if (!ranges_json) ranges_json = "[]";
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"ids\":%s,\"ranges\":%s,\"replace\":false}",
+        name,
+        ids_json,
+        ranges_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/roaring/upsert", body, out_buf, out_cap);
+}
+
+/* Executes SIMD/branchless AND / OR / AND-NOT across named RoaringBitmap32 containers on 127.0.0.1:`port`. */
+static inline int jouledb_roaring_intersect_local(
+    unsigned short port,
+    const char *bitmaps_json,
+    const char *op,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!bitmaps_json) return -1;
+    if (!op) op = "and";
+    char body[1024];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"bitmaps\":%s,\"op\":\"%s\",\"sample_limit\":32}",
+        bitmaps_json,
+        op
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/roaring/intersect", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

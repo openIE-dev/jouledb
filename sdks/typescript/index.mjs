@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.37.0
+ * @openie/jouledb v0.38.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.37.0";
+export const VERSION = "0.38.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -645,6 +645,47 @@ export class JouleDBClient {
       min_quality: options.minQuality ?? options.min_quality ?? 0.85,
       max_joules: options.maxJoules ?? options.max_joules ?? null,
       max_cost_usd: options.maxCostUsd ?? options.max_cost_usd ?? null,
+    });
+  }
+
+  /** Auto-diff two live SQL tables across INSERT/UPDATE/DELETE and maintain exact bilinear DBSP Z-set join IVM. */
+  async dbspJoinSyncTables(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/join-delta/sync-tables", {
+      session,
+      left_table: options.leftTable ?? options.left_table,
+      left_id_col: options.leftIdCol ?? options.left_id_col,
+      left_join_col: options.leftJoinCol ?? options.left_join_col,
+      left_group_col: options.leftGroupCol ?? options.left_group_col,
+      left_measure_col: options.leftMeasureCol ?? options.left_measure_col,
+      right_table: options.rightTable ?? options.right_table,
+      right_id_col: options.rightIdCol ?? options.right_id_col,
+      right_join_col: options.rightJoinCol ?? options.right_join_col,
+      right_group_col: options.rightGroupCol ?? options.right_group_col,
+      right_measure_col: options.rightMeasureCol ?? options.right_measure_col,
+      measure_op: options.measureOp ?? options.measure_op ?? "product",
+      use_right_group_key: options.useRightGroupKey ?? options.use_right_group_key ?? true,
+      verify_exact: options.verifyExact ?? options.verify_exact ?? true,
+    });
+  }
+
+  /** Upsert a 3-container RoaringBitmap32 (Array / Bitmap / Runs RLE) and run-optimize. */
+  async roaringUpsert(name, options = {}) {
+    return this._request("POST", "/api/v1/index/roaring/upsert", {
+      name,
+      ids: options.ids ?? [],
+      ranges: options.ranges ?? [],
+      spec: options.spec ?? null,
+      replace: options.replace ?? false,
+    });
+  }
+
+  /** Execute SIMD/branchless AND / OR / AND-NOT across named RoaringBitmap32 containers. */
+  async roaringIntersect(bitmaps, options = {}) {
+    return this._request("POST", "/api/v1/index/roaring/intersect", {
+      bitmaps,
+      exclude_bitmaps: options.excludeBitmaps ?? options.exclude_bitmaps ?? [],
+      op: options.op ?? "and",
+      sample_limit: options.sampleLimit ?? options.sample_limit ?? 32,
     });
   }
 }

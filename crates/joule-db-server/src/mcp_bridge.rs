@@ -854,6 +854,10 @@ impl DatabaseToolHandler {
             "dbsp.join_delta_init" => self.handle_dbsp_join_delta_init(&request),
             "dbsp.join_delta_apply" => self.handle_dbsp_join_delta_apply(&request),
             "semantic.abacus_calibrate" => self.handle_semantic_abacus_calibrate(&request),
+            "dbsp.join_sync_tables" => self.handle_dbsp_join_sync_tables(&request),
+            "index.roaring_upsert" => self.handle_index_roaring_upsert(&request),
+            "index.roaring_intersect" => self.handle_index_roaring_intersect(&request),
+            "world.inspect_dcc_ml_spans" => self.handle_world_inspect_binary_header(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -3844,6 +3848,228 @@ impl DatabaseToolHandler {
             }),
         )
         .with_energy(0.00008)
+    }
+
+    fn handle_dbsp_join_sync_tables(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let get_str = |k: &str| -> Option<&str> { request.arguments.get(k).and_then(|v| v.as_str()) };
+        let (
+            Some(session_name),
+            Some(l_tbl),
+            Some(l_id),
+            Some(l_jk),
+            Some(l_gk),
+            Some(l_mc),
+            Some(r_tbl),
+            Some(r_id),
+            Some(r_jk),
+            Some(r_gk),
+            Some(r_mc),
+        ) = (
+            get_str("session"),
+            get_str("left_table"),
+            get_str("left_id_col"),
+            get_str("left_join_col"),
+            get_str("left_group_col"),
+            get_str("left_measure_col"),
+            get_str("right_table"),
+            get_str("right_id_col"),
+            get_str("right_join_col"),
+            get_str("right_group_col"),
+            get_str("right_measure_col"),
+        )
+        else {
+            return Self::missing(
+                &request.id,
+                "missing required DBSP table sync fields (`session`, `left_*`, `right_*`)",
+            );
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let next_l = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
+            self.query_executor.as_ref(),
+            l_tbl,
+            l_id,
+            l_jk,
+            l_gk,
+            l_mc,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Self::missing(&request.id, &e.message),
+        };
+        let next_r = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
+            self.query_executor.as_ref(),
+            r_tbl,
+            r_id,
+            r_jk,
+            r_gk,
+            r_mc,
+            None,
+        ) {
+            Ok(v) => v,
+            Err(e) => return Self::missing(&request.id, &e.message),
+        };
+        let mop = get_str("measure_op")
+            .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+            .unwrap_or_default();
+        let use_r = request
+            .arguments
+            .get("use_right_group_key")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let verify = request
+            .arguments
+            .get("verify_exact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+        let sess = wreg
+            .entry(session_name.to_string())
+            .or_insert_with(|| joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r));
+        let sync_receipt = sess.sync_snapshots(&next_l, &next_r, verify);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "sync_receipt": sync_receipt,
+            }),
+        )
+        .with_energy(0.00014)
+    }
+
+    fn handle_index_roaring_upsert(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let ids: Vec<u32> = request
+            .arguments
+            .get("ids")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let ranges: Vec<[u32; 2]> = request
+            .arguments
+            .get("ranges")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let replace = request
+            .arguments
+            .get("replace")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let mut wmap = rt.roaring_bitmaps.write().unwrap_or_else(|p| p.into_inner());
+        if replace {
+            wmap.remove(name);
+        }
+        let bm = wmap.entry(name.to_string()).or_default();
+        bm.insert_slice(&ids);
+        for [lo, hi] in ranges {
+            bm.insert_range_inclusive(lo, hi);
+        }
+        if let Some(sp) = request.arguments.get("spec").and_then(|v| v.as_str()) {
+            bm.insert_spec(sp);
+        }
+        bm.run_optimize();
+        let stats = bm.stats();
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "name": name,
+                "stats": stats,
+            }),
+        )
+        .with_energy(0.00007)
+    }
+
+    fn handle_index_roaring_intersect(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        use joule_db_query::roaring_hybrid::{RoaringBitmap32, RoaringSetOpReceipt};
+        let bitmaps: Vec<String> = request
+            .arguments
+            .get("bitmaps")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if bitmaps.is_empty() {
+            return Self::missing(
+                &request.id,
+                "missing required non-empty string array `bitmaps`",
+            );
+        }
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let exclude: Vec<String> = request
+            .arguments
+            .get("exclude_bitmaps")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let op_mode = request
+            .arguments
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("and")
+            .trim()
+            .to_ascii_lowercase();
+        let sample_limit = request
+            .arguments
+            .get("sample_limit")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(32)
+            .clamp(1, 4096);
+
+        let rmap = rt.roaring_bitmaps.read().unwrap_or_else(|p| p.into_inner());
+        let mut refs: Vec<&RoaringBitmap32> = Vec::with_capacity(bitmaps.len());
+        for nm in &bitmaps {
+            let Some(b) = rmap.get(nm) else {
+                return Self::missing(
+                    &request.id,
+                    &format!("RoaringBitmap32 '{nm}' not found"),
+                );
+            };
+            refs.push(b);
+        }
+        let jaccard_opt = if refs.len() == 2 && exclude.is_empty() {
+            Some(refs[0].jaccard(refs[1]))
+        } else {
+            None
+        };
+        let mut out_bm = if op_mode == "or" || op_mode == "union" {
+            let mut u = refs[0].clone();
+            for &b in &refs[1..] {
+                u = u.bitor(b);
+            }
+            u
+        } else {
+            RoaringBitmap32::intersect_all(&refs)
+        };
+        for ex in &exclude {
+            if let Some(eb) = rmap.get(ex) {
+                out_bm = out_bm.bitand_not(eb);
+            }
+        }
+        out_bm.run_optimize();
+        let stats = out_bm.stats();
+        let sample_ids = out_bm.to_vec_limit(sample_limit);
+        let receipt = RoaringSetOpReceipt {
+            operation: op_mode,
+            result_cardinality: stats.cardinality,
+            pairwise_jaccard_01: jaccard_opt,
+            stats,
+            sample_ids,
+        };
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.00006)
     }
 
     fn handle_world_stat_directory_tree(&self, request: &ToolCallRequest) -> ToolCallResponse {

@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.37.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.38.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.37.0"
+const Version = "0.38.0"
 
-// Client connects to a JouleDB v0.37.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.38.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -512,6 +512,60 @@ func (c *Client) AbacusCalibrate(ctx context.Context, session string, arms, obse
 		"arms":         arms,
 		"observations": observations,
 		"min_quality":  minQuality,
+	}, &out)
+	return out, err
+}
+
+// DbspJoinSyncTables auto-diffs two live SQL tables across INSERT/UPDATE/DELETE and maintains exact bilinear DBSP Z-set join IVM.
+func (c *Client) DbspJoinSyncTables(ctx context.Context, session, leftTable, leftIdCol, leftJoinCol, leftGroupCol, leftMeasureCol, rightTable, rightIdCol, rightJoinCol, rightGroupCol, rightMeasureCol, measureOp string, verifyExact bool) (map[string]any, error) {
+	if measureOp == "" {
+		measureOp = "product"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/join-delta/sync-tables", map[string]any{
+		"session":           session,
+		"left_table":        leftTable,
+		"left_id_col":       leftIdCol,
+		"left_join_col":     leftJoinCol,
+		"left_group_col":    leftGroupCol,
+		"left_measure_col":  leftMeasureCol,
+		"right_table":       rightTable,
+		"right_id_col":      rightIdCol,
+		"right_join_col":    rightJoinCol,
+		"right_group_col":   rightGroupCol,
+		"right_measure_col": rightMeasureCol,
+		"measure_op":        measureOp,
+		"verify_exact":      verifyExact,
+	}, &out)
+	return out, err
+}
+
+// RoaringUpsert upserts a 3-container RoaringBitmap32 (Array / Bitmap / Runs RLE) and run-optimizes it.
+func (c *Client) RoaringUpsert(ctx context.Context, name string, ids []uint32, ranges [][2]uint32, replace bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/roaring/upsert", map[string]any{
+		"name":    name,
+		"ids":     ids,
+		"ranges":  ranges,
+		"replace": replace,
+	}, &out)
+	return out, err
+}
+
+// RoaringIntersect executes SIMD/branchless AND / OR / AND-NOT across named RoaringBitmap32 containers.
+func (c *Client) RoaringIntersect(ctx context.Context, bitmaps, excludeBitmaps []string, op string, sampleLimit int) (map[string]any, error) {
+	if op == "" {
+		op = "and"
+	}
+	if sampleLimit <= 0 {
+		sampleLimit = 32
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/roaring/intersect", map[string]any{
+		"bitmaps":         bitmaps,
+		"exclude_bitmaps": excludeBitmaps,
+		"op":              op,
+		"sample_limit":    sampleLimit,
 	}, &out)
 	return out, err
 }

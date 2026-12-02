@@ -218,7 +218,7 @@ fn build_synthetic_sqlite3() -> Vec<u8> {
 async fn test_v033_universal_13_format_cas_flat_dir_index_acorn2_and_graph_ppr_e2e() {
     // 1. Verify `104` SOTA MCP tools & `v0.33.0 · 104 Tools` Studio UI
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 120);
+    assert_eq!(tools.len(), 124);
     for expected in [
         "world.inspect_binary_header",
         "world.stat_directory_tree",
@@ -231,8 +231,8 @@ async fn test_v033_universal_13_format_cas_flat_dir_index_acorn2_and_graph_ppr_e
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.37.0"));
-    assert!(studio_html.contains("120 Tools"));
+    assert!(studio_html.contains("v0.38.0"));
+    assert!(studio_html.contains("124 Tools"));
     assert!(studio_html.contains("btn-world-dir-stats"));
 
     let dir = tempfile::tempdir().expect("tempdir");

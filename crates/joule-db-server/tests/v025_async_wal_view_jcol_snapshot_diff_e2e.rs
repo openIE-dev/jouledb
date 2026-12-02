@@ -838,7 +838,7 @@ fn build_two_stage_diff_verify_wasm() -> Vec<u8> {
 #[tokio::test]
 async fn test_v025_wasm_snapshot_diff_and_cryptographic_replay_attestation() {
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 120);
+    assert_eq!(tools.len(), 124);
     assert!(tools.iter().any(|t| t.name == "world.diff_snapshots"));
     assert!(tools.iter().any(|t| t.name == "world.verify_snapshot"));
 

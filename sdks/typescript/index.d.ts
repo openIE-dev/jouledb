@@ -402,6 +402,41 @@ export declare class JouleDBClient {
       maxCostUsd?: number | null;
     }
   ): Promise<Record<string, unknown>>;
+  dbspJoinSyncTables(
+    session: string,
+    options: {
+      leftTable: string;
+      leftIdCol: string;
+      leftJoinCol: string;
+      leftGroupCol: string;
+      leftMeasureCol: string;
+      rightTable: string;
+      rightIdCol: string;
+      rightJoinCol: string;
+      rightGroupCol: string;
+      rightMeasureCol: string;
+      measureOp?: string;
+      useRightGroupKey?: boolean;
+      verifyExact?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  roaringUpsert(
+    name: string,
+    options?: {
+      ids?: number[];
+      ranges?: Array<[number, number]>;
+      spec?: string | null;
+      replace?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  roaringIntersect(
+    bitmaps: string[],
+    options?: {
+      excludeBitmaps?: string[];
+      op?: string;
+      sampleLimit?: number;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(
