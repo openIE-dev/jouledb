@@ -688,9 +688,21 @@ impl AmorphicTableStorage {
             }
         }
 
+        let watch_cdc = self.is_dbsp_watched(table);
+        let mut cdc_events = Vec::new();
         for (rid, updates) in pending_updates {
+            if watch_cdc
+                && let Some(old_rec) = store.get(rid)
+            {
+                let old_map = Self::record_to_user_field_map(old_rec);
+                let new_map = Self::merged_field_map(&old_map, &updates);
+                cdc_events.push((Some(old_map), Some(new_map)));
+            }
             store.update_fields(rid, updates).map_err(amorphic_error)?;
             updated += 1;
+        }
+        if !cdc_events.is_empty() {
+            self.record_dbsp_cdc_events(table, cdc_events);
         }
 
         Ok(updated)
@@ -798,10 +810,22 @@ impl AmorphicTableStorage {
             }
         }
 
+        let watch_cdc = self.is_dbsp_watched(table);
+        let mut cdc_events = Vec::new();
         for (rid, updates, updated_json) in pending {
+            if watch_cdc
+                && let Some(old_rec) = store.get(rid)
+            {
+                let old_map = Self::record_to_user_field_map(old_rec);
+                let new_map = Self::merged_field_map(&old_map, &updates);
+                cdc_events.push((Some(old_map), Some(new_map)));
+            }
             store.update_fields(rid, updates).map_err(amorphic_error)?;
             returned_rows.push(updated_json);
             updated += 1;
+        }
+        if !cdc_events.is_empty() {
+            self.record_dbsp_cdc_events(table, cdc_events);
         }
 
         Ok((updated, returned_rows))
@@ -841,9 +865,19 @@ impl AmorphicTableStorage {
         let count = to_delete.len();
         let mut returned_rows = Vec::with_capacity(count);
         let deleted_ids: Vec<u64> = to_delete.iter().map(|(id, _)| *id).collect();
+        let watch_cdc = self.is_dbsp_watched(table);
+        let mut cdc_events = Vec::new();
         for (id, json_row) in to_delete {
+            if watch_cdc
+                && let Some(old_rec) = store.get(id)
+            {
+                cdc_events.push((Some(Self::record_to_user_field_map(old_rec)), None));
+            }
             store.delete(id).map_err(amorphic_error)?;
             returned_rows.push(json_row);
+        }
+        if !cdc_events.is_empty() {
+            self.record_dbsp_cdc_events(table, cdc_events);
         }
         drop(store);
 

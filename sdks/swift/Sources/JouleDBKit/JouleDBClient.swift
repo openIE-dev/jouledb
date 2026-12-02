@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.38.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.39.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.38.0"
+    public static let version = "0.39.0"
     private let baseURL: URL
     private let token: String?
 
@@ -285,6 +285,35 @@ public actor JouleDBClient {
             "op": op,
             "sample_limit": sampleLimit,
         ])
+    }
+
+    public func dbspCdcWatcherStats() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/dbsp/cdc-watchers/stats")
+    }
+
+    public func rangeFilterBuild(name: String, keys: [Int64] = [], spec: String? = nil, partitionRows: Int = 0, resolutionBits: Int = 10) async throws -> [String: Any] {
+        var payload: [String: Any] = [
+            "name": name,
+            "keys": keys,
+            "partition_rows": partitionRows,
+            "resolution_bits": resolutionBits,
+        ]
+        if let spec = spec {
+            payload["spec"] = spec
+        }
+        return try await postJSON(path: "/api/v1/index/range-filter/build", body: payload)
+    }
+
+    public func rangeFilterProbe(name: String, lo: Int64, hi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/range-filter/probe", body: [
+            "name": name,
+            "lo": lo,
+            "hi": hi,
+        ])
+    }
+
+    public func binaryCasDomainSummary() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/world/binary-cas/domain-summary")
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

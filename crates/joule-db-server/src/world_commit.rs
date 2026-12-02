@@ -6965,6 +6965,30 @@ struct RoaringIntersectHttpReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct RangeFilterBuildHttpReq {
+    name: String,
+    #[serde(default)]
+    keys: Vec<i64>,
+    #[serde(default)]
+    spec: Option<String>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    partition_rows: Option<usize>,
+    #[serde(default)]
+    resolution_bits: Option<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RangeFilterProbeHttpReq {
+    name: String,
+    lo: i64,
+    hi: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
     #[serde(default)]
@@ -8318,47 +8342,36 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
             post(
                 |State(st): State<WorldHttpState>,
                  Json(req): Json<DbspJoinSyncTablesHttpReq>| async move {
-                    let Some(rt) = st.executor.sota_frontier_runtime() else {
-                        return lore_err_resp(QueryErrorResponse::execution_error(
-                            "SotaFrontierRuntime unavailable",
-                        ));
-                    };
-                    let next_l = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
-                        st.executor.as_ref(),
-                        &req.left_table,
-                        &req.left_id_col,
-                        &req.left_join_col,
-                        &req.left_group_col,
-                        &req.left_measure_col,
-                        None,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => return lore_err_resp(e),
-                    };
-                    let next_r = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
-                        st.executor.as_ref(),
-                        &req.right_table,
-                        &req.right_id_col,
-                        &req.right_join_col,
-                        &req.right_group_col,
-                        &req.right_measure_col,
-                        None,
-                    ) {
-                        Ok(v) => v,
-                        Err(e) => return lore_err_resp(e),
-                    };
                     let mop = req
                         .measure_op
                         .as_deref()
                         .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
                         .unwrap_or_default();
                     let use_r = req.use_right_group_key.unwrap_or(true);
-                    let verify = req.verify_exact.unwrap_or(true);
-                    let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
-                    let sess = wreg.entry(req.session.clone()).or_insert_with(|| {
-                        joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r)
-                    });
-                    let sync_receipt = sess.sync_snapshots(&next_l, &next_r, verify);
+                    let sync_receipt = match st.executor.sync_dbsp_join_tables(
+                        &req.session,
+                        (
+                            &req.left_table,
+                            &req.left_id_col,
+                            &req.left_join_col,
+                            &req.left_group_col,
+                            &req.left_measure_col,
+                        ),
+                        (
+                            &req.right_table,
+                            &req.right_id_col,
+                            &req.right_join_col,
+                            &req.right_group_col,
+                            &req.right_measure_col,
+                        ),
+                        mop,
+                        use_r,
+                        req.verify_exact,
+                        None,
+                    ) {
+                        Ok(r) => r,
+                        Err(e) => return lore_err_resp(e),
+                    };
                     (
                         StatusCode::OK,
                         Json(serde_json::json!({
@@ -8499,6 +8512,131 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                         .into_response()
                 },
             ),
+        )
+        .route(
+            "/api/v1/dbsp/cdc-watchers/stats",
+            get(|State(st): State<WorldHttpState>| async move {
+                let watchers = st.executor.dbsp_cdc_watcher_stats();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "watched_table_count": watchers.len(),
+                        "watchers": watchers,
+                    })),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/api/v1/index/range-filter/build",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<RangeFilterBuildHttpReq>| async move {
+                    use joule_db_query::range_filter::SegmentedRangeFilterIndex;
+                    let part_rows = req.partition_rows.unwrap_or(0);
+                    let res_bits = req.resolution_bits.unwrap_or(10);
+                    if let (Some(tbl), Some(col)) = (req.table.as_deref(), req.column.as_deref()) {
+                        return match st.executor.build_range_filter_from_table(
+                            &req.name,
+                            tbl,
+                            col,
+                            if part_rows == 0 { 1_024 } else { part_rows },
+                            res_bits,
+                            None,
+                        ) {
+                            Ok(stats) => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "name": req.name,
+                                    "stats": stats,
+                                })),
+                            )
+                                .into_response(),
+                            Err(e) => lore_err_resp(e),
+                        };
+                    }
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let mut all_keys = req.keys;
+                    if let Some(ref sp) = req.spec {
+                        all_keys.extend(SegmentedRangeFilterIndex::parse_key_spec(sp));
+                    }
+                    let idx =
+                        SegmentedRangeFilterIndex::build_partitioned(&all_keys, part_rows, res_bits);
+                    let stats = idx.stats();
+                    let mut wmap = rt.range_filters.write().unwrap_or_else(|p| p.into_inner());
+                    wmap.insert(req.name.clone(), idx);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "name": req.name,
+                            "stats": stats,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/range-filter/probe",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<RangeFilterProbeHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let rmap = rt.range_filters.read().unwrap_or_else(|p| p.into_inner());
+                    let Some(idx) = rmap.get(&req.name) else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "SuccinctRangeFilter '{}' not found",
+                            req.name
+                        )));
+                    };
+                    let receipt = idx.probe_range(req.lo, req.hi);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "name": req.name,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/world/binary-cas/domain-summary",
+            get(|| async move {
+                let catalog = crate::binary_media_cas::list_supported_binary_formats();
+                let mut by_domain: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                if let Some(arr) = catalog["formats"].as_array() {
+                    for f in arr {
+                        let dom = f["domain"].as_str().unwrap_or("Other").to_string();
+                        let fmt = f["format"].as_str().unwrap_or("unknown").to_string();
+                        by_domain.entry(dom).or_default().push(fmt);
+                    }
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "format_count": catalog["format_count"],
+                        "domain_count": by_domain.len(),
+                        "domains": by_domain,
+                    })),
+                )
+                    .into_response()
+            }),
         )
         .with_state(state)
 }

@@ -437,6 +437,24 @@ export declare class JouleDBClient {
       sampleLimit?: number;
     }
   ): Promise<Record<string, unknown>>;
+  dbspCdcWatcherStats(): Promise<Record<string, unknown>>;
+  rangeFilterBuild(
+    name: string,
+    options?: {
+      keys?: number[];
+      spec?: string | null;
+      table?: string | null;
+      column?: string | null;
+      partitionRows?: number;
+      resolutionBits?: number;
+    }
+  ): Promise<Record<string, unknown>>;
+  rangeFilterProbe(
+    name: string,
+    lo: number,
+    hi: number
+  ): Promise<Record<string, unknown>>;
+  binaryCasDomainSummary(): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

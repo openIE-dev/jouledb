@@ -59,7 +59,15 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":51}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":59}`))
+		case "/api/v1/dbsp/cdc-watchers/stats":
+			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
+		case "/api/v1/index/range-filter/build":
+			_, _ = w.Write([]byte(`{"ok":true,"stats":{"partition_count":8}}`))
+		case "/api/v1/index/range-filter/probe":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
+		case "/api/v1/world/binary-cas/domain-summary":
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":59,"domain_count":16}`))
 		case "/api/v1/sql/reg-vm/eval":
 			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
 		case "/api/v1/dbsp/join-delta/init":
@@ -96,8 +104,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.38.0" {
-		t.Fatalf("expected Version 0.38.0, got %s", Version)
+	if Version != "0.39.0" {
+		t.Fatalf("expected Version 0.39.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -218,6 +226,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	rin, err := c.RoaringIntersect(ctx, []string{"bm_a", "bm_b"}, nil, "and", 16)
 	if err != nil || rin["ok"] != true {
 		t.Fatalf("roaring intersect error: %v", err)
+	}
+	cdc, err := c.DbspCdcWatcherStats(ctx)
+	if err != nil || cdc["ok"] != true {
+		t.Fatalf("dbsp cdc watcher stats error: %v", err)
+	}
+	rfb, err := c.RangeFilterBuild(ctx, "rf_ts", nil, "100..500:5", 64, 10)
+	if err != nil || rfb["ok"] != true {
+		t.Fatalf("range filter build error: %v", err)
+	}
+	rfp, err := c.RangeFilterProbe(ctx, "rf_ts", 120, 130)
+	if err != nil || rfp["ok"] != true {
+		t.Fatalf("range filter probe error: %v", err)
+	}
+	dom, err := c.BinaryCasDomainSummary(ctx)
+	if err != nil || dom["ok"] != true {
+		t.Fatalf("binary cas domain summary error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

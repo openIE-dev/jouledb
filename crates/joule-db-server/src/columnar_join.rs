@@ -4799,6 +4799,214 @@ fn exec_core_query(
     exec_core_query_seeded(raw_query, amorphic, cte_rels, None)
 }
 
+/// Detect `TPC-H Q11`-style self-threshold `HAVING` subqueries where:
+/// - Outer query groups by a single integer column on one of `rels` and computes `SUM(arg)`
+/// - `HAVING` compares `SUM(arg) <op> (SELECT SUM(arg) * factor FROM <same tables & WHERE>)`
+///   (or `factor * SUM(arg)` / `(SELECT SUM(arg) ...) * factor`)
+/// Returning `Some((outer_sum_expr, cmp_op, scale_factor))` eliminates an entire duplicate
+/// multi-million-row table + join scan by deriving the global sum directly from the group totals!
+fn detect_self_sum_threshold_having(
+    query: &SqlQuery,
+    rels: &[RelEntry],
+) -> Option<(Expression, Operator, f64)> {
+    if query.distinct || query.group_by.len() != 1 || query.columns.len() > 3 {
+        return None;
+    }
+    let having = query.having.as_ref()?;
+    // Resolve the single GROUP BY expression (ordinal / alias / direct expr) and verify it is an integer column
+    let grp_resolved = match &query.group_by[0] {
+        Expression::Literal(AstValue::Int(n))
+            if *n >= 1 && (*n as usize) <= query.columns.len() =>
+        {
+            &query.columns[*n as usize - 1].expr
+        }
+        Expression::Column(alias_c) if resolve_rel_col(rels, &query.group_by[0]).is_none() => query
+            .columns
+            .iter()
+            .find(|sc| {
+                sc.alias
+                    .as_ref()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(alias_c))
+            })
+            .map(|sc| &sc.expr)?,
+        other => other,
+    };
+    let (grp_ri, grp_col) = resolve_rel_col(rels, grp_resolved)?;
+    if !rels[grp_ri].rel.col_is_int(&grp_col) {
+        return None;
+    }
+
+    fn extract_lit_f64(e: &Expression) -> Option<f64> {
+        match e {
+            Expression::Literal(AstValue::Float(f)) if f.is_finite() => Some(*f),
+            Expression::Literal(AstValue::Int(i)) => Some(*i as f64),
+            Expression::Cast { expr: inner, .. } => extract_lit_f64(inner),
+            _ => None,
+        }
+    }
+
+    fn extract_sum_arg(e: &Expression) -> Option<&Expression> {
+        match e {
+            Expression::Function { name, args }
+                if name.eq_ignore_ascii_case("SUM") && args.len() == 1 =>
+            {
+                Some(&args[0])
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_scaled_subquery(e: &Expression) -> Option<(&AstQuery, f64)> {
+        match e {
+            Expression::Subquery(sq) => Some((sq, 1.0)),
+            Expression::Binary {
+                left,
+                op: Operator::Mul,
+                right,
+            } => {
+                if let (Expression::Subquery(sq), Some(f)) = (left.as_ref(), extract_lit_f64(right))
+                {
+                    Some((sq, f))
+                } else if let (Some(f), Expression::Subquery(sq)) =
+                    (extract_lit_f64(left), right.as_ref())
+                {
+                    Some((sq, f))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn extract_scaled_sum(e: &Expression) -> Option<(&Expression, f64)> {
+        if let Some(arg) = extract_sum_arg(e) {
+            return Some((arg, 1.0));
+        }
+        if let Expression::Binary {
+            left,
+            op: Operator::Mul,
+            right,
+        } = e
+        {
+            if let (Some(arg), Some(f)) = (extract_sum_arg(left), extract_lit_f64(right)) {
+                return Some((arg, f));
+            }
+            if let (Some(f), Some(arg)) = (extract_lit_f64(left), extract_sum_arg(right)) {
+                return Some((arg, f));
+            }
+        }
+        None
+    }
+
+    fn flip_cmp(op: Operator) -> Option<Operator> {
+        match op {
+            Operator::Gt => Some(Operator::Lt),
+            Operator::Ge => Some(Operator::Le),
+            Operator::Lt => Some(Operator::Gt),
+            Operator::Le => Some(Operator::Ge),
+            _ => None,
+        }
+    }
+
+    let Expression::Binary { left, op, right } = having else {
+        return None;
+    };
+    if !matches!(op, Operator::Gt | Operator::Ge | Operator::Lt | Operator::Le) {
+        return None;
+    }
+
+    let (outer_sum_expr, cmp_op, sq, outer_scale) = if extract_sum_arg(left).is_some()
+        && let Some((sq, sc)) = extract_scaled_subquery(right)
+    {
+        ((**left).clone(), *op, sq, sc)
+    } else if extract_sum_arg(right).is_some()
+        && let Some((sq, sc)) = extract_scaled_subquery(left)
+    {
+        ((**right).clone(), flip_cmp(*op)?, sq, sc)
+    } else {
+        return None;
+    };
+    let outer_arg = extract_sum_arg(&outer_sum_expr)?;
+
+    let sub_q = ast_query_to_sql_query(sq)?;
+    if !sub_q.ctes.is_empty()
+        || sub_q.distinct
+        || !sub_q.group_by.is_empty()
+        || sub_q.having.is_some()
+        || sub_q.limit.is_some()
+        || sub_q.offset.is_some()
+        || sub_q.set_op.is_some()
+        || sub_q.as_of_timestamp.is_some()
+        || sub_q.columns.len() != 1
+    {
+        return None;
+    }
+    let (sub_arg, inner_scale) = extract_scaled_sum(&sub_q.columns[0].expr)?;
+    if sub_arg != outer_arg {
+        return None;
+    }
+
+    // Verify canonical `(table_lower, alias_lower)` relations and `(WHERE + JOIN ON)` conjuncts match identically!
+    let collect_rel_sig = |q: &SqlQuery| -> Option<Vec<(String, String)>> {
+        let f = q.from.as_ref()?;
+        let t0 = f.table_name()?;
+        let mut sig = Vec::with_capacity(1 + q.joins.len());
+        sig.push((
+            t0.to_ascii_lowercase(),
+            f.alias
+                .as_deref()
+                .unwrap_or(t0)
+                .to_ascii_lowercase(),
+        ));
+        for j in &q.joins {
+            if !matches!(j.join_type, JoinType::Inner | JoinType::Cross)
+                || !j.using_columns.is_empty()
+                || j.lateral
+                || j.source_subquery.is_some()
+            {
+                return None;
+            }
+            sig.push((
+                j.table.to_ascii_lowercase(),
+                j.alias
+                    .as_deref()
+                    .unwrap_or(j.table.as_str())
+                    .to_ascii_lowercase(),
+            ));
+        }
+        sig.sort();
+        Some(sig)
+    };
+    if collect_rel_sig(query)? != collect_rel_sig(&sub_q)? {
+        return None;
+    }
+
+    let collect_conjs = |q: &SqlQuery| -> Vec<String> {
+        let mut raw = Vec::new();
+        if let Some(ref w) = q.where_clause {
+            split_and_owned(w, &mut raw);
+        }
+        for j in &q.joins {
+            if let Some(ref c) = j.condition {
+                split_and_owned(c, &mut raw);
+            }
+        }
+        let mut s: Vec<String> = raw.into_iter().map(|e| format!("{e:?}")).collect();
+        s.sort();
+        s
+    };
+    if collect_conjs(query) != collect_conjs(&sub_q) {
+        return None;
+    }
+
+    let combined_scale = outer_scale * inner_scale;
+    if !combined_scale.is_finite() {
+        return None;
+    }
+    Some((outer_sum_expr, cmp_op, combined_scale))
+}
+
 fn exec_core_query_seeded(
     raw_query: &SqlQuery,
     amorphic: &AmorphicTableStorage,
@@ -4876,15 +5084,20 @@ fn exec_core_query_seeded(
         }
     }
 
-    // 6. Resolve uncorrelated scalar subqueries in `HAVING` (`Q11`)
-    let resolved_having = match &query.having {
-        Some(h) => Some(resolve_uncorrelated_subqueries_in_expr(
-            h,
-            &rels,
-            amorphic,
-            active_ctes,
-        )?),
-        None => None,
+    // 6. Resolve uncorrelated scalar subqueries in `HAVING` (`Q11`), eliding duplicate self-`SUM` scans when matched!
+    let self_sum_having = detect_self_sum_threshold_having(&query, &rels);
+    let resolved_having = if self_sum_having.is_some() {
+        None
+    } else {
+        match &query.having {
+            Some(h) => Some(resolve_uncorrelated_subqueries_in_expr(
+                h,
+                &rels,
+                amorphic,
+                active_ctes,
+            )?),
+            None => None,
+        }
     };
 
     // 7. Partition conjuncts: pure single-table filters FIRST (for domain pushdown into correlated subqueries!),
@@ -5051,9 +5264,43 @@ fn exec_core_query_seeded(
     }
 
     // 10. Execute single-relation or bushy star-join query!
+    if let Some(ref ssh) = self_sum_having {
+        let mut rels_fast = rels.clone();
+        let mut lf_fast = local_filters.clone();
+        if let Some(res) = exec_bushy_plan(
+            &query,
+            None,
+            Some(ssh),
+            &mut rels_fast,
+            &equi_edges,
+            &mut lf_fast,
+            &residual_conjs,
+        ) {
+            return Some(res);
+        }
+        let fallback_having = match &query.having {
+            Some(h) => Some(resolve_uncorrelated_subqueries_in_expr(
+                h,
+                &rels,
+                amorphic,
+                active_ctes,
+            )?),
+            None => None,
+        };
+        return exec_bushy_plan(
+            &query,
+            fallback_having.as_ref(),
+            None,
+            &mut rels,
+            &equi_edges,
+            &mut local_filters,
+            &residual_conjs,
+        );
+    }
     exec_bushy_plan(
         &query,
         resolved_having.as_ref(),
+        None,
         &mut rels,
         &equi_edges,
         &mut local_filters,
@@ -10636,6 +10883,24 @@ fn build_snowflake_branch(
         Some(IntKeySet::from_vec(all_fk))
     }
 
+    fn node_subtree_has_filter(
+        start: usize,
+        tree_children: &HashMap<usize, Vec<(usize, String, String)>>,
+        local_filters: &[Vec<LocalFilter>],
+    ) -> bool {
+        if !local_filters[start].is_empty() {
+            return true;
+        }
+        if let Some(ch) = tree_children.get(&start) {
+            for &(c_ri, _, _) in ch {
+                if node_subtree_has_filter(c_ri, tree_children, local_filters) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     // Post-order build: build every child of `node` first so its surviving PK set pushes into `node`!
     fn materialize_node(
         node: usize,
@@ -10647,10 +10912,16 @@ fn build_snowflake_branch(
     ) -> Option<Vec<CompactCol>> {
         let children = tree_children.get(&node).cloned().unwrap_or_default();
         let mut built_children: Vec<(String, BuiltBranch)> = Vec::with_capacity(children.len());
+        let node_rows = rels[node].rel.total_rows();
         for (child_ri, parent_col, child_col) in &children {
-            // Top-down semi-join pushdown (`Q10`: filtered `orders` -> unfiltered `1.5M` `customer`)
+            // Top-down semi-join pushdown (`Q10`: filtered `orders` -> completely unfiltered `1.5M` `customer`).
+            // Skip scanning a much larger `node` (`15M` `orders` in `Q05`/`Q07`/`Q08`) when `child_ri`'s own
+            // subtree is ALREADY filtered by a small dimension (`25`-row `nation` / `region`)!
             let child_rows = rels[*child_ri].rel.total_rows();
-            if !local_filters[node].is_empty()
+            let skip_for_filtered_descendant = child_rows.saturating_mul(4) <= node_rows
+                && node_subtree_has_filter(*child_ri, tree_children, local_filters);
+            if !skip_for_filtered_descendant
+                && !local_filters[node].is_empty()
                 && local_filters[*child_ri].is_empty()
                 && child_rows >= 10_000
                 && let Some(fk_set) = collect_surviving_fk_set(
@@ -11460,9 +11731,83 @@ fn filter_compact_cols(cols: Vec<CompactCol>, rows: &[usize]) -> Option<Vec<Comp
     Some(out)
 }
 
+/// Extract an `IntKeySet` from already-compacted RAM `segs` (`Step 5b` & `Step 6b`), using 24-core
+/// lock-free `AtomicU64` bitset scatter when `surviving_rows >= 32_768` and key bounds fit in `<= 8 MB`.
+fn extract_fk_int_key_set_from_segs(
+    segs: &[TableColumns],
+    resolved_pk: &str,
+    surviving_rows: usize,
+    target_bounds: Option<(i64, i64)>,
+) -> IntKeySet {
+    if surviving_rows >= 32_768
+        && let Some((lo, hi)) = target_bounds
+        && lo <= hi
+    {
+        let span = (hi as i128) - (lo as i128);
+        if (0..=64_000_000).contains(&span) {
+            let nwords = ((span as usize) + 64) / 64;
+            let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..nwords)
+                .into_par_iter()
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect();
+            let out_of_range = std::sync::atomic::AtomicBool::new(false);
+            segs.par_iter().for_each(|tc| {
+                if out_of_range.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                let Some(kc) = tc.cols.get(resolved_pk) else {
+                    return;
+                };
+                if let Col::Int(ints, nulls) = kc {
+                    if nulls.is_empty() {
+                        for r in 0..tc.len {
+                            let k = ints.at(r);
+                            if k < lo || k > hi {
+                                out_of_range.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                            set_atomic_bit_ttas(&atomic_words, lo, k);
+                        }
+                    } else {
+                        for r in 0..tc.len {
+                            if !nl(nulls, r) {
+                                let k = ints.at(r);
+                                if k < lo || k > hi {
+                                    out_of_range.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    return;
+                                }
+                                set_atomic_bit_ttas(&atomic_words, lo, k);
+                            }
+                        }
+                    }
+                }
+            });
+            if !out_of_range.load(std::sync::atomic::Ordering::Relaxed) {
+                return IntKeySet::Dense(Arc::new(DenseKeyBits::from_atomic_words(
+                    lo,
+                    atomic_words,
+                )));
+            }
+        }
+    }
+    let mut fk_vals = Vec::with_capacity(surviving_rows);
+    for tc in segs {
+        if let Some(kc) = tc.cols.get(resolved_pk) {
+            for r in 0..tc.len {
+                if let BVal::Int(k) = read_col_bval(kc, r) {
+                    fk_vals.push(k);
+                }
+            }
+        }
+    }
+    IntKeySet::from_vec(fk_vals)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec_bushy_plan(
     query: &SqlQuery,
     having_opt: Option<&Expression>,
+    self_sum_having: Option<&(Expression, Operator, f64)>,
     rels: &mut [RelEntry],
     equi_edges: &[((usize, String), (usize, String))],
     local_filters: &mut [Vec<LocalFilter>],
@@ -11495,6 +11840,7 @@ fn exec_bushy_plan(
 
     let is_agg_query = !group_raw.is_empty()
         || having_opt.is_some()
+        || self_sum_having.is_some()
         || query.columns.iter().any(|c| expr_has_any_agg(&c.expr));
 
     // 2. Choose `probe_ri`: the largest effective relation (capping unique-PK `KeyIn` relations by `set.estimated_len()`)!
@@ -11640,6 +11986,7 @@ fn exec_bushy_plan(
     let mut post_selects: Vec<PostAggExpr> = Vec::new();
     let mut proj_selects: Vec<JoinExpr> = Vec::new();
     let mut having_compiled: Option<PostAggExpr> = None;
+    let mut self_sum_threshold: Option<(usize, Operator, f64)> = None;
 
     if is_agg_query {
         for sc in &query.columns {
@@ -11659,6 +12006,22 @@ fn exec_bushy_plan(
                 &mut slot_map,
                 &mut agg_specs,
             )?);
+        }
+        if let Some((sum_expr, cmp_op, scale_f)) = self_sum_having {
+            let PostAggExpr::Agg(sum_ai) = compile_post_agg(
+                sum_expr,
+                &group_raw,
+                rels,
+                &mut slot_map,
+                &mut agg_specs,
+            )?
+            else {
+                return None;
+            };
+            if agg_specs.get(sum_ai).map(|s| s.op) != Some(AggOp::Sum) {
+                return None;
+            }
+            self_sum_threshold = Some((sum_ai, *cmp_op, *scale_f));
         }
     } else {
         for sc in &query.columns {
@@ -11714,6 +12077,7 @@ fn exec_bushy_plan(
     // columns during the join + aggregation scan and late-materialize them ONLY for the winning `<= k` rows!
     let pk_fd_plan: Option<(usize, usize, String, usize, bool)> = if is_agg_query
         && having_compiled.is_none()
+        && self_sum_threshold.is_none()
         && compiled_groups.len() >= 2
         && !order_specs.is_empty()
         && let Some(keep_k) = query
@@ -11914,17 +12278,13 @@ fn exec_bushy_plan(
                         && local_filters[root_ri].is_empty()
                         && let Some(resolved_pk) = rels[probe_ri].rel.resolve_col_name(&attach[0].0)
                     {
-                        let mut fk_vals = Vec::with_capacity(surviving_rows);
-                        for tc in &segs {
-                            if let Some(kc) = tc.cols.get(&resolved_pk) {
-                                for r in 0..tc.len {
-                                    if let BVal::Int(k) = read_col_bval(kc, r) {
-                                        fk_vals.push(k);
-                                    }
-                                }
-                            }
-                        }
-                        let fk_set = IntKeySet::from_vec(fk_vals);
+                        let target_bounds = rels[root_ri].rel.col_int_bounds_any(&attach[0].1);
+                        let fk_set = extract_fk_int_key_set_from_segs(
+                            &segs,
+                            &resolved_pk,
+                            surviving_rows,
+                            target_bounds,
+                        );
                         if fk_set.estimated_len().saturating_mul(2) <= r_tot {
                             push_intersect_key_in(
                                 &mut local_filters[root_ri],
@@ -12048,8 +12408,18 @@ fn exec_bushy_plan(
             return Some((out_names, Vec::new()));
         }
         // Push selective 1-key OR selective 2-key (`part ⋈ partsupp` in `Q09`) branch keysets into `probe_ri` and sibling branches!
-        // Skip pushing unfiltered 100%-domain dimension tables (`supplier` `100k / 100k` in `Q09`) whose keyset covers the entire FK domain!
+        // Also elide pure 1-key `1:1` unique semi-join branches (`supplier ⋈ nation` in `Q11`, `part` in `Q08`)
+        // that contribute zero active payload slots once their `KeyIn` bitset is pushed into `local_filters[probe_ri]`!
         let branch_actually_prunes = subtree_filtered || built.num_rows < root_total;
+        let branch_is_unique_1 = built.probe_key_cols.len() == 1
+            && matches!(
+                built.lookup,
+                BranchLookup::DenseUnique1 { .. }
+                    | BranchLookup::PackedU32Unique1 { .. }
+                    | BranchLookup::HashUnique1(_)
+            );
+        let branch_has_no_active_slots = b_nodes.iter().all(|&ri| needed_cols_by_rel[ri].is_empty());
+        let mut elide_pure_semijoin_branch = false;
         if built.probe_key_cols.len() == 1
             && built.num_rows <= 4_000_000
             && let Some(ks) = built.key_set_1()
@@ -12059,15 +12429,20 @@ fn exec_bushy_plan(
                 .col_nonnull_int_bounds(&built.probe_key_cols[0])
                 .map(|(lo, hi)| (hi as i128 - lo as i128 + 1).max(1) as usize)
                 .unwrap_or(probe_total);
-            if built.num_rows.saturating_mul(3) <= probe_total
-                && (branch_actually_prunes
-                    || ks.estimated_len().saturating_mul(3) <= probe_col_domain.saturating_mul(2))
-            {
+            let push_to_probe = (branch_is_unique_1 && branch_has_no_active_slots)
+                || (built.num_rows.saturating_mul(3) <= probe_total
+                    && (branch_actually_prunes
+                        || ks.estimated_len().saturating_mul(3)
+                            <= probe_col_domain.saturating_mul(2)));
+            if push_to_probe {
                 push_intersect_key_in(
                     &mut local_filters[probe_ri],
                     built.probe_key_cols[0].clone(),
                     ks.clone(),
                 );
+                if branch_is_unique_1 && branch_has_no_active_slots {
+                    elide_pure_semijoin_branch = true;
+                }
             }
             if built.num_rows <= 2_000_000 && branch_actually_prunes {
                 let pcol = &built.probe_key_cols[0];
@@ -12097,8 +12472,10 @@ fn exec_bushy_plan(
                 ks,
             );
         }
-        let branch_selective = subtree_filtered || built.num_rows.saturating_mul(2) < root_total;
-        branches_tagged.push((branch_selective, built));
+        if !elide_pure_semijoin_branch {
+            let branch_selective = subtree_filtered || built.num_rows.saturating_mul(2) < root_total;
+            branches_tagged.push((branch_selective, built));
+        }
 
         // 6b. Mid-Plan Selective Probe Materialization + Remaining-Branch FK Pushdown (`Q07` & `Q08`!):
         // After an early selective dimension branch (`part` `0.67%` in `Q08`, `supplier` `8%` + `l_shipdate` `30%`
@@ -12185,17 +12562,13 @@ fn exec_bushy_plan(
                             && let Some(resolved_pk) =
                                 rels[probe_ri].rel.resolve_col_name(&rem_attach[0].0)
                         {
-                            let mut fk_vals = Vec::with_capacity(surviving_rows);
-                            for tc in &segs {
-                                if let Some(kc) = tc.cols.get(&resolved_pk) {
-                                    for r in 0..tc.len {
-                                        if let BVal::Int(k) = read_col_bval(kc, r) {
-                                            fk_vals.push(k);
-                                        }
-                                    }
-                                }
-                            }
-                            let fk_set = IntKeySet::from_vec(fk_vals);
+                            let target_bounds = rels[rem_root].rel.col_int_bounds_any(&rem_attach[0].1);
+                            let fk_set = extract_fk_int_key_set_from_segs(
+                                &segs,
+                                &resolved_pk,
+                                surviving_rows,
+                                target_bounds,
+                            );
                             if fk_set.estimated_len().saturating_mul(3) <= r_tot {
                                 push_intersect_key_in(
                                     &mut local_filters[rem_root],
@@ -13439,19 +13812,39 @@ fn exec_bushy_plan(
                 const RADIX_SHARDS: usize = 64;
                 let op0 = agg_specs.first().map_or(AggOp::CountStar, |s| s.op);
                 let op1 = agg_specs.get(1).map_or(AggOp::CountStar, |s| s.op);
+                let check_self_sum = |st_arr: &[CompactNumAgg; 2],
+                                      total_agg: &CompactNumAgg,
+                                      sum_ai: usize,
+                                      cmp_op: Operator,
+                                      scale_f: f64|
+                 -> bool {
+                    let g_st = &st_arr[sum_ai];
+                    if total_agg.cnt == 0 || g_st.cnt == 0 {
+                        return false;
+                    }
+                    let g_val = (g_st.fsum + g_st.fcomp) + (g_st.isum as f64);
+                    let total_val =
+                        (total_agg.fsum + total_agg.fcomp) + (total_agg.isum as f64);
+                    eval_float_cmp(g_val, cmp_op, total_val * scale_f)
+                };
 
-                // Fast Path A0: Disjoint / Boundary-Stitched Segment ZoneMap Local Aggregation (`Q18`: 60M rows / 15M groups -> ~6 MB per-thread L3 slice instead of 6.7 GB!)
+                // Fast Path A0: Disjoint / Boundary-Stitched Segment ZoneMap Local Aggregation (`Q18` & `Q11`: 60M / 8M rows -> L2-resident flat slice instead of 64-shard `FxMap`!)
                 if branches.is_empty()
                     && let Some(seg_bounds) = rels[probe_ri]
                         .rel
                         .col_disjoint_segment_bounds(&probe_col_vec[grp_pci])
                 {
-                    type SegAggPart = (Vec<Vec<OwnedVal>>, Vec<(i64, [CompactNumAgg; 2])>);
+                    type SegAggPart = (
+                        Vec<Vec<OwnedVal>>,
+                        Vec<(i64, [CompactNumAgg; 2])>,
+                        Vec<(i64, [CompactNumAgg; 2])>,
+                    );
+                    let defer_for_self_sum = self_sum_threshold.is_some();
                     let seg_parts: Option<Vec<SegAggPart>> = (0..n_probe_segs)
                         .into_par_iter()
                         .map(|si| {
                             let Some((lo, hi, inner_lo, inner_hi)) = seg_bounds[si] else {
-                                return Some((Vec::new(), Vec::new()));
+                                return Some((Vec::new(), Vec::new(), Vec::new()));
                             };
                             let Some((seg, sel)) = rels[probe_ri].rel.load_filtered_segment(
                                 si,
@@ -13459,7 +13852,7 @@ fn exec_bushy_plan(
                                 &local_filters[probe_ri],
                             )?
                             else {
-                                return Some((Vec::new(), Vec::new()));
+                                return Some((Vec::new(), Vec::new(), Vec::new()));
                             };
                             let tc = seg.tc();
                             let pcols: Vec<&Col> = probe_col_vec
@@ -13470,6 +13863,7 @@ fn exec_bushy_plan(
                                 return None;
                             }
                             let mut out_seg: Vec<Vec<OwnedVal>> = Vec::new();
+                            let mut deferred_int: Vec<(i64, [CompactNumAgg; 2])> = Vec::new();
                             let mut boundary: Vec<(i64, [CompactNumAgg; 2])> = Vec::new();
                             let mut gvals = vec![OwnedVal::Null; 1];
                             let mut avals = vec![OwnedVal::Null; agg_specs.len()];
@@ -13484,38 +13878,72 @@ fn exec_bushy_plan(
                                 } else {
                                     Vec::new()
                                 };
-                                for &r_u32 in &sel {
-                                    let r_idx = r_u32 as usize;
-                                    for (si_slot, src) in slot_srcs.iter().enumerate() {
-                                        if let SlotSource::Probe(pci) = *src {
-                                            tuple[si_slot] = read_col_bval(pcols[pci], r_idx);
+                                let fast_grp_nonnull = match pcols[grp_pci] {
+                                    Col::Int(g_ints, g_nulls)
+                                        if g_nulls.is_empty()
+                                            || !g_nulls.iter().any(|&b| b) =>
+                                    {
+                                        Some(g_ints)
+                                    }
+                                    _ => None,
+                                };
+                                if let (Some(g_ints), Some(fplan)) = (
+                                    fast_grp_nonnull,
+                                    try_compile_flat_agg_plan(&agg_specs, &slot_srcs, &pcols),
+                                ) {
+                                    let f64s = fplan.f64_cols.as_slice();
+                                    let i64s = fplan.i64_cols.as_slice();
+                                    let p0_opt = fplan.spec_prog_idx.first().copied().flatten();
+                                    for &r_u32 in &sel {
+                                        let r_idx = r_u32 as usize;
+                                        let k = g_ints.at(r_idx);
+                                        if k < lo || k > hi {
+                                            return None;
+                                        }
+                                        let idx = (k - lo) as usize;
+                                        let dst = &mut flat[idx];
+                                        dst.cnt += 1;
+                                        if let Some(ui) = p0_opt {
+                                            let v =
+                                                fplan.unique_progs[ui].eval_row(f64s, i64s, r_idx);
+                                            dst.saw_float = true;
+                                            dst.add_f64(v);
                                         }
                                     }
-                                    let BVal::Int(k) = tuple[match compiled_groups[0] {
-                                        JoinExpr::Slot(s) => s,
-                                        _ => return None,
-                                    }] else {
-                                        return None;
-                                    };
-                                    let idx = (k - lo) as usize;
-                                    if idx >= span {
-                                        return None;
-                                    }
-                                    if agg_specs.is_empty() {
-                                        seen[idx] = true;
-                                    } else {
-                                        let v0 = agg_specs[0]
-                                            .arg
-                                            .as_ref()
-                                            .map_or(BVal::Int(1), |je| je.eval(&tuple));
-                                        flat[idx].update(op0, v0);
-                                        if matches!(op0, AggOp::Count | AggOp::Sum | AggOp::Avg)
-                                            && flat[idx].cnt == 0
-                                        {
-                                            if seen.is_empty() {
-                                                seen = vec![false; span];
+                                } else {
+                                    for &r_u32 in &sel {
+                                        let r_idx = r_u32 as usize;
+                                        for (si_slot, src) in slot_srcs.iter().enumerate() {
+                                            if let SlotSource::Probe(pci) = *src {
+                                                tuple[si_slot] = read_col_bval(pcols[pci], r_idx);
                                             }
+                                        }
+                                        let BVal::Int(k) = tuple[match compiled_groups[0] {
+                                            JoinExpr::Slot(s) => s,
+                                            _ => return None,
+                                        }] else {
+                                            return None;
+                                        };
+                                        if k < lo || k > hi {
+                                            return None;
+                                        }
+                                        let idx = (k - lo) as usize;
+                                        if agg_specs.is_empty() {
                                             seen[idx] = true;
+                                        } else {
+                                            let v0 = agg_specs[0]
+                                                .arg
+                                                .as_ref()
+                                                .map_or(BVal::Int(1), |je| je.eval(&tuple));
+                                            flat[idx].update(op0, v0);
+                                            if matches!(op0, AggOp::Count | AggOp::Sum | AggOp::Avg)
+                                                && flat[idx].cnt == 0
+                                            {
+                                                if seen.is_empty() {
+                                                    seen = vec![false; span];
+                                                }
+                                                seen[idx] = true;
+                                            }
                                         }
                                     }
                                 }
@@ -13526,23 +13954,28 @@ fn exec_bushy_plan(
                                     }
                                     let k = lo + idx as i64;
                                     if inner_lo <= inner_hi && k >= inner_lo && k <= inner_hi {
-                                        gvals[0] = OwnedVal::Int(k);
-                                        if !agg_specs.is_empty() {
-                                            avals[0] = st0.finalize(op0);
+                                        if defer_for_self_sum {
+                                            deferred_int
+                                                .push((k, [st0, CompactNumAgg::default()]));
+                                        } else {
+                                            gvals[0] = OwnedVal::Int(k);
+                                            if !agg_specs.is_empty() {
+                                                avals[0] = st0.finalize(op0);
+                                            }
+                                            if let Some(ref hc) = having_compiled
+                                                && !matches!(
+                                                    hc.eval(&gvals, &avals),
+                                                    OwnedVal::Bool(true)
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            let row: Vec<OwnedVal> = post_selects
+                                                .iter()
+                                                .map(|pe| pe.eval(&gvals, &avals))
+                                                .collect();
+                                            out_seg.push(row);
                                         }
-                                        if let Some(ref hc) = having_compiled
-                                            && !matches!(
-                                                hc.eval(&gvals, &avals),
-                                                OwnedVal::Bool(true)
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                        let row: Vec<OwnedVal> = post_selects
-                                            .iter()
-                                            .map(|pe| pe.eval(&gvals, &avals))
-                                            .collect();
-                                        out_seg.push(row);
                                     } else {
                                         boundary.push((k, [st0, CompactNumAgg::default()]));
                                     }
@@ -13577,44 +14010,57 @@ fn exec_bushy_plan(
                                 }
                                 for (k, st_arr) in lmap {
                                     if inner_lo <= inner_hi && k >= inner_lo && k <= inner_hi {
-                                        gvals[0] = OwnedVal::Int(k);
-                                        if !agg_specs.is_empty() {
-                                            avals[0] = st_arr[0].finalize(op0);
+                                        if defer_for_self_sum {
+                                            deferred_int.push((k, st_arr));
+                                        } else {
+                                            gvals[0] = OwnedVal::Int(k);
+                                            if !agg_specs.is_empty() {
+                                                avals[0] = st_arr[0].finalize(op0);
+                                            }
+                                            if agg_specs.len() == 2 {
+                                                avals[1] = st_arr[1].finalize(op1);
+                                            }
+                                            if let Some(ref hc) = having_compiled
+                                                && !matches!(
+                                                    hc.eval(&gvals, &avals),
+                                                    OwnedVal::Bool(true)
+                                                )
+                                            {
+                                                continue;
+                                            }
+                                            let row: Vec<OwnedVal> = post_selects
+                                                .iter()
+                                                .map(|pe| pe.eval(&gvals, &avals))
+                                                .collect();
+                                            out_seg.push(row);
                                         }
-                                        if agg_specs.len() == 2 {
-                                            avals[1] = st_arr[1].finalize(op1);
-                                        }
-                                        if let Some(ref hc) = having_compiled
-                                            && !matches!(
-                                                hc.eval(&gvals, &avals),
-                                                OwnedVal::Bool(true)
-                                            )
-                                        {
-                                            continue;
-                                        }
-                                        let row: Vec<OwnedVal> = post_selects
-                                            .iter()
-                                            .map(|pe| pe.eval(&gvals, &avals))
-                                            .collect();
-                                        out_seg.push(row);
                                     } else {
                                         boundary.push((k, st_arr));
                                     }
                                 }
                             }
-                            Some((out_seg, boundary))
+                            Some((out_seg, deferred_int, boundary))
                         })
                         .collect();
 
                     let seg_parts = seg_parts?;
                     let mut bmap: FxMap<i64, [CompactNumAgg; 2]> = FxMap::default();
                     let mut total_out: usize = 0;
-                    for (sr, _) in &seg_parts {
+                    for (sr, _, _) in &seg_parts {
                         total_out += sr.len();
                     }
                     let mut out_owned: Vec<Vec<OwnedVal>> = Vec::with_capacity(total_out + 64);
-                    for (sr, bvec) in seg_parts {
+                    let mut all_deferred: Vec<Vec<(i64, [CompactNumAgg; 2])>> =
+                        Vec::with_capacity(if defer_for_self_sum {
+                            seg_parts.len()
+                        } else {
+                            0
+                        });
+                    for (sr, dvec, bvec) in seg_parts {
                         out_owned.extend(sr);
+                        if !dvec.is_empty() {
+                            all_deferred.push(dvec);
+                        }
                         for (k, st_arr) in bvec {
                             let dst = bmap.entry(k).or_default();
                             if !agg_specs.is_empty() {
@@ -13625,7 +14071,58 @@ fn exec_bushy_plan(
                             }
                         }
                     }
-                    if !bmap.is_empty() {
+                    if let Some((sum_ai, cmp_op, scale_f)) = self_sum_threshold {
+                        let mut total_agg = CompactNumAgg::default();
+                        for dvec in &all_deferred {
+                            for &(_, ref st_arr) in dvec {
+                                total_agg.merge(st_arr[sum_ai]);
+                            }
+                        }
+                        for st_arr in bmap.values() {
+                            total_agg.merge(st_arr[sum_ai]);
+                        }
+                        if total_agg.cnt > 0 {
+                            let mut gvals = vec![OwnedVal::Null; 1];
+                            let mut avals = vec![OwnedVal::Null; agg_specs.len()];
+                            for dvec in all_deferred {
+                                for (k, st_arr) in dvec {
+                                    if !check_self_sum(&st_arr, &total_agg, sum_ai, cmp_op, scale_f)
+                                    {
+                                        continue;
+                                    }
+                                    gvals[0] = OwnedVal::Int(k);
+                                    if !agg_specs.is_empty() {
+                                        avals[0] = st_arr[0].finalize(op0);
+                                    }
+                                    if agg_specs.len() == 2 {
+                                        avals[1] = st_arr[1].finalize(op1);
+                                    }
+                                    let row: Vec<OwnedVal> = post_selects
+                                        .iter()
+                                        .map(|pe| pe.eval(&gvals, &avals))
+                                        .collect();
+                                    out_owned.push(row);
+                                }
+                            }
+                            for (k, st_arr) in bmap {
+                                if !check_self_sum(&st_arr, &total_agg, sum_ai, cmp_op, scale_f) {
+                                    continue;
+                                }
+                                gvals[0] = OwnedVal::Int(k);
+                                if !agg_specs.is_empty() {
+                                    avals[0] = st_arr[0].finalize(op0);
+                                }
+                                if agg_specs.len() == 2 {
+                                    avals[1] = st_arr[1].finalize(op1);
+                                }
+                                let row: Vec<OwnedVal> = post_selects
+                                    .iter()
+                                    .map(|pe| pe.eval(&gvals, &avals))
+                                    .collect();
+                                out_owned.push(row);
+                            }
+                        }
+                    } else if !bmap.is_empty() {
                         let mut gvals = vec![OwnedVal::Null; 1];
                         let mut avals = vec![OwnedVal::Null; agg_specs.len()];
                         for (k, st_arr) in bmap {
@@ -13661,7 +14158,7 @@ fn exec_bushy_plan(
                     return Some((out_names, final_rows));
                 }
 
-                // Fast Path A0b: Small-Bounded Integer Domain Flat-Array `GROUP BY` (`Q15` `revenue0`: `l_suppkey` `1..100,000` -> `0` `FxMap`s, `0` 64-shard merges!)
+                // Fast Path A0b: Small-Bounded Integer Domain Flat-Array `GROUP BY` (`Q15` `revenue0` & `Q11` `SF=1.0`: `1..200,000` -> `0` `FxMap`s, `0` 64-shard merges!)
                 if branches.is_empty()
                     && let Some((lo_k, hi_k)) =
                         rels[probe_ri].rel.col_nonnull_int_bounds(&probe_col_vec[grp_pci])
@@ -13820,11 +14317,32 @@ fn exec_bushy_plan(
                                 }
                             }
                         }
+                        let a0b_total_agg = self_sum_threshold.map(|(sum_ai, _, _)| {
+                            let mut tot = CompactNumAgg::default();
+                            for (idx, &is_seen) in merged_seen.iter().enumerate() {
+                                if is_seen {
+                                    tot.merge(merged_flat[idx][sum_ai]);
+                                }
+                            }
+                            tot
+                        });
                         let mut out_owned: Vec<Vec<OwnedVal>> = Vec::new();
                         let mut gvals = vec![OwnedVal::Null; 1];
                         let mut avals = vec![OwnedVal::Null; agg_specs.len()];
                         for (idx, is_seen) in merged_seen.into_iter().enumerate() {
                             if !is_seen {
+                                continue;
+                            }
+                            if let (Some((sum_ai, cmp_op, scale_f)), Some(tot_agg)) =
+                                (self_sum_threshold, &a0b_total_agg)
+                                && !check_self_sum(
+                                    &merged_flat[idx],
+                                    tot_agg,
+                                    sum_ai,
+                                    cmp_op,
+                                    scale_f,
+                                )
+                            {
                                 continue;
                             }
                             gvals[0] = OwnedVal::Int(lo_k + idx as i64);
@@ -13963,7 +14481,7 @@ fn exec_bushy_plan(
                 }
                 drop(worker_shards);
 
-                let shard_rows: Vec<Vec<Vec<OwnedVal>>> = by_shard
+                let merged_shards: Vec<FxMap<Option<i64>, [CompactNumAgg; 2]>> = by_shard
                     .into_par_iter()
                     .map(|mut part_maps| {
                         let mut merged: FxMap<Option<i64>, [CompactNumAgg; 2]> =
@@ -13979,10 +14497,33 @@ fn exec_bushy_plan(
                                 }
                             }
                         }
+                        merged
+                    })
+                    .collect();
+
+                let a1_total_agg = self_sum_threshold.map(|(sum_ai, _, _)| {
+                    let mut tot = CompactNumAgg::default();
+                    for m in &merged_shards {
+                        for st_arr in m.values() {
+                            tot.merge(st_arr[sum_ai]);
+                        }
+                    }
+                    tot
+                });
+
+                let shard_rows: Vec<Vec<Vec<OwnedVal>>> = merged_shards
+                    .into_par_iter()
+                    .map(|merged| {
                         let mut out_sh: Vec<Vec<OwnedVal>> = Vec::new();
                         let mut gvals = vec![OwnedVal::Null; 1];
                         let mut avals = vec![OwnedVal::Null; agg_specs.len()];
                         for (gk, st_arr) in merged {
+                            if let (Some((sum_ai, cmp_op, scale_f)), Some(tot_agg)) =
+                                (self_sum_threshold, &a1_total_agg)
+                                && !check_self_sum(&st_arr, tot_agg, sum_ai, cmp_op, scale_f)
+                            {
+                                continue;
+                            }
                             gvals[0] = gk.map_or(OwnedVal::Null, OwnedVal::Int);
                             if !agg_specs.is_empty() {
                                 avals[0] = st_arr[0].finalize(op0);
@@ -14021,6 +14562,9 @@ fn exec_bushy_plan(
                     })
                     .collect();
                 return Some((out_names, final_rows));
+            }
+            if self_sum_threshold.is_some() {
+                return None;
             }
 
             // Fast Path A2: Low-Cardinality Dictionary Flat-Table `GROUP BY` (`Q01`: 60M rows, 2 char dict cols, 8 numeric aggs -> 0 `Arc<str>` allocations & 0 hashing!)

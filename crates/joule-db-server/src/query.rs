@@ -280,6 +280,40 @@ pub trait QueryExecutor: Send + Sync {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sync_dbsp_join_tables(
+        &self,
+        _session: &str,
+        _left_spec: (&str, &str, &str, &str, &str),
+        _right_spec: (&str, &str, &str, &str, &str),
+        _measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        _use_right_group_key: bool,
+        _verify_exact: Option<bool>,
+        _session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspJoinSyncReceipt, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "sync_dbsp_join_tables unsupported on this executor",
+        ))
+    }
+
+    fn dbsp_cdc_watcher_stats(&self) -> Vec<crate::amorphic_adapter::DbspCdcTableStats> {
+        Vec::new()
+    }
+
+    fn build_range_filter_from_table(
+        &self,
+        _filter_name: &str,
+        _table: &str,
+        _column: &str,
+        _partition_rows: usize,
+        _resolution_bits: u8,
+        _session_id: Option<&str>,
+    ) -> Result<joule_db_query::range_filter::RangeFilterIndexStats, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "build_range_filter_from_table unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -573,6 +607,9 @@ pub struct SotaFrontierRuntime {
         std::sync::RwLock<HashMap<String, joule_db_query::abacus_bandit::AbacusBanditSession>>,
     pub roaring_bitmaps:
         std::sync::RwLock<HashMap<String, joule_db_query::roaring_hybrid::RoaringBitmap32>>,
+    pub range_filters: std::sync::RwLock<
+        HashMap<String, joule_db_query::range_filter::SegmentedRangeFilterIndex>,
+    >,
 }
 
 impl SimpleQueryExecutor {
@@ -2493,8 +2530,204 @@ impl SimpleQueryExecutor {
         Ok(out)
     }
 
-    /// Execute Automatic Base-Table Snapshot-Diff `DBSP` Z-Set Join IVM TVF:
-    /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'])`
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_dbsp_join_tables_impl(
+        &self,
+        session: &str,
+        left_spec: (&str, &str, &str, &str, &str),
+        right_spec: (&str, &str, &str, &str, &str),
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        use_right_group_key: bool,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspJoinSyncReceipt, QueryErrorResponse> {
+        let clean = |raw: &str| -> String {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let l_tbl = clean(left_spec.0);
+        let l_id = clean(left_spec.1);
+        let l_jk = clean(left_spec.2);
+        let l_gk = clean(left_spec.3);
+        let l_mc = clean(left_spec.4);
+        let r_tbl = clean(right_spec.0);
+        let r_id = clean(right_spec.1);
+        let r_jk = clean(right_spec.2);
+        let r_gk = clean(right_spec.3);
+        let r_mc = clean(right_spec.4);
+        if l_tbl.is_empty()
+            || l_id.is_empty()
+            || l_jk.is_empty()
+            || l_gk.is_empty()
+            || l_mc.is_empty()
+            || r_tbl.is_empty()
+            || r_id.is_empty()
+            || r_jk.is_empty()
+            || r_gk.is_empty()
+            || r_mc.is_empty()
+        {
+            return Err(QueryErrorResponse::execution_error(
+                "DBSP_JOIN_SYNC table and column identifiers must be non-empty alphanumeric names",
+            ));
+        }
+
+        let cdc_eligible = session_id.is_none()
+            && self.amorphic.get_view(&l_tbl).is_none()
+            && self.amorphic.get_view(&r_tbl).is_none();
+
+        if cdc_eligible {
+            let matching_cursors = {
+                let rreg = self
+                    .sota_frontier
+                    .dbsp_join_ivm
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                rreg.get(session).and_then(|sess| {
+                    let (lc, rc) = sess.cdc_cursors();
+                    match (lc, rc) {
+                        (Some(l_cur), Some(r_cur))
+                            if l_cur.matches_spec(&l_tbl, &l_id, &l_jk, &l_gk, &l_mc)
+                                && r_cur.matches_spec(&r_tbl, &r_id, &r_jk, &r_gk, &r_mc) =>
+                        {
+                            Some((l_cur.clone(), r_cur.clone()))
+                        }
+                        _ => None,
+                    }
+                })
+            };
+
+            if let Some((l_cur, r_cur)) = matching_cursors
+                && let Some((new_l_seq, l_trans)) = self.amorphic.drain_dbsp_cdc_transitions(&l_cur)
+                && let Some((new_r_seq, r_trans)) = self.amorphic.drain_dbsp_cdc_transitions(&r_cur)
+            {
+                let mut wreg = self
+                    .sota_frontier
+                    .dbsp_join_ivm
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let sess = wreg.entry(session.to_string()).or_insert_with(|| {
+                    joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(
+                        measure_op,
+                        use_right_group_key,
+                    )
+                });
+                let eff_verify =
+                    verify_exact.unwrap_or_else(|| sess.total_active_rows() <= 4_096);
+                return Ok(sess.apply_cdc_transitions(
+                    &l_trans,
+                    new_l_seq,
+                    &r_trans,
+                    new_r_seq,
+                    eff_verify,
+                ));
+            }
+
+            let (next_l, l_cur) = self
+                .amorphic
+                .seed_dbsp_watch_and_tuples(&l_tbl, &l_id, &l_jk, &l_gk, &l_mc)
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+            let (next_r, r_cur) = self
+                .amorphic
+                .seed_dbsp_watch_and_tuples(&r_tbl, &r_id, &r_jk, &r_gk, &r_mc)
+                .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+
+            let mut wreg = self
+                .sota_frontier
+                .dbsp_join_ivm
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let already_existed = wreg.contains_key(session);
+            let sess = wreg.entry(session.to_string()).or_insert_with(|| {
+                joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(
+                    measure_op,
+                    use_right_group_key,
+                )
+            });
+            sess.set_cdc_cursors(Some(l_cur), Some(r_cur));
+            let eff_verify = verify_exact
+                .unwrap_or_else(|| next_l.len().saturating_add(next_r.len()) <= 4_096);
+            let mode = if already_existed {
+                "snapshot_resync"
+            } else {
+                "initial_seed_snapshot"
+            };
+            return Ok(sess.sync_snapshots_with_mode(&next_l, &next_r, eff_verify, mode));
+        }
+
+        let next_left =
+            Self::read_table_as_dbsp_tuples(self, &l_tbl, &l_id, &l_jk, &l_gk, &l_mc, session_id)?;
+        let next_right =
+            Self::read_table_as_dbsp_tuples(self, &r_tbl, &r_id, &r_jk, &r_gk, &r_mc, session_id)?;
+        let mut wreg = self
+            .sota_frontier
+            .dbsp_join_ivm
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let sess = wreg.entry(session.to_string()).or_insert_with(|| {
+            joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(measure_op, use_right_group_key)
+        });
+        sess.clear_cdc_cursors();
+        let eff_verify =
+            verify_exact.unwrap_or_else(|| next_left.len().saturating_add(next_right.len()) <= 4_096);
+        Ok(sess.sync_snapshots(&next_left, &next_right, eff_verify))
+    }
+
+    pub fn build_range_filter_from_table_impl(
+        &self,
+        filter_name: &str,
+        table: &str,
+        column: &str,
+        partition_rows: usize,
+        resolution_bits: u8,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::range_filter::RangeFilterIndexStats, QueryErrorResponse> {
+        let clean = |raw: &str| -> String {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let tbl = clean(table);
+        let col = clean(column);
+        if filter_name.trim().is_empty() || tbl.is_empty() || col.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "Range filter name, table, and column must be non-empty",
+            ));
+        }
+        let resp = self.execute(&QueryRequest {
+            sql: format!("SELECT {col} FROM {tbl}"),
+            session_id: session_id.map(String::from),
+            ..Default::default()
+        })?;
+        let mut keys = Vec::with_capacity(resp.rows.len());
+        for row in &resp.rows {
+            if let Some(cell) = row.first() {
+                if let Some(iv) = cell
+                    .as_i64()
+                    .or_else(|| cell.as_f64().map(|f| f as i64))
+                    .or_else(|| cell.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                {
+                    keys.push(iv);
+                }
+            }
+        }
+        let idx = joule_db_query::range_filter::SegmentedRangeFilterIndex::build_partitioned(
+            &keys,
+            partition_rows,
+            resolution_bits,
+        );
+        let stats = idx.stats();
+        let mut wmap = self
+            .sota_frontier
+            .range_filters
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        wmap.insert(filter_name.trim().to_string(), idx);
+        Ok(stats)
+    }
+
+    /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
+    /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])`
     pub fn try_execute_dbsp_join_sync_sql(
         &self,
         sql: &str,
@@ -2512,54 +2745,49 @@ impl SimpleQueryExecutor {
             Ok(v) => v,
             Err(e) => return Some(Err(e)),
         };
-        if raw_args.len() < 11 || raw_args.len() > 12 {
+        if raw_args.len() < 11 || raw_args.len() > 13 {
             return Some(Err(QueryErrorResponse {
                 code: "42601".to_string(),
-                message: "DBSP_JOIN_SYNC expects 11 or 12 arguments: DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'])".to_string(),
+                message: "DBSP_JOIN_SYNC expects 11 to 13 arguments: DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])".to_string(),
                 line: None,
                 column: None,
             }));
         }
         let sess_name = raw_args[0].trim();
-        let next_left = match Self::read_table_as_dbsp_tuples(
-            self,
-            raw_args[1].trim(),
-            raw_args[2].trim(),
-            raw_args[3].trim(),
-            raw_args[4].trim(),
-            raw_args[5].trim(),
-            session_id,
-        ) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
-        let next_right = match Self::read_table_as_dbsp_tuples(
-            self,
-            raw_args[6].trim(),
-            raw_args[7].trim(),
-            raw_args[8].trim(),
-            raw_args[9].trim(),
-            raw_args[10].trim(),
-            session_id,
-        ) {
-            Ok(v) => v,
-            Err(e) => return Some(Err(e)),
-        };
         let mop = raw_args
             .get(11)
             .map(|s| joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str(s))
             .unwrap_or_default();
-        let sync_rec = {
-            let mut wreg = self
-                .sota_frontier
-                .dbsp_join_ivm
-                .write()
-                .unwrap_or_else(|p| p.into_inner());
-            let sess = wreg
-                .entry(sess_name.to_string())
-                .or_insert_with(|| joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, true));
-            sess.sync_snapshots(&next_left, &next_right, true)
+        let verify_opt = raw_args.get(12).and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Some(true),
+            "false" | "0" | "no" => Some(false),
+            _ => None,
+        });
+        let sync_rec = match self.sync_dbsp_join_tables_impl(
+            sess_name,
+            (
+                raw_args[1].trim(),
+                raw_args[2].trim(),
+                raw_args[3].trim(),
+                raw_args[4].trim(),
+                raw_args[5].trim(),
+            ),
+            (
+                raw_args[6].trim(),
+                raw_args[7].trim(),
+                raw_args[8].trim(),
+                raw_args[9].trim(),
+                raw_args[10].trim(),
+            ),
+            mop,
+            true,
+            verify_opt,
+            session_id,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
         };
+        let sync_mode = sync_rec.sync_mode.clone();
         let dr = sync_rec.delta_receipt;
         let max_err = dr.max_abs_error_vs_full_join.unwrap_or(0.0);
         let total_diff = (sync_rec.left_inserted
@@ -2584,6 +2812,11 @@ impl SimpleQueryExecutor {
                 ]
             })
             .collect();
+        let algo = if sync_mode == "cdc_zero_scan" {
+            "VLDB2023_DBSP_ZeroScan_CDC_ZSet_IVM"
+        } else {
+            "VLDB2023_DBSP_Auto_Table_Sync_ZSet_IVM"
+        };
         Some(Ok(QueryResponse {
             columns: vec![
                 "group_key".to_string(),
@@ -2603,7 +2836,155 @@ impl SimpleQueryExecutor {
             energy_joules: None,
             power_watts: None,
             device_target: None,
-            algorithm_type: Some("VLDB2023_DBSP_Auto_Table_Sync_ZSet_IVM".to_string()),
+            algorithm_type: Some(algo.to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Succinct Block-Contracted Elias-Fano Range Filter (`Grafite` / `SuRF`-class) TVF:
+    /// `SELECT * FROM RANGE_FILTER_PROBE('filter_or_tbl.col', lo, hi [, 'key_spec' [, resolution_bits [, partition_rows]]])`
+    pub fn try_execute_range_filter_probe_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        use joule_db_query::range_filter::SegmentedRangeFilterIndex;
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "range_filter_probe")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 3 || raw_args.len() > 6 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "RANGE_FILTER_PROBE expects 3 to 6 arguments: RANGE_FILTER_PROBE('name_or_table.col', lo, hi [, 'key_spec' [, resolution_bits [, partition_rows]]])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let name = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse {
+                code: "22P02".to_string(),
+                message: "RANGE_FILTER_PROBE second argument `lo` must be a 64-bit integer".to_string(),
+                line: None,
+                column: None,
+            }));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse {
+                code: "22P02".to_string(),
+                message: "RANGE_FILTER_PROBE third argument `hi` must be a 64-bit integer".to_string(),
+                line: None,
+                column: None,
+            }));
+        };
+        let spec_opt = raw_args
+            .get(3)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let res_bits = raw_args
+            .get(4)
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(10);
+        let part_rows = raw_args
+            .get(5)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+
+        let existing_probe = {
+            let rmap = self
+                .sota_frontier
+                .range_filters
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            rmap.get(name).map(|idx| idx.probe_range(lo, hi))
+        };
+
+        let receipt = if let Some(p) = existing_probe {
+            p
+        } else if let Some(spec) = spec_opt {
+            let keys = SegmentedRangeFilterIndex::parse_key_spec(spec);
+            let idx = SegmentedRangeFilterIndex::build_partitioned(&keys, part_rows, res_bits);
+            let p = idx.probe_range(lo, hi);
+            let mut wmap = self
+                .sota_frontier
+                .range_filters
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wmap.insert(name.to_string(), idx);
+            p
+        } else if let Some((tbl, col)) = name.split_once('.') {
+            if let Err(e) = self.build_range_filter_from_table_impl(
+                name,
+                tbl,
+                col,
+                if part_rows == 0 { 1_024 } else { part_rows },
+                res_bits,
+                session_id,
+            ) {
+                return Some(Err(e));
+            }
+            let rmap = self
+                .sota_frontier
+                .range_filters
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            match rmap.get(name) {
+                Some(idx) => idx.probe_range(lo, hi),
+                None => {
+                    return Some(Err(QueryErrorResponse::execution_error(
+                        "Failed to materialize range filter",
+                    )));
+                }
+            }
+        } else {
+            return Some(Err(QueryErrorResponse::execution_error(&format!(
+                "RANGE_FILTER_PROBE: filter '{name}' is not registered (pass 'table.column' or 4th arg 'key_spec')"
+            ))));
+        };
+
+        let row = vec![
+            serde_json::json!(name),
+            serde_json::json!(receipt.may_contain),
+            serde_json::json!(receipt.total_keys as i64),
+            serde_json::json!(receipt.total_partitions as i64),
+            serde_json::json!(receipt.candidate_partitions.len() as i64),
+            serde_json::json!(receipt.pruned_partitions as i64),
+            serde_json::json!(receipt.zonemap_candidate_partitions as i64),
+            serde_json::json!(receipt.bits_per_key),
+            serde_json::json!(receipt.narrow_fpr_bound),
+        ];
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "filter_name".to_string(),
+                "may_contain".to_string(),
+                "total_keys".to_string(),
+                "total_partitions".to_string(),
+                "candidate_partitions".to_string(),
+                "pruned_partitions".to_string(),
+                "zonemap_candidates".to_string(),
+                "bits_per_key".to_string(),
+                "narrow_fpr_bound".to_string(),
+            ],
+            rows: vec![row],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2024_Grafite_EliasFano_RangeFilter".to_string()),
             session_id: session_id.map(String::from),
             viz_hint: None,
             energy_receipt: None,
@@ -3124,6 +3505,50 @@ impl QueryExecutor for SimpleQueryExecutor {
 
     fn sota_frontier_runtime(&self) -> Option<Arc<SotaFrontierRuntime>> {
         Some(self.sota_frontier.clone())
+    }
+
+    fn sync_dbsp_join_tables(
+        &self,
+        session: &str,
+        left_spec: (&str, &str, &str, &str, &str),
+        right_spec: (&str, &str, &str, &str, &str),
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        use_right_group_key: bool,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspJoinSyncReceipt, QueryErrorResponse> {
+        self.sync_dbsp_join_tables_impl(
+            session,
+            left_spec,
+            right_spec,
+            measure_op,
+            use_right_group_key,
+            verify_exact,
+            session_id,
+        )
+    }
+
+    fn dbsp_cdc_watcher_stats(&self) -> Vec<crate::amorphic_adapter::DbspCdcTableStats> {
+        self.amorphic.dbsp_cdc_watcher_stats()
+    }
+
+    fn build_range_filter_from_table(
+        &self,
+        filter_name: &str,
+        table: &str,
+        column: &str,
+        partition_rows: usize,
+        resolution_bits: u8,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::range_filter::RangeFilterIndexStats, QueryErrorResponse> {
+        self.build_range_filter_from_table_impl(
+            filter_name,
+            table,
+            column,
+            partition_rows,
+            resolution_bits,
+            session_id,
+        )
     }
 
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -4890,6 +5315,22 @@ impl SimpleQueryExecutor {
                 if let Some(ri_res) = self.try_execute_roaring_intersect_sql(&effective_sql, start)
                 {
                     return ri_res;
+                }
+            }
+
+            // Native Succinct Elias-Fano Range Filter (`Grafite` / `SuRF`-class) TVF (`SELECT * FROM RANGE_FILTER_PROBE(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"range_filter_probe(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(rf_res) = self.try_execute_range_filter_probe_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return rf_res;
                 }
             }
         }

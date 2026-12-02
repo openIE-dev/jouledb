@@ -125,8 +125,37 @@ pub struct DbspJoinDeltaReceipt {
     pub max_abs_error_vs_full_join: Option<f64>,
 }
 
-/// Receipt produced when synchronizing live base-table snapshots (`INSERT`/`UPDATE`/`DELETE`)
-/// automatically into signed Z-set deltas without manual delta construction.
+/// Per-side CDC watermark cursor bound to `(table, id_col, join_col, group_col, measure_col)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbspTableCdcCursor {
+    pub table: String,
+    pub id_col: String,
+    pub join_col: String,
+    pub group_col: String,
+    pub measure_col: String,
+    pub epoch: u64,
+    pub next_seq: u64,
+}
+
+impl DbspTableCdcCursor {
+    pub fn matches_spec(
+        &self,
+        table: &str,
+        id_col: &str,
+        join_col: &str,
+        group_col: &str,
+        measure_col: &str,
+    ) -> bool {
+        self.table == table
+            && self.id_col == id_col
+            && self.join_col == join_col
+            && self.group_col == group_col
+            && self.measure_col == measure_col
+    }
+}
+
+/// Receipt produced when synchronizing live base-table snapshots or zero-scan CDC deltas
+/// (`INSERT`/`UPDATE`/`DELETE`) automatically into signed Z-set deltas.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DbspJoinSyncReceipt {
     pub left_inserted: usize,
@@ -137,6 +166,10 @@ pub struct DbspJoinSyncReceipt {
     pub right_updated: usize,
     pub right_deleted: usize,
     pub right_unchanged: usize,
+    #[serde(default)]
+    pub sync_mode: String,
+    #[serde(default)]
+    pub cdc_events_drained: usize,
     pub delta_receipt: DbspJoinDeltaReceipt,
 }
 
@@ -154,6 +187,8 @@ pub struct DbspJoinIvmSession {
     right_rows: usize,
     /// Incremental `GROUP BY` state: `group_key -> (net_multiplicity, weighted_sum)`.
     group_state: BTreeMap<String, (i64, f64)>,
+    left_cdc_cursor: Option<DbspTableCdcCursor>,
+    right_cdc_cursor: Option<DbspTableCdcCursor>,
 }
 
 impl DbspJoinIvmSession {
@@ -167,7 +202,31 @@ impl DbspJoinIvmSession {
             left_rows: 0,
             right_rows: 0,
             group_state: BTreeMap::new(),
+            left_cdc_cursor: None,
+            right_cdc_cursor: None,
         }
+    }
+
+    pub fn total_active_rows(&self) -> usize {
+        self.left_rows.saturating_add(self.right_rows)
+    }
+
+    pub fn cdc_cursors(&self) -> (Option<&DbspTableCdcCursor>, Option<&DbspTableCdcCursor>) {
+        (self.left_cdc_cursor.as_ref(), self.right_cdc_cursor.as_ref())
+    }
+
+    pub fn set_cdc_cursors(
+        &mut self,
+        left: Option<DbspTableCdcCursor>,
+        right: Option<DbspTableCdcCursor>,
+    ) {
+        self.left_cdc_cursor = left;
+        self.right_cdc_cursor = right;
+    }
+
+    pub fn clear_cdc_cursors(&mut self) {
+        self.left_cdc_cursor = None;
+        self.right_cdc_cursor = None;
     }
 
     fn coalesce_delta_map(deltas: &[DbspZTuple]) -> BTreeMap<String, Vec<DbspZTuple>> {
@@ -477,6 +536,16 @@ impl DbspJoinIvmSession {
         next_right: &[DbspZTuple],
         verify_exact: bool,
     ) -> DbspJoinSyncReceipt {
+        self.sync_snapshots_with_mode(next_left, next_right, verify_exact, "snapshot_diff")
+    }
+
+    pub fn sync_snapshots_with_mode(
+        &mut self,
+        next_left: &[DbspZTuple],
+        next_right: &[DbspZTuple],
+        verify_exact: bool,
+        mode: &str,
+    ) -> DbspJoinSyncReceipt {
         let (dl, l_ins, l_upd, l_del, l_unc) = Self::diff_snapshot_side(&self.left_index, next_left);
         let (dr, r_ins, r_upd, r_del, r_unc) =
             Self::diff_snapshot_side(&self.right_index, next_right);
@@ -490,6 +559,129 @@ impl DbspJoinIvmSession {
             right_updated: r_upd,
             right_deleted: r_del,
             right_unchanged: r_unc,
+            sync_mode: mode.to_string(),
+            cdc_events_drained: 0,
+            delta_receipt,
+        }
+    }
+
+    fn coalesce_cdc_side(
+        prev_active_rows: usize,
+        transitions: &[(Option<DbspZTuple>, Option<DbspZTuple>)],
+    ) -> (Vec<DbspZTuple>, usize, usize, usize, usize) {
+        if transitions.is_empty() {
+            return (Vec::new(), 0, 0, 0, prev_active_rows);
+        }
+        let mut by_rid: BTreeMap<String, (Option<DbspZTuple>, Option<DbspZTuple>)> =
+            BTreeMap::new();
+        let mut apply_one = |rid: String,
+                             old_opt: Option<DbspZTuple>,
+                             new_opt: Option<DbspZTuple>| {
+            by_rid
+                .entry(rid)
+                .and_modify(|e| {
+                    e.1 = new_opt.clone();
+                })
+                .or_insert((old_opt, new_opt));
+        };
+
+        for (old_opt, new_opt) in transitions {
+            match (old_opt, new_opt) {
+                (Some(old_t), Some(new_t)) if old_t.row_id != new_t.row_id => {
+                    apply_one(old_t.row_id.clone(), Some(old_t.clone()), None);
+                    apply_one(new_t.row_id.clone(), None, Some(new_t.clone()));
+                }
+                (Some(old_t), new_other) => {
+                    apply_one(
+                        old_t.row_id.clone(),
+                        Some(old_t.clone()),
+                        new_other.clone(),
+                    );
+                }
+                (None, Some(new_t)) => {
+                    apply_one(new_t.row_id.clone(), None, Some(new_t.clone()));
+                }
+                (None, None) => {}
+            }
+        }
+
+        let mut deltas = Vec::with_capacity(by_rid.len() * 2);
+        let mut inserted = 0usize;
+        let mut updated = 0usize;
+        let mut deleted = 0usize;
+
+        for (rid, (init_old, final_new)) in by_rid {
+            match (init_old, final_new) {
+                (None, Some(nxt)) if nxt.weight != 0 => {
+                    inserted += 1;
+                    deltas.push(nxt);
+                }
+                (Some(old), None) if old.weight != 0 => {
+                    deleted += 1;
+                    deltas.push(DbspZTuple {
+                        row_id: rid,
+                        join_key: old.join_key,
+                        group_key: old.group_key,
+                        measure: old.measure,
+                        weight: -old.weight,
+                    });
+                }
+                (Some(old), Some(nxt)) => {
+                    let same_jk = old.join_key == nxt.join_key;
+                    let same_gk = old.group_key == nxt.group_key;
+                    let same_w = old.weight == nxt.weight;
+                    let same_m = (old.measure - nxt.measure).abs() <= 1e-12;
+                    if !(same_jk && same_gk && same_w && same_m) {
+                        updated += 1;
+                        deltas.push(DbspZTuple {
+                            row_id: rid,
+                            join_key: old.join_key,
+                            group_key: old.group_key,
+                            measure: old.measure,
+                            weight: -old.weight,
+                        });
+                        deltas.push(nxt);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let unchanged = prev_active_rows.saturating_sub(updated.saturating_add(deleted));
+        (deltas, inserted, updated, deleted, unchanged)
+    }
+
+    /// Apply zero-scan $O(|\Delta L| + |\Delta R|)$ CDC row transitions (`(old_tuple, new_tuple)`)
+    /// directly without scanning base tables, advancing both sides' CDC sequence cursors.
+    pub fn apply_cdc_transitions(
+        &mut self,
+        left_transitions: &[(Option<DbspZTuple>, Option<DbspZTuple>)],
+        new_left_seq: u64,
+        right_transitions: &[(Option<DbspZTuple>, Option<DbspZTuple>)],
+        new_right_seq: u64,
+        verify_exact: bool,
+    ) -> DbspJoinSyncReceipt {
+        let prev_l = self.left_rows;
+        let prev_r = self.right_rows;
+        let (dl, l_ins, l_upd, l_del, l_unc) = Self::coalesce_cdc_side(prev_l, left_transitions);
+        let (dr, r_ins, r_upd, r_del, r_unc) = Self::coalesce_cdc_side(prev_r, right_transitions);
+        if let Some(ref mut lc) = self.left_cdc_cursor {
+            lc.next_seq = new_left_seq;
+        }
+        if let Some(ref mut rc) = self.right_cdc_cursor {
+            rc.next_seq = new_right_seq;
+        }
+        let delta_receipt = self.apply_deltas(&dl, &dr, verify_exact);
+        DbspJoinSyncReceipt {
+            left_inserted: l_ins,
+            left_updated: l_upd,
+            left_deleted: l_del,
+            left_unchanged: l_unc,
+            right_inserted: r_ins,
+            right_updated: r_upd,
+            right_deleted: r_del,
+            right_unchanged: r_unc,
+            sync_mode: "cdc_zero_scan".to_string(),
+            cdc_events_drained: left_transitions.len() + right_transitions.len(),
             delta_receipt,
         }
     }

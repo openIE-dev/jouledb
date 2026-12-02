@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.38.0
+ * @openie/jouledb v0.39.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.38.0";
+export const VERSION = "0.39.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -687,6 +687,38 @@ export class JouleDBClient {
       op: options.op ?? "and",
       sample_limit: options.sampleLimit ?? options.sample_limit ?? 32,
     });
+  }
+
+  /** Inspect zero-scan O(|Delta|) DBSP_JOIN_SYNC base-table CDC watcher watermarks. */
+  async dbspCdcWatcherStats() {
+    return this._request("GET", "/api/v1/dbsp/cdc-watchers/stats");
+  }
+
+  /** Build a SIGMOD 2024 Grafite/SuRF-class Elias-Fano SuccinctRangeFilter (0 false negatives). */
+  async rangeFilterBuild(name, options = {}) {
+    return this._request("POST", "/api/v1/index/range-filter/build", {
+      name,
+      keys: options.keys ?? [],
+      spec: options.spec ?? null,
+      table: options.table ?? null,
+      column: options.column ?? null,
+      partition_rows: options.partitionRows ?? options.partition_rows ?? 0,
+      resolution_bits: options.resolutionBits ?? options.resolution_bits ?? 10,
+    });
+  }
+
+  /** Probe a named SuccinctRangeFilter over [lo, hi] with 0 false negatives. */
+  async rangeFilterProbe(name, lo, hi) {
+    return this._request("POST", "/api/v1/index/range-filter/probe", {
+      name,
+      lo,
+      hi,
+    });
+  }
+
+  /** Return the 59-format zero-tag Binary CAS catalog grouped by software domain. */
+  async binaryCasDomainSummary() {
+    return this._request("GET", "/api/v1/world/binary-cas/domain-summary");
   }
 }
 

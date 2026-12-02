@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.38.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.39.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.38.0"
+#define JOULEDB_SDK_VERSION "0.39.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -546,6 +546,56 @@ static inline int jouledb_roaring_intersect_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/index/roaring/intersect", body, out_buf, out_cap);
+}
+
+/* Builds a SIGMOD 2024 Grafite/SuRF-class Elias-Fano SuccinctRangeFilter on 127.0.0.1:`port`. */
+static inline int jouledb_range_filter_build_local(
+    unsigned short port,
+    const char *name,
+    const char *spec,
+    unsigned int partition_rows,
+    unsigned int resolution_bits,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (!spec) spec = "";
+    if (resolution_bits == 0) resolution_bits = 10;
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"spec\":\"%s\",\"partition_rows\":%u,\"resolution_bits\":%u}",
+        name,
+        spec,
+        partition_rows,
+        resolution_bits
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/range-filter/build", body, out_buf, out_cap);
+}
+
+/* Probes a named SuccinctRangeFilter over [lo, hi] with 0 false negatives on 127.0.0.1:`port`. */
+static inline int jouledb_range_filter_probe_local(
+    unsigned short port,
+    const char *name,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    char body[512];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"lo\":%lld,\"hi\":%lld}",
+        name,
+        lo,
+        hi
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/range-filter/probe", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

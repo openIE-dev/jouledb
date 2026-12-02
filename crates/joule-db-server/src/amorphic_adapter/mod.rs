@@ -1039,6 +1039,53 @@ pub(crate) struct EqAggRegistry {
 
 pub(crate) type EqAggShardMap = rustc_hash::FxHashMap<(u32, i64), EqIntBucketAgg>;
 
+/// Maximum per-table CDC ring buffer capacity before falling back to snapshot resync.
+pub const MAX_DBSP_CDC_RING_LEN: usize = 262_144;
+
+/// Captured pre/post field map transition for zero-scan $O(|\Delta|)$ `DBSP_JOIN_SYNC`.
+#[derive(Debug, Clone)]
+pub struct CdcRowEvent {
+    pub seq: u64,
+    pub old_fields: Option<HashMap<String, AmorphicValue>>,
+    pub new_fields: Option<HashMap<String, AmorphicValue>>,
+}
+
+/// Per-table bounded CDC log maintained at zero overhead (`AtomicUsize == 0`) until watched.
+#[derive(Debug, Clone)]
+pub struct TableCdcLog {
+    pub epoch: u64,
+    pub min_seq: u64,
+    pub next_seq: u64,
+    pub total_events_recorded: u64,
+    pub total_events_drained: u64,
+    pub events: std::collections::VecDeque<CdcRowEvent>,
+}
+
+impl Default for TableCdcLog {
+    fn default() -> Self {
+        Self {
+            epoch: 1,
+            min_seq: 0,
+            next_seq: 0,
+            total_events_recorded: 0,
+            total_events_drained: 0,
+            events: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// Telemetry snapshot for active zero-scan `DBSP` table CDC watchers.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct DbspCdcTableStats {
+    pub table: String,
+    pub epoch: u64,
+    pub min_seq: u64,
+    pub next_seq: u64,
+    pub buffered_events: usize,
+    pub total_events_recorded: u64,
+    pub total_events_drained: u64,
+}
+
 pub struct AmorphicTableStorage {
     pub(crate) store: HoloLock,
     db_path: std::path::PathBuf,
@@ -1064,6 +1111,10 @@ pub struct AmorphicTableStorage {
     pub(crate) view_count: std::sync::atomic::AtomicUsize,
     /// Atomic count of active `.jcol` disk-segmented tables (zero-lock OLTP `SELECT` fast-path when `0`).
     pub(crate) disk_col_count: std::sync::atomic::AtomicUsize,
+    /// Atomic count of tables watched by `DBSP_JOIN_SYNC` (`0` = single-load bypass on OLTP DML).
+    pub(crate) dbsp_watched_table_count: std::sync::atomic::AtomicUsize,
+    /// Per-table bounded CDC ring buffers for zero-scan $O(|\Delta|)$ `DBSP_JOIN_SYNC`.
+    pub(crate) dbsp_cdc_watchers: std::sync::RwLock<HashMap<String, TableCdcLog>>,
     /// Columnar snapshots per table, keyed by the store generation they were built at
     col_cache: std::sync::Mutex<
         HashMap<
@@ -1137,6 +1188,8 @@ impl AmorphicTableStorage {
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(init_fts),
             view_count: std::sync::atomic::AtomicUsize::new(init_views),
             disk_col_count: std::sync::atomic::AtomicUsize::new(init_disk_cols),
+            dbsp_watched_table_count: std::sync::atomic::AtomicUsize::new(0),
+            dbsp_cdc_watchers: std::sync::RwLock::new(HashMap::new()),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(recovered_disk),
             view_col_cache: std::sync::Mutex::new(HashMap::new()),
@@ -1164,10 +1217,350 @@ impl AmorphicTableStorage {
             fulltext_index_count: std::sync::atomic::AtomicUsize::new(0),
             view_count: std::sync::atomic::AtomicUsize::new(0),
             disk_col_count: std::sync::atomic::AtomicUsize::new(0),
+            dbsp_watched_table_count: std::sync::atomic::AtomicUsize::new(0),
+            dbsp_cdc_watchers: std::sync::RwLock::new(HashMap::new()),
             col_cache: std::sync::Mutex::new(HashMap::new()),
             disk_cols: std::sync::RwLock::new(HashMap::new()),
             view_col_cache: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    #[inline]
+    pub(crate) fn is_dbsp_watched(&self, table: &str) -> bool {
+        self.dbsp_watched_table_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            && self
+                .dbsp_cdc_watchers
+                .read()
+                .ok()
+                .is_some_and(|w| w.contains_key(table))
+    }
+
+    pub(crate) fn record_to_user_field_map(rec: &AmorphicRecord) -> HashMap<String, AmorphicValue> {
+        let mut out = HashMap::new();
+        for fname in rec.field_names() {
+            if fname != TABLE_FIELD
+                && let Some(v) = rec.get(fname)
+            {
+                out.insert(fname.to_string(), v.clone());
+            }
+        }
+        out
+    }
+
+    pub(crate) fn merged_field_map(
+        old_map: &HashMap<String, AmorphicValue>,
+        updates: &HashMap<String, AmorphicValue>,
+    ) -> HashMap<String, AmorphicValue> {
+        let mut next = old_map.clone();
+        for (k, v) in updates {
+            if k != TABLE_FIELD {
+                next.insert(k.clone(), v.clone());
+            }
+        }
+        next
+    }
+
+    pub(crate) fn record_dbsp_cdc_events(
+        &self,
+        table: &str,
+        transitions: Vec<(
+            Option<HashMap<String, AmorphicValue>>,
+            Option<HashMap<String, AmorphicValue>>,
+        )>,
+    ) {
+        if transitions.is_empty()
+            || self
+                .dbsp_watched_table_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+        {
+            return;
+        }
+        let Ok(mut wmap) = self.dbsp_cdc_watchers.write() else {
+            return;
+        };
+        let Some(log) = wmap.get_mut(table) else {
+            return;
+        };
+        for (old_fields, new_fields) in transitions {
+            let seq = log.next_seq;
+            log.next_seq = log.next_seq.saturating_add(1);
+            log.total_events_recorded = log.total_events_recorded.saturating_add(1);
+            log.events.push_back(CdcRowEvent {
+                seq,
+                old_fields,
+                new_fields,
+            });
+            if log.events.len() > MAX_DBSP_CDC_RING_LEN {
+                log.events.pop_front();
+                log.min_seq = log.events.front().map_or(log.next_seq, |e| e.seq);
+            }
+        }
+    }
+
+    pub(crate) fn bump_dbsp_cdc_epoch(&self, table: &str) {
+        if self
+            .dbsp_watched_table_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return;
+        }
+        if let Ok(mut wmap) = self.dbsp_cdc_watchers.write()
+            && let Some(log) = wmap.get_mut(table)
+        {
+            log.epoch = log.epoch.saturating_add(1);
+            log.events.clear();
+            log.min_seq = log.next_seq;
+        }
+    }
+
+    pub(crate) fn bump_all_dbsp_cdc_epochs(&self) {
+        if self
+            .dbsp_watched_table_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return;
+        }
+        if let Ok(mut wmap) = self.dbsp_cdc_watchers.write() {
+            for log in wmap.values_mut() {
+                log.epoch = log.epoch.saturating_add(1);
+                log.events.clear();
+                log.min_seq = log.next_seq;
+            }
+        }
+    }
+
+    fn amorphic_val_to_dbsp_str(v: Option<&AmorphicValue>) -> String {
+        match v {
+            Some(AmorphicValue::String(s)) => s.clone(),
+            Some(AmorphicValue::Int(i)) => i.to_string(),
+            Some(AmorphicValue::Float(f)) => serde_json::Number::from_f64(*f)
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "NULL".to_string()),
+            Some(AmorphicValue::Bool(b)) => b.to_string(),
+            Some(AmorphicValue::Null) | None => "NULL".to_string(),
+            Some(other) => conversions::amorphic_value_to_json(other).to_string(),
+        }
+    }
+
+    fn amorphic_val_to_dbsp_measure(v: Option<&AmorphicValue>) -> f64 {
+        match v {
+            Some(AmorphicValue::Float(f)) => *f,
+            Some(AmorphicValue::Int(i)) => *i as f64,
+            Some(AmorphicValue::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+            _ => 0.0,
+        }
+    }
+
+    fn extract_dbsp_tuple_from_field_map(
+        fields: &HashMap<String, AmorphicValue>,
+        id_col: &str,
+        join_col: &str,
+        group_col: &str,
+        measure_col: &str,
+    ) -> joule_db_query::dbsp_join_ivm::DbspZTuple {
+        let lookup = |col: &str| -> Option<&AmorphicValue> {
+            fields.get(col).or_else(|| {
+                fields
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    .map(|(_, v)| v)
+            })
+        };
+        joule_db_query::dbsp_join_ivm::DbspZTuple {
+            row_id: Self::amorphic_val_to_dbsp_str(lookup(id_col)),
+            join_key: Self::amorphic_val_to_dbsp_str(lookup(join_col)),
+            group_key: Self::amorphic_val_to_dbsp_str(lookup(group_col)),
+            measure: Self::amorphic_val_to_dbsp_measure(lookup(measure_col)),
+            weight: 1,
+        }
+    }
+
+    /// Register `table` for zero-scan CDC tracking and atomically capture `(initial_tuples, cursor)`
+    /// under `store.read_for_table(table)`.
+    pub fn seed_dbsp_watch_and_tuples(
+        &self,
+        table: &str,
+        id_col: &str,
+        join_col: &str,
+        group_col: &str,
+        measure_col: &str,
+    ) -> QueryResult<(
+        Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+        joule_db_query::dbsp_join_ivm::DbspTableCdcCursor,
+    )> {
+        if let Ok(mut wmap) = self.dbsp_cdc_watchers.write()
+            && !wmap.contains_key(table)
+        {
+            wmap.insert(table.to_string(), TableCdcLog::default());
+            self.dbsp_watched_table_count
+                .store(wmap.len(), std::sync::atomic::Ordering::Release);
+        }
+
+        let store = self
+            .store
+            .read_for_table(table)
+            .map_err(conversions::lock_error)?;
+        let columns = self.get_schema_columns(&store, table)?;
+        let resolve_col = |raw: &str| -> QueryResult<(usize, String)> {
+            columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.eq_ignore_ascii_case(raw))
+                .map(|(idx, c)| (idx, c.clone()))
+                .ok_or_else(|| {
+                    QueryError::ExecutionError(format!(
+                        "Column '{raw}' does not exist in table '{table}'"
+                    ))
+                })
+        };
+        let (id_idx, c_id) = resolve_col(id_col)?;
+        let (jk_idx, c_jk) = resolve_col(join_col)?;
+        let (gk_idx, c_gk) = resolve_col(group_col)?;
+        let (mc_idx, c_mc) = resolve_col(measure_col)?;
+
+        let (epoch, next_seq) = self
+            .dbsp_cdc_watchers
+            .read()
+            .ok()
+            .and_then(|rmap| rmap.get(table).map(|l| (l.epoch, l.next_seq)))
+            .unwrap_or((1, 0));
+
+        let recs = store.records_equal(TABLE_FIELD, &AmorphicValue::String(table.to_string()));
+        let mut tuples = Vec::with_capacity(recs.len());
+        for rec in recs {
+            tuples.push(joule_db_query::dbsp_join_ivm::DbspZTuple {
+                row_id: Self::amorphic_val_to_dbsp_str(rec.get(&c_id)),
+                join_key: Self::amorphic_val_to_dbsp_str(rec.get(&c_jk)),
+                group_key: Self::amorphic_val_to_dbsp_str(rec.get(&c_gk)),
+                measure: Self::amorphic_val_to_dbsp_measure(rec.get(&c_mc)),
+                weight: 1,
+            });
+        }
+        drop(store);
+
+        if let Some(dt) = self.disk_column_table(table) {
+            let disk_rows = dt.scan_rows(&columns).map_err(|e| {
+                QueryError::ExecutionError(format!("disk segment scan failed: {e}"))
+            })?;
+            let ast_to_str = |v: &AstValue| -> String {
+                match v {
+                    AstValue::String(s) => s.clone(),
+                    AstValue::Int(i) => i.to_string(),
+                    AstValue::Float(f) => serde_json::Number::from_f64(*f)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "NULL".to_string()),
+                    AstValue::Bool(b) => b.to_string(),
+                    AstValue::Null => "NULL".to_string(),
+                    other => conversions::ast_to_json(other).to_string(),
+                }
+            };
+            let ast_to_m = |v: &AstValue| -> f64 {
+                match v {
+                    AstValue::Float(f) => *f,
+                    AstValue::Int(i) => *i as f64,
+                    AstValue::String(s) => s.parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                }
+            };
+            tuples.reserve(disk_rows.len());
+            for r in &disk_rows {
+                tuples.push(joule_db_query::dbsp_join_ivm::DbspZTuple {
+                    row_id: r.values.get(id_idx).map_or_else(|| "NULL".into(), ast_to_str),
+                    join_key: r.values.get(jk_idx).map_or_else(|| "NULL".into(), ast_to_str),
+                    group_key: r.values.get(gk_idx).map_or_else(|| "NULL".into(), ast_to_str),
+                    measure: r.values.get(mc_idx).map_or(0.0, ast_to_m),
+                    weight: 1,
+                });
+            }
+        }
+
+        let cursor = joule_db_query::dbsp_join_ivm::DbspTableCdcCursor {
+            table: table.to_string(),
+            id_col: id_col.to_string(),
+            join_col: join_col.to_string(),
+            group_col: group_col.to_string(),
+            measure_col: measure_col.to_string(),
+            epoch,
+            next_seq,
+        };
+        Ok((tuples, cursor))
+    }
+
+    /// Drain only the $O(|\Delta|)$ mutations since `cursor.next_seq` without scanning `table`.
+    /// Returns `None` if `cursor.epoch` was invalidated (`TRUNCATE`/bulk load) or lagged past ring capacity.
+    pub fn drain_dbsp_cdc_transitions(
+        &self,
+        cursor: &joule_db_query::dbsp_join_ivm::DbspTableCdcCursor,
+    ) -> Option<(
+        u64,
+        Vec<(
+            Option<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+            Option<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+        )>,
+    )> {
+        // Settle any deferred bulk column batches if present before checking epoch
+        self.store.settle_if_cols_pending();
+        let mut wmap = self.dbsp_cdc_watchers.write().ok()?;
+        let log = wmap.get_mut(&cursor.table)?;
+        if log.epoch != cursor.epoch || cursor.next_seq < log.min_seq || cursor.next_seq > log.next_seq {
+            return None;
+        }
+        if cursor.next_seq == log.next_seq {
+            return Some((log.next_seq, Vec::new()));
+        }
+        let offset = (cursor.next_seq - log.min_seq) as usize;
+        if offset > log.events.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(log.events.len().saturating_sub(offset));
+        for ev in log.events.iter().skip(offset) {
+            let old_t = ev.old_fields.as_ref().map(|m| {
+                Self::extract_dbsp_tuple_from_field_map(
+                    m,
+                    &cursor.id_col,
+                    &cursor.join_col,
+                    &cursor.group_col,
+                    &cursor.measure_col,
+                )
+            });
+            let new_t = ev.new_fields.as_ref().map(|m| {
+                Self::extract_dbsp_tuple_from_field_map(
+                    m,
+                    &cursor.id_col,
+                    &cursor.join_col,
+                    &cursor.group_col,
+                    &cursor.measure_col,
+                )
+            });
+            out.push((old_t, new_t));
+        }
+        log.total_events_drained = log.total_events_drained.saturating_add(out.len() as u64);
+        Some((log.next_seq, out))
+    }
+
+    pub fn dbsp_cdc_watcher_stats(&self) -> Vec<DbspCdcTableStats> {
+        let Ok(rmap) = self.dbsp_cdc_watchers.read() else {
+            return Vec::new();
+        };
+        let mut stats: Vec<DbspCdcTableStats> = rmap
+            .iter()
+            .map(|(tbl, log)| DbspCdcTableStats {
+                table: tbl.clone(),
+                epoch: log.epoch,
+                min_seq: log.min_seq,
+                next_seq: log.next_seq,
+                buffered_events: log.events.len(),
+                total_events_recorded: log.total_events_recorded,
+                total_events_drained: log.total_events_drained,
+            })
+            .collect();
+        stats.sort_by(|a, b| a.table.cmp(&b.table));
+        stats
     }
 
     /// Lookup an active 64-shard integer equality row spec (`epoch == cur_epoch`) without touching `store`.
@@ -2458,6 +2851,8 @@ impl TableStorage for AmorphicTableStorage {
         // Find matching records
         let result = store.query_equals(TABLE_FIELD, &AmorphicValue::String(table.to_string()));
         let mut updated = 0;
+        let watch_cdc = self.is_dbsp_watched(table);
+        let mut cdc_events = Vec::new();
 
         for record in result.records() {
             let row = Self::record_to_row(record, &columns);
@@ -2470,12 +2865,20 @@ impl TableStorage for AmorphicTableStorage {
                     .iter()
                     .map(|(k, v)| (k.clone(), conversions::ast_to_amorphic(v)))
                     .collect();
+                if watch_cdc {
+                    let old_map = Self::record_to_user_field_map(record);
+                    let new_map = Self::merged_field_map(&old_map, &updates);
+                    cdc_events.push((Some(old_map), Some(new_map)));
+                }
 
                 store
                     .update_fields(record.id, updates)
                     .map_err(conversions::amorphic_error)?;
                 updated += 1;
             }
+        }
+        if !cdc_events.is_empty() {
+            self.record_dbsp_cdc_events(table, cdc_events);
         }
 
         Ok(updated)
@@ -2488,6 +2891,8 @@ impl TableStorage for AmorphicTableStorage {
         // Find matching records
         let result = store.query_equals(TABLE_FIELD, &AmorphicValue::String(table.to_string()));
         let mut to_delete = Vec::new();
+        let watch_cdc = self.is_dbsp_watched(table);
+        let mut cdc_events = Vec::new();
 
         for record in result.records() {
             let row = Self::record_to_row(record, &columns);
@@ -2496,6 +2901,9 @@ impl TableStorage for AmorphicTableStorage {
                 .unwrap_or(true);
 
             if matches {
+                if watch_cdc {
+                    cdc_events.push((Some(Self::record_to_user_field_map(record)), None));
+                }
                 to_delete.push(record.id);
             }
         }
@@ -2503,6 +2911,9 @@ impl TableStorage for AmorphicTableStorage {
         let count = to_delete.len();
         for id in &to_delete {
             store.delete(*id).map_err(conversions::amorphic_error)?;
+        }
+        if !cdc_events.is_empty() {
+            self.record_dbsp_cdc_events(table, cdc_events);
         }
         drop(store);
 

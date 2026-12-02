@@ -275,6 +275,51 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.sota_frontier_runtime()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn sync_dbsp_join_tables(
+        &self,
+        session: &str,
+        left_spec: (&str, &str, &str, &str, &str),
+        right_spec: (&str, &str, &str, &str, &str),
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        use_right_group_key: bool,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspJoinSyncReceipt, QueryErrorResponse> {
+        self.inner.sync_dbsp_join_tables(
+            session,
+            left_spec,
+            right_spec,
+            measure_op,
+            use_right_group_key,
+            verify_exact,
+            session_id,
+        )
+    }
+
+    fn dbsp_cdc_watcher_stats(&self) -> Vec<crate::amorphic_adapter::DbspCdcTableStats> {
+        self.inner.dbsp_cdc_watcher_stats()
+    }
+
+    fn build_range_filter_from_table(
+        &self,
+        filter_name: &str,
+        table: &str,
+        column: &str,
+        partition_rows: usize,
+        resolution_bits: u8,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::range_filter::RangeFilterIndexStats, QueryErrorResponse> {
+        self.inner.build_range_filter_from_table(
+            filter_name,
+            table,
+            column,
+            partition_rows,
+            resolution_bits,
+            session_id,
+        )
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

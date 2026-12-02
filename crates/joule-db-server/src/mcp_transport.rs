@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 51 formats (.onnx, .fbx, .blend, .orc, .zst/.zstd, .ogg/.opus/.oga, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 59 formats (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst/.zstd, .ogg/.opus/.oga, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1802,7 +1802,57 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_dcc_ml_spans",
-        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for 3D DCC, ML inference, lakehouse, audio, raster, and bytecode formats (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex) across all 51 supported Binary CAS formats",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for 3D DCC, ML inference, lakehouse, audio, raster, and bytecode formats (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex) across all 59 supported Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.range_filter_build",
+        "Build a SIGMOD 2024 Grafite / SuRF-class block-contracted Elias-Fano SuccinctRangeFilter (~10.5-13.3 bits/key, 0 false negatives) from i64 keys, compact range specs, or a live SQL table + column",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "SuccinctRangeFilter index name" },
+                "keys": { "type": "array", "description": "Optional explicit i64 keys", "items": { "type": "integer" } },
+                "spec": { "type": "string", "description": "Optional compact range/key spec such as '100..500:5, 10000'" },
+                "table": { "type": "string", "description": "Optional SQL base table name for direct column indexing" },
+                "column": { "type": "string", "description": "Optional SQL integer column name when `table` is provided" },
+                "partition_rows": { "type": "integer", "description": "Row-group partition size (0 = single global filter; default 1024 for table columns)" },
+                "resolution_bits": { "type": "integer", "description": "Gap resolution bits per key in [4, 16] (default 10)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.range_filter_probe",
+        "Probe a named SuccinctRangeFilter over closed interval [lo, hi] with 0 false negatives, returning surviving vs pruned partitions alongside Zone-Map [min, max] candidates",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name", "lo", "hi"],
+            "properties": {
+                "name": { "type": "string", "description": "Registered SuccinctRangeFilter index name" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.cdc_watcher_stats",
+        "Inspect zero-scan O(|Delta|) DBSP_JOIN_SYNC base-table CDC watcher watermarks, epochs, buffered ring counts, and total DML mutations recorded vs drained",
+        serde_json::json!({
+            "type": "object",
+            "properties": {}
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_creative_vm_pkg_spans",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for creative studio, typography, cloud VM disk, CAD, document, and OS package formats (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm) across all 59 supported Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],

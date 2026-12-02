@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.38.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.39.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.38.0"
+const Version = "0.39.0"
 
-// Client connects to a JouleDB v0.38.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.39.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -567,5 +567,46 @@ func (c *Client) RoaringIntersect(ctx context.Context, bitmaps, excludeBitmaps [
 		"op":              op,
 		"sample_limit":    sampleLimit,
 	}, &out)
+	return out, err
+}
+
+// DbspCdcWatcherStats returns zero-scan O(|Delta|) DBSP_JOIN_SYNC base-table CDC watcher watermarks.
+func (c *Client) DbspCdcWatcherStats(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/dbsp/cdc-watchers/stats", nil, &out)
+	return out, err
+}
+
+// RangeFilterBuild builds a SIGMOD 2024 Grafite/SuRF-class Elias-Fano SuccinctRangeFilter (0 false negatives).
+func (c *Client) RangeFilterBuild(ctx context.Context, name string, keys []int64, spec string, partitionRows int, resolutionBits int) (map[string]any, error) {
+	if resolutionBits <= 0 {
+		resolutionBits = 10
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/range-filter/build", map[string]any{
+		"name":            name,
+		"keys":            keys,
+		"spec":            spec,
+		"partition_rows":  partitionRows,
+		"resolution_bits": resolutionBits,
+	}, &out)
+	return out, err
+}
+
+// RangeFilterProbe probes a named SuccinctRangeFilter over [lo, hi] with 0 false negatives.
+func (c *Client) RangeFilterProbe(ctx context.Context, name string, lo, hi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/range-filter/probe", map[string]any{
+		"name": name,
+		"lo":   lo,
+		"hi":   hi,
+	}, &out)
+	return out, err
+}
+
+// BinaryCasDomainSummary returns the 59-format zero-tag Binary CAS catalog grouped by software domain.
+func (c *Client) BinaryCasDomainSummary(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/world/binary-cas/domain-summary", nil, &out)
 	return out, err
 }

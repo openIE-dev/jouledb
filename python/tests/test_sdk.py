@@ -251,7 +251,15 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/worlds/formats":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 51, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 59, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                )
+            elif self.path == "/api/v1/dbsp/cdc-watchers/stats":
+                self.wfile.write(
+                    _json.dumps({"ok": True, "watched_table_count": 2, "watchers": [{"table": "orders", "epoch": 1}]}).encode("utf-8")
+                )
+            elif self.path == "/api/v1/world/binary-cas/domain-summary":
+                self.wfile.write(
+                    _json.dumps({"ok": True, "format_count": 59, "domain_count": 16}).encode("utf-8")
                 )
             elif self.path == "/api/v1/oltp/combiner-stats":
                 self.wfile.write(
@@ -392,7 +400,11 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                     ).encode("utf-8")
                 )
             elif self.path == "/api/v1/worlds/formats":
-                self.wfile.write(_json.dumps({"ok": True, "format_count": 51}).encode("utf-8"))
+                self.wfile.write(_json.dumps({"ok": True, "format_count": 59}).encode("utf-8"))
+            elif self.path == "/api/v1/index/range-filter/build":
+                self.wfile.write(_json.dumps({"ok": True, "name": body["name"], "stats": {"bits_per_key": 12.4, "partition_count": 8}}).encode("utf-8"))
+            elif self.path == "/api/v1/index/range-filter/probe":
+                self.wfile.write(_json.dumps({"ok": True, "name": body["name"], "receipt": {"may_contain": True, "pruned_partitions": 7}}).encode("utf-8"))
             elif self.path == "/api/v1/sql/reg-vm/eval":
                 self.wfile.write(_json.dumps({"ok": True, "summary": {"cse_hits": 1, "peephole_fusions": 2, "sums": [110.0]}}).encode("utf-8"))
             elif self.path == "/api/v1/dbsp/join-delta/init":
@@ -460,7 +472,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.38.0"
+        assert jouledb.__version__ == "0.39.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -498,7 +510,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
         fmts = conn.world_list_binary_formats()
-        assert fmts["format_count"] == 51
+        assert fmts["format_count"] == 59
         cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
         assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
         fj = conn.free_join("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", relations=[{"name": "edges", "rows": [[1, 2], [2, 3], [3, 4], [4, 1]]}])
@@ -529,6 +541,14 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         assert rup["stats"]["run_containers"] == 1
         rin = conn.roaring_intersect(["bm_a", "bm_b"])
         assert rin["receipt"]["result_cardinality"] == 512
+        cdc_st = conn.dbsp_cdc_watcher_stats()
+        assert cdc_st["watched_table_count"] == 2
+        rfb = conn.range_filter_build("rf_ts", spec="100..500:5", partition_rows=64)
+        assert rfb["stats"]["partition_count"] == 8
+        rfp = conn.range_filter_probe("rf_ts", 120, 130)
+        assert rfp["receipt"]["pruned_partitions"] == 7
+        dom = conn.binary_cas_domain_summary()
+        assert dom["format_count"] == 59
     finally:
         srv.shutdown()
         srv.server_close()

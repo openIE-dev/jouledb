@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.38.0.
+/// Official async .NET client for JouleDB v0.39.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.38.0";
+    public const string SdkVersion = "0.39.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -143,6 +143,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> RoaringIntersectAsync(string[] bitmaps, string[]? excludeBitmaps = null, string op = "and", int sampleLimit = 32, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/index/roaring/intersect", new { bitmaps, exclude_bitmaps = excludeBitmaps ?? Array.Empty<string>(), op, sample_limit = sampleLimit }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspCdcWatcherStatsAsync(CancellationToken ct = default)
+        => await GetJsonAsync("api/v1/dbsp/cdc-watchers/stats", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> RangeFilterBuildAsync(string name, long[]? keys = null, string? spec = null, int partitionRows = 0, int resolutionBits = 10, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/range-filter/build", new { name, keys = keys ?? Array.Empty<long>(), spec, partition_rows = partitionRows, resolution_bits = resolutionBits }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> RangeFilterProbeAsync(string name, long lo, long hi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/range-filter/probe", new { name, lo, hi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> BinaryCasDomainSummaryAsync(CancellationToken ct = default)
+        => await GetJsonAsync("api/v1/world/binary-cas/domain-summary", ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

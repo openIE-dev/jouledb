@@ -339,7 +339,30 @@ impl AmorphicTableStorage {
         let mut store = self.store.write().map_err(|_| {
             joule_db_amorphic::AmorphicError::IngestionError("Lock poisoned".into())
         })?;
-        store.delete(id)
+        let cdc_hit = if self
+            .dbsp_watched_table_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+        {
+            store.get(id).and_then(|rec| {
+                if let Some(AmorphicValue::String(tbl)) = rec.get(TABLE_FIELD)
+                    && self.is_dbsp_watched(tbl)
+                {
+                    Some((tbl.clone(), Self::record_to_user_field_map(rec)))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let res = store.delete(id);
+        if res.is_ok()
+            && let Some((tbl, old_map)) = cdc_hit
+        {
+            self.record_dbsp_cdc_events(&tbl, vec![(Some(old_map), None)]);
+        }
+        res
     }
 
     /// Query similar records by name
@@ -433,6 +456,9 @@ impl AmorphicTableStorage {
     pub fn commit_batch(&self) -> QueryResult<usize> {
         let mut store = self.store.write().map_err(lock_error)?;
         let count = store.commit_batch().map_err(amorphic_error)?;
+        if count > 0 {
+            self.bump_all_dbsp_cdc_epochs();
+        }
         Ok(count)
     }
 
@@ -620,6 +646,18 @@ impl AmorphicTableStorage {
             None
         };
 
+        let has_dbsp_cdc = self
+            .dbsp_watched_table_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0;
+        let mut pending_cdc_by_tbl: HashMap<
+            String,
+            Vec<(
+                Option<HashMap<String, AmorphicValue>>,
+                Option<HashMap<String, AmorphicValue>>,
+            )>,
+        > = HashMap::new();
+
         let mut sec_mask_bits = 0u64;
         let mut out_shards: Vec<PendingEqShardBatch> = Vec::with_capacity(wave.len());
 
@@ -635,6 +673,17 @@ impl AmorphicTableStorage {
                             AmorphicValue::String(tbl) => Some(table_sec_bit(tbl)),
                             _ => None,
                         });
+                        if has_dbsp_cdc
+                            && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
+                            && self.is_dbsp_watched(tbl)
+                        {
+                            let mut user_f = fields.clone();
+                            user_f.remove(TABLE_FIELD);
+                            pending_cdc_by_tbl
+                                .entry(tbl.clone())
+                                .or_default()
+                                .push((None, Some(user_f)));
+                        }
                         if (agg_meta_guard.is_some() || row_meta_guard.is_some())
                             && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
                         {
@@ -710,6 +759,14 @@ impl AmorphicTableStorage {
                             && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
                         {
                             upd_tbl_bit = Some(table_sec_bit(tbl));
+                            if has_dbsp_cdc && self.is_dbsp_watched(tbl) {
+                                let old_map = Self::record_to_user_field_map(old_rec);
+                                let new_map = Self::merged_field_map(&old_map, &updates);
+                                pending_cdc_by_tbl
+                                    .entry(tbl.clone())
+                                    .or_default()
+                                    .push((Some(old_map), Some(new_map)));
+                            }
                             if agg_meta_guard.is_some() || row_meta_guard.is_some() {
                                 if let Some(ref areg) = agg_meta_guard
                                     && let Some(specs) = areg.by_table.get(tbl)
@@ -828,6 +885,16 @@ impl AmorphicTableStorage {
                         }
                     }
                     PreparedRamOp::Delete(id) => {
+                        if has_dbsp_cdc
+                            && let Some(old_rec) = guard.get(id)
+                            && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
+                            && self.is_dbsp_watched(tbl)
+                        {
+                            pending_cdc_by_tbl
+                                .entry(tbl.clone())
+                                .or_default()
+                                .push((Some(Self::record_to_user_field_map(old_rec)), None));
+                        }
                         if (agg_meta_guard.is_some() || row_meta_guard.is_some())
                             && let Some(old_rec) = guard.get(id)
                             && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
@@ -891,6 +958,11 @@ impl AmorphicTableStorage {
         }
         drop(agg_meta_guard);
         drop(row_meta_guard);
+        if !pending_cdc_by_tbl.is_empty() {
+            for (tbl, evs) in pending_cdc_by_tbl {
+                self.record_dbsp_cdc_events(&tbl, evs);
+            }
+        }
         drop(guard);
 
         let effective_sync = if max_commit_lsn.is_some() {
@@ -1085,7 +1157,9 @@ impl AmorphicTableStorage {
             serde_json::Value::String(table.to_string()),
         );
         let mut store = self.store.write().map_err(lock_error)?;
-        store.ingest_json(&obj.to_string()).map_err(amorphic_error)
+        let id = store.ingest_json(&obj.to_string()).map_err(amorphic_error)?;
+        self.bump_dbsp_cdc_epoch(table);
+        Ok(id)
     }
 
     /// Delete all records in a table (used for materialized view refresh).
@@ -1097,6 +1171,7 @@ impl AmorphicTableStorage {
         if !ids.is_empty() {
             let _ = store.delete_batch(&ids);
         }
+        self.bump_dbsp_cdc_epoch(table);
         drop(store);
         if let Ok(mut c) = self.col_cache.lock() {
             c.remove(table);
@@ -1328,12 +1403,36 @@ impl AmorphicTableStorage {
                 Some((g, _)) if *g == gen_before => c.remove(table).map(|(_, t)| t),
                 _ => None,
             });
+        let cdc_batch_opt = if self.is_dbsp_watched(table) {
+            if batch.len() <= 32_768 {
+                Some(
+                    batch
+                        .iter()
+                        .map(|f| {
+                            let mut uf = f.clone();
+                            uf.remove(TABLE_FIELD);
+                            (None, Some(uf))
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let cdc_exceeded_cap = self.is_dbsp_watched(table) && cdc_batch_opt.is_none();
         let had_snap = snap.is_some();
         let (ids, snap) = store
             .ingest_fields_batch_with(batch, move |rows| {
                 snap.and_then(|mut t| std::sync::Arc::make_mut(&mut t).append(rows).then_some(t))
             })
             .map_err(amorphic_error)?;
+        if let Some(evs) = cdc_batch_opt {
+            self.record_dbsp_cdc_events(table, evs);
+        } else if cdc_exceeded_cap {
+            self.bump_dbsp_cdc_epoch(table);
+        }
         let t_cache = std::time::Instant::now();
         match snap {
             Some(t) => {
@@ -1511,6 +1610,7 @@ impl AmorphicTableStorage {
             self.disk_col_count
                 .store(dc_guard.len(), std::sync::atomic::Ordering::Relaxed);
             drop(dc_guard);
+            self.bump_dbsp_cdc_epoch(table);
 
             if std::env::var_os("JOULEDB_INGEST_TRACE").is_some() {
                 eprintln!(
@@ -1558,6 +1658,7 @@ impl AmorphicTableStorage {
             }
         }
         self.store.mark_columns_pending();
+        self.bump_dbsp_cdc_epoch(table);
         if std::env::var_os("JOULEDB_INGEST_TRACE").is_some() {
             eprintln!(
                 "insert_columns n={} lock={:?} store+colcache={:?}",
@@ -1581,9 +1682,19 @@ impl AmorphicTableStorage {
 
         let (mut guard, sync_arc) = self.store.write_deferred_sync().map_err(lock_error)?;
         let _columns = self.get_schema_columns(&guard, table)?;
+        let cdc_new = if self.is_dbsp_watched(table) {
+            let mut uf = fields.clone();
+            uf.remove(TABLE_FIELD);
+            Some(uf)
+        } else {
+            None
+        };
         let record_id = guard
             .ingest_fields_deferred_sync(fields)
             .map_err(amorphic_error)?;
+        if let Some(uf) = cdc_new {
+            self.record_dbsp_cdc_events(table, vec![(None, Some(uf))]);
+        }
         let has_pending_holo = guard.pending_holograms() > 0;
         let lsn = sync_arc.as_ref().map(|g| g.committed_lsn());
         drop(guard);

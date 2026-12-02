@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.38.0"
+__version__ = "0.39.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1630,6 +1630,49 @@ class Connection:
                 "sample_limit": int(sample_limit),
             },
         )
+
+    # ── v0.39.0: Zero-Scan CDC Watcher Stats, Succinct Range Filters & 59-Format CAS Domains ──
+
+    def dbsp_cdc_watcher_stats(self) -> Dict[str, Any]:
+        """Inspect zero-scan O(|Delta|) DBSP_JOIN_SYNC base-table CDC watcher watermarks and drained counts."""
+        return self._json_request("GET", "/api/v1/dbsp/cdc-watchers/stats")
+
+    def range_filter_build(
+        self,
+        name: str,
+        keys: Optional[List[int]] = None,
+        spec: Optional[str] = None,
+        table: Optional[str] = None,
+        column: Optional[str] = None,
+        partition_rows: int = 0,
+        resolution_bits: int = 10,
+    ) -> Dict[str, Any]:
+        """Build a SIGMOD 2024 Grafite/SuRF-class Elias-Fano SuccinctRangeFilter (0 false negatives)."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/range-filter/build",
+            {
+                "name": name,
+                "keys": [int(x) for x in (keys or [])],
+                "spec": spec,
+                "table": table,
+                "column": column,
+                "partition_rows": int(partition_rows),
+                "resolution_bits": int(resolution_bits),
+            },
+        )
+
+    def range_filter_probe(self, name: str, lo: int, hi: int) -> Dict[str, Any]:
+        """Probe a named SuccinctRangeFilter over [lo, hi] with 0 false negatives and partition pruning telemetry."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/range-filter/probe",
+            {"name": name, "lo": int(lo), "hi": int(hi)},
+        )
+
+    def binary_cas_domain_summary(self) -> Dict[str, Any]:
+        """Return the 59-format zero-tag Binary CAS catalog grouped by software domain."""
+        return self._json_request("GET", "/api/v1/world/binary-cas/domain-summary")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

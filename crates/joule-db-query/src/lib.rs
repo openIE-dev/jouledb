@@ -70,6 +70,7 @@ pub mod morsel_spill;
 pub mod palimpzest;
 pub mod planner;
 pub mod prepared;
+pub mod range_filter;
 pub mod reg_expr_vm;
 pub mod rel_rfm;
 pub mod roaring_hybrid;

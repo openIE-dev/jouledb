@@ -1,0 +1,64 @@
+{
+  "benchmark": "jouledb_v039_59format_cas_zeroscan_cdc_dbsp_grafite_range_filter",
+  "version": "0.39.0",
+  "timestamp_utc": "2026-12-02T19:28:24Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j",
+    "idle_watts": 69.87
+  },
+  "experiment_1_universal_59_format_binary_cas": {
+    "new_v039_formats_verified": [
+      "psd_photoshop",
+      "opentype_woff2",
+      "mp3_id3v2",
+      "sevenz_xz",
+      "qcow2_vmdisk",
+      "dwg_cad",
+      "bson_document",
+      "deb_rpm_pkg"
+    ],
+    "total_supported_binary_formats": 59,
+    "files_indexed": 12,
+    "spans_extracted": 39,
+    "index_wall_ms": 49.94,
+    "index_reported_j": 4.99531,
+    "sparse_creative_vm_pkg_inspect_quartet_us": 18501.83,
+    "webdav_http206_psb_qcow2_zero_reassembly_seek_pair_us": 5034.67
+  },
+  "experiment_2_zeroscan_cdc_dbsp_join_ivm": {
+    "left_table_rows": 20000,
+    "right_table_rows": 5000,
+    "live_dml_sync_epochs": 40,
+    "sync_mode": "cdc_zero_scan",
+    "cdc_sync_http_p50_ms": 0.614,
+    "full_sql_join_http_p50_ms": 62.146,
+    "view_refresh_speedup_p50_x": 101.16,
+    "dml_plus_cdc_sync_http_p50_ms": 131.007,
+    "dml_plus_full_sql_join_http_p50_ms": 133.749,
+    "dml_plus_cdc_total_reported_j": 416.1111,
+    "dml_plus_full_sql_join_total_reported_j": 469.3408,
+    "final_max_abs_error_vs_full_sql_join": 0.0
+  },
+  "experiment_3_grafite_succinct_range_filter": {
+    "total_rows": 65536,
+    "partitions": 64,
+    "rows_per_partition": 1024,
+    "bits_per_key": 13.0,
+    "total_filter_bytes": 106520,
+    "false_negatives": 0,
+    "zonemap_avg_candidates_of_64": 63.37,
+    "range_filter_pruned_partitions_pct": 98.44,
+    "queries": 100,
+    "range_filter_probe_http_p50_ms": 0.334,
+    "unpruned_sql_between_http_p50_ms": 1.786,
+    "probe_speedup_p50_vs_unpruned_scan_x": 5.34,
+    "range_filter_probe_total_reported_j": 3.3993,
+    "unpruned_sql_between_total_reported_j": 49.0151
+  }
+}

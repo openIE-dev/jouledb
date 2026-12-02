@@ -858,6 +858,12 @@ impl DatabaseToolHandler {
             "index.roaring_upsert" => self.handle_index_roaring_upsert(&request),
             "index.roaring_intersect" => self.handle_index_roaring_intersect(&request),
             "world.inspect_dcc_ml_spans" => self.handle_world_inspect_binary_header(&request),
+            "index.range_filter_build" => self.handle_index_range_filter_build(&request),
+            "index.range_filter_probe" => self.handle_index_range_filter_probe(&request),
+            "dbsp.cdc_watcher_stats" => self.handle_dbsp_cdc_watcher_stats(&request),
+            "world.inspect_creative_vm_pkg_spans" => {
+                self.handle_world_inspect_binary_header(&request)
+            }
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -3883,33 +3889,6 @@ impl DatabaseToolHandler {
                 "missing required DBSP table sync fields (`session`, `left_*`, `right_*`)",
             );
         };
-        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
-            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
-        };
-        let next_l = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
-            self.query_executor.as_ref(),
-            l_tbl,
-            l_id,
-            l_jk,
-            l_gk,
-            l_mc,
-            None,
-        ) {
-            Ok(v) => v,
-            Err(e) => return Self::missing(&request.id, &e.message),
-        };
-        let next_r = match crate::query::SimpleQueryExecutor::read_table_as_dbsp_tuples(
-            self.query_executor.as_ref(),
-            r_tbl,
-            r_id,
-            r_jk,
-            r_gk,
-            r_mc,
-            None,
-        ) {
-            Ok(v) => v,
-            Err(e) => return Self::missing(&request.id, &e.message),
-        };
         let mop = get_str("measure_op")
             .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
             .unwrap_or_default();
@@ -3918,16 +3897,19 @@ impl DatabaseToolHandler {
             .get("use_right_group_key")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
-        let verify = request
-            .arguments
-            .get("verify_exact")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
-        let sess = wreg
-            .entry(session_name.to_string())
-            .or_insert_with(|| joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r));
-        let sync_receipt = sess.sync_snapshots(&next_l, &next_r, verify);
+        let verify_opt = request.arguments.get("verify_exact").and_then(|v| v.as_bool());
+        let sync_receipt = match self.query_executor.sync_dbsp_join_tables(
+            session_name,
+            (l_tbl, l_id, l_jk, l_gk, l_mc),
+            (r_tbl, r_id, r_jk, r_gk, r_mc),
+            mop,
+            use_r,
+            verify_opt,
+            None,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Self::missing(&request.id, &e.message),
+        };
         ToolCallResponse::success(
             request.id.clone(),
             serde_json::json!({
@@ -3936,7 +3918,119 @@ impl DatabaseToolHandler {
                 "sync_receipt": sync_receipt,
             }),
         )
-        .with_energy(0.00014)
+        .with_energy(0.00009)
+    }
+
+    fn handle_index_range_filter_build(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        use joule_db_query::range_filter::SegmentedRangeFilterIndex;
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let part_rows = request
+            .arguments
+            .get("partition_rows")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(0);
+        let res_bits = request
+            .arguments
+            .get("resolution_bits")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as u8)
+            .unwrap_or(10);
+        if let (Some(tbl), Some(col)) = (
+            request.arguments.get("table").and_then(|v| v.as_str()),
+            request.arguments.get("column").and_then(|v| v.as_str()),
+        ) {
+            return match self.query_executor.build_range_filter_from_table(
+                name,
+                tbl,
+                col,
+                if part_rows == 0 { 1_024 } else { part_rows },
+                res_bits,
+                None,
+            ) {
+                Ok(stats) => ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::json!({
+                        "ok": true,
+                        "name": name,
+                        "stats": stats,
+                    }),
+                )
+                .with_energy(0.00008),
+                Err(e) => Self::missing(&request.id, &e.message),
+            };
+        }
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let mut keys: Vec<i64> = request
+            .arguments
+            .get("keys")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if let Some(sp) = request.arguments.get("spec").and_then(|v| v.as_str()) {
+            keys.extend(SegmentedRangeFilterIndex::parse_key_spec(sp));
+        }
+        let idx = SegmentedRangeFilterIndex::build_partitioned(&keys, part_rows, res_bits);
+        let stats = idx.stats();
+        let mut wmap = rt.range_filters.write().unwrap_or_else(|p| p.into_inner());
+        wmap.insert(name.to_string(), idx);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "name": name,
+                "stats": stats,
+            }),
+        )
+        .with_energy(0.00006)
+    }
+
+    fn handle_index_range_filter_probe(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let Some(lo) = request.arguments.get("lo").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `lo`");
+        };
+        let Some(hi) = request.arguments.get("hi").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `hi`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let rmap = rt.range_filters.read().unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rmap.get(name) else {
+            return Self::missing(
+                &request.id,
+                &format!("SuccinctRangeFilter '{name}' not found"),
+            );
+        };
+        let receipt = idx.probe_range(lo, hi);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "name": name,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.00003)
+    }
+
+    fn handle_dbsp_cdc_watcher_stats(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let watchers = self.query_executor.dbsp_cdc_watcher_stats();
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "watched_table_count": watchers.len(),
+                "watchers": watchers,
+            }),
+        )
+        .with_energy(0.00002)
     }
 
     fn handle_index_roaring_upsert(&self, request: &ToolCallRequest) -> ToolCallResponse {

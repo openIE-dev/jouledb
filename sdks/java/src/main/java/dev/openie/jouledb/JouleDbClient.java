@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.38.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.39.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.38.0";
+    public static final String VERSION = "0.39.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -280,6 +280,26 @@ public final class JouleDbClient {
         int sl = sampleLimit <= 0 ? 32 : sampleLimit;
         String body = "{\"bitmaps\":" + bms + ",\"exclude_bitmaps\":" + ex + ",\"op\":\"" + escapeJson(mode) + "\",\"sample_limit\":" + sl + "}";
         return postJson("/api/v1/index/roaring/intersect", body);
+    }
+
+    public String dbspCdcWatcherStatsRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/dbsp/cdc-watchers/stats");
+    }
+
+    public String rangeFilterBuildRawJson(String name, String spec, int partitionRows, int resolutionBits) throws IOException, InterruptedException {
+        int res = resolutionBits <= 0 ? 10 : resolutionBits;
+        String sp = spec == null ? "" : spec;
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"spec\":\"" + escapeJson(sp) + "\",\"partition_rows\":" + Math.max(0, partitionRows) + ",\"resolution_bits\":" + res + "}";
+        return postJson("/api/v1/index/range-filter/build", body);
+    }
+
+    public String rangeFilterProbeRawJson(String name, long lo, long hi) throws IOException, InterruptedException {
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/range-filter/probe", body);
+    }
+
+    public String binaryCasDomainSummaryRawJson() throws IOException, InterruptedException {
+        return getJson("/api/v1/world/binary-cas/domain-summary");
     }
 
     private static String escapeJson(String s) {

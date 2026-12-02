@@ -168,6 +168,7 @@ impl AmorphicTableStorage {
             .ingest_json(&schema_json.to_string())
             .map_err(amorphic_error)?;
         self.invalidate_schema_cache(name);
+        self.bump_dbsp_cdc_epoch(name);
 
         Ok(())
     }
@@ -365,6 +366,7 @@ impl AmorphicTableStorage {
             .ingest_json(&schema_json.to_string())
             .map_err(amorphic_error)?;
         self.invalidate_schema_cache(name);
+        self.bump_dbsp_cdc_epoch(name);
 
         Ok(())
     }
@@ -600,6 +602,7 @@ impl AmorphicTableStorage {
             .map_err(|e| QueryError::ExecutionError(e.to_string()))?;
         drop(store);
         self.invalidate_schema_cache(name);
+        self.bump_dbsp_cdc_epoch(name);
         if let Ok(mut c) = self.col_cache.lock() {
             c.remove(name);
         }
