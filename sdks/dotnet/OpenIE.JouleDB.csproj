@@ -6,9 +6,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>OpenIE.JouleDB</PackageId>
-    <Version>0.34.0</Version>
+    <Version>0.35.0</Version>
     <Authors>Open Interface Engineering, Inc.</Authors>
-    <Description>In-tree .NET / C# client SDK for JouleDB v0.34.0 (pre-1.0 preview) — SQL, 20-Format Universal Binary CAS (.gguf, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Extended RaBitQ (1/2/4/8-bit), LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
+    <Description>In-tree .NET / C# client SDK for JouleDB v0.35.0 (pre-1.0 preview) — SQL, 27-Format Universal Binary CAS (.gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Free Join COLT, Palimpzest SEM_PLAN, Extended RaBitQ, LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
     <PackageLicenseExpression>Apache-2.0 OR MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/openIE-dev/jouledb</RepositoryUrl>
   </PropertyGroup>

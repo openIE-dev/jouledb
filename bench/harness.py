@@ -87,21 +87,82 @@ class PowerMetrics(Meter):
         t = time.monotonic()
         while not self.samples and time.monotonic() - t < 5: time.sleep(0.05)
     def joules(self, t0, t1):
-        # each sample covers the 100 ms before its arrival
-        time.sleep(0.25)
+        if not self.ok: return None
+        dt = max(0.0, t1 - t0)
+        if dt >= 0.08:
+            time.sleep(0.11)
         e = 0.0
+        covered = 0.0
         for ts, w in list(self.samples):
             a, b = max(ts - 0.1, t0), min(ts, t1)
-            if b > a: e += w * (b - a)
-        return e if self.ok else None
+            if b > a:
+                e += w * (b - a)
+                covered += (b - a)
+        if covered <= 1e-6 and self.samples and dt > 0.0:
+            e = self.samples[-1][1] * dt
+        return e
     def stop(self):
         if self.proc:
             subprocess.run(["sudo", "-n", "kill", str(self.proc.pid)], capture_output=True)
 
+class HwmonPower(Meter):
+    """Linux hwmon board/SoC shunt power meter (e.g. TI INA238 / INA3221 power1_input in uW)."""
+    def __init__(self):
+        self.path = None
+        self.source = "none"
+        self.samples, self._stop = [], False
+        base = "/sys/class/hwmon"
+        if os.path.isdir(base):
+            for d in sorted(os.listdir(base)):
+                nm_p = os.path.join(base, d, "name")
+                pw_p = os.path.join(base, d, "power1_input")
+                try:
+                    if os.path.isfile(nm_p) and os.path.isfile(pw_p):
+                        nm = open(nm_p).read().strip()
+                        val_uw = int(open(pw_p).read().strip())
+                        if val_uw > 0:
+                            self.path = pw_p
+                            self.source = f"hwmon-{nm}"
+                            break
+                except OSError:
+                    pass
+    def start(self):
+        if not self.path: return
+        self._stop = False
+        def pump():
+            prev = time.monotonic()
+            while not self._stop:
+                time.sleep(0.01)
+                now = time.monotonic()
+                try:
+                    w = int(open(self.path).read().strip()) / 1_000_000.0
+                    self.samples.append((prev, now, w))
+                except OSError:
+                    pass
+                prev = now
+        threading.Thread(target=pump, daemon=True).start()
+        time.sleep(0.025)
+    def joules(self, t0, t1):
+        if not self.path: return None
+        dt = max(0.0, t1 - t0)
+        e, cov = 0.0, 0.0
+        for s0, s1, w in list(self.samples):
+            a, b = max(s0, t0), min(s1, t1)
+            if b > a:
+                e += w * (b - a)
+                cov += (b - a)
+        if cov <= 1e-6 and self.samples and dt > 0.0:
+            e = self.samples[-1][2] * dt
+        return e
+    def stop(self):
+        self._stop = True
+
 def make_meter():
     if sys.platform == "darwin": return PowerMetrics()
     r = Rapl()
-    return r if r.zones else Meter()
+    if r.zones: return r
+    hw = HwmonPower()
+    return hw if hw.path else Meter()
 
 class Window:
     """Energy over a wall-clock window with whichever meter is active."""

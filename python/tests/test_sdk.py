@@ -251,7 +251,16 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/worlds/formats":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 20, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 27, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                )
+            elif self.path == "/api/v1/oltp/combiner-stats":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "combiner": {"waves_executed": 12, "txns_coalesced_followers": 64},
+                        }
+                    ).encode("utf-8")
                 )
 
         def do_POST(self):
@@ -382,6 +391,8 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/worlds/formats":
+                self.wfile.write(_json.dumps({"ok": True, "format_count": 27}).encode("utf-8"))
             elif self.path == "/api/v1/semantic/cascade":
                 self.wfile.write(
                     _json.dumps(
@@ -395,12 +406,39 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                         }
                     ).encode("utf-8")
                 )
+            elif self.path == "/api/v1/query/free_join":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "receipt": {"total_bag_multiplicity": 4, "is_cyclic": True, "rows": [[1, 2, 3, 4]]},
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/semantic/plan":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "receipt": {"pareto_frontier_size": 4, "energy_savings_vs_naive_pct": 88.5},
+                        }
+                    ).encode("utf-8")
+                )
+            elif self.path == "/api/v1/oltp/combiner-stats":
+                self.wfile.write(
+                    _json.dumps(
+                        {
+                            "ok": True,
+                            "combiner": {"waves_executed": 12, "txns_coalesced_followers": 64},
+                        }
+                    ).encode("utf-8")
+                )
 
     srv = HTTPServer(("127.0.0.1", 0), _Handler)
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.34.0"
+        assert jouledb.__version__ == "0.35.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -438,9 +476,15 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
         fmts = conn.world_list_binary_formats()
-        assert fmts["format_count"] == 20
+        assert fmts["format_count"] == 27
         cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
         assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
+        fj = conn.free_join("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", relations=[{"name": "edges", "rows": [[1, 2], [2, 3], [3, 4], [4, 1]]}])
+        assert fj["receipt"]["total_bag_multiplicity"] == 4
+        pz = conn.semantic_palimpzest_plan(query="telemetry && fault", candidates=[{"id": "1", "text": "telemetry fault"}])
+        assert pz["receipt"]["pareto_frontier_size"] == 4
+        cs = conn.oltp_combiner_stats()
+        assert cs["combiner"]["txns_coalesced_followers"] == 64
     finally:
         srv.shutdown()
         srv.server_close()

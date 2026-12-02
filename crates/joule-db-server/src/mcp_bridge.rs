@@ -840,6 +840,12 @@ impl DatabaseToolHandler {
             "vector.acorn_filtered_search" => self.handle_vector_acorn_filtered_search(&request),
             "vector.extended_rabitq_search" => self.handle_vector_extended_rabitq_search(&request),
             "semantic.lotus_cascade" => self.handle_semantic_lotus_cascade(&request),
+            "query.free_join_exec" => self.handle_query_free_join_exec(&request),
+            "semantic.palimpzest_plan" => self.handle_semantic_palimpzest_plan(&request),
+            "world.inspect_eda_science_header" => {
+                self.handle_world_inspect_binary_header(&request)
+            }
+            "db.oltp_combiner_stats" => self.handle_db_oltp_combiner_stats(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -3101,6 +3107,259 @@ impl DatabaseToolHandler {
             format!(
                 "SELECT * FROM SEM_CASCADE('{safe_table}', '{safe_col}', '{safe_q}', {tau_low}, {tau_high}, {top_k})"
             ),
+        )
+    }
+
+    fn handle_query_free_join_exec(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(spec) = request.arguments.get("spec").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required parameter: spec");
+        };
+        let atoms = match joule_db_query::free_join::parse_free_join_spec(spec) {
+            Ok(a) => a,
+            Err(msg) => {
+                return ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INVALID_PARAMS,
+                        message: msg,
+                        data: None,
+                    },
+                );
+            }
+        };
+        let max_rows = request
+            .arguments
+            .get("max_rows")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .unwrap_or(1_000);
+        let output_vars: Option<Vec<String>> = request
+            .arguments
+            .get("output_vars")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .collect()
+            });
+
+        if let Some(rel_arr) = request.arguments.get("relations").and_then(|v| v.as_array())
+            && !rel_arr.is_empty()
+        {
+            let mut fj_rels = Vec::with_capacity(rel_arr.len());
+            for item in rel_arr {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                let Some(name) = obj.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let rows_json = obj
+                    .get("rows")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let mut rows_i64 = Vec::with_capacity(rows_json.len());
+                for rj in &rows_json {
+                    if let Some(rarr) = rj.as_array() {
+                        let tup: Vec<i64> = rarr.iter().filter_map(|x| x.as_i64()).collect();
+                        if !tup.is_empty() {
+                            rows_i64.push(tup);
+                        }
+                    }
+                }
+                let arity = obj
+                    .get("arity")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as usize)
+                    .unwrap_or_else(|| rows_i64.first().map_or(2, Vec::len));
+                fj_rels.push(joule_db_query::free_join::FreeJoinRelation::from_rows(
+                    name, arity, &rows_i64,
+                ));
+            }
+            return match joule_db_query::free_join::execute_free_join(
+                &atoms,
+                &fj_rels,
+                output_vars.as_deref(),
+                Some(max_rows),
+            ) {
+                Ok(receipt) => ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null),
+                ),
+                Err(msg) => ToolCallResponse::error(
+                    request.id.clone(),
+                    McpError {
+                        code: McpError::INTERNAL_ERROR,
+                        message: msg,
+                        data: None,
+                    },
+                ),
+            };
+        }
+
+        let safe_spec = spec.replace('\'', "''");
+        self.query_sql(
+            &request.id,
+            format!("SELECT * FROM FREE_JOIN('{safe_spec}', {})", max_rows.max(1)),
+        )
+    }
+
+    fn handle_semantic_palimpzest_plan(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let mut preds: Vec<joule_db_query::palimpzest::SemanticPredicateSpec> = request
+            .arguments
+            .get("predicates")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if preds.is_empty()
+            && let Some(q) = request.arguments.get("query").and_then(|v| v.as_str())
+        {
+            preds = joule_db_query::palimpzest::parse_semantic_predicates(q, 0.30);
+        }
+        if preds.is_empty() {
+            return Self::missing(
+                &request.id,
+                "provide `query` or non-empty `predicates` array",
+            );
+        }
+
+        let pairs: Vec<(String, String)> = if let Some(cands) =
+            request.arguments.get("candidates").and_then(|v| v.as_array())
+            && !cands.is_empty()
+        {
+            let mut v = Vec::with_capacity(cands.len());
+            for (idx, item) in cands.iter().enumerate() {
+                if let Some(obj) = item.as_object() {
+                    let cid = obj
+                        .get("id")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .unwrap_or_else(|| idx.to_string());
+                    let txt = obj
+                        .get("text")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or_default()
+                        .to_string();
+                    v.push((cid, txt));
+                }
+            }
+            v
+        } else if let Some(table) = request.arguments.get("table").and_then(|v| v.as_str()) {
+            let safe_tbl = sanitize_identifier(table);
+            let col = request
+                .arguments
+                .get("column")
+                .and_then(|v| v.as_str())
+                .unwrap_or("body");
+            let sub = self.query_executor.execute(&crate::query::QueryRequest {
+                sql: format!("SELECT * FROM {safe_tbl}"),
+                ..Default::default()
+            });
+            let resp = match sub {
+                Ok(r) => r,
+                Err(e) => {
+                    return ToolCallResponse::error(
+                        request.id.clone(),
+                        McpError {
+                            code: McpError::INTERNAL_ERROR,
+                            message: e.message,
+                            data: None,
+                        },
+                    );
+                }
+            };
+            let Some(t_idx) = resp
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col))
+            else {
+                return Self::missing(
+                    &request.id,
+                    &format!("column '{col}' not found in '{safe_tbl}'"),
+                );
+            };
+            let id_idx = resp
+                .columns
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case("id"))
+                .unwrap_or(0);
+            let mut v = Vec::with_capacity(resp.rows.len());
+            for (ri, r) in resp.rows.iter().enumerate() {
+                if let Some(serde_json::Value::String(txt)) = r.get(t_idx) {
+                    let rid = match r.get(id_idx) {
+                        Some(serde_json::Value::String(s)) => s.clone(),
+                        Some(serde_json::Value::Number(n)) => n.to_string(),
+                        _ => (ri + 1).to_string(),
+                    };
+                    v.push((rid, txt.clone()));
+                }
+            }
+            v
+        } else {
+            return Self::missing(
+                &request.id,
+                "provide either `table` or non-empty `candidates`",
+            );
+        };
+
+        let plan_req = joule_db_query::palimpzest::PalimpzestPlanRequest {
+            predicates: preds,
+            relational_selectivity: request
+                .arguments
+                .get("relational_selectivity")
+                .and_then(|v| v.as_f64()),
+            min_quality: request
+                .arguments
+                .get("min_quality")
+                .and_then(|v| v.as_f64()),
+            max_energy_uj: request
+                .arguments
+                .get("max_energy_uj")
+                .and_then(|v| v.as_f64()),
+            max_latency_ms: request
+                .arguments
+                .get("max_latency_ms")
+                .and_then(|v| v.as_f64()),
+            policy: request
+                .arguments
+                .get("policy")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            top_k: request
+                .arguments
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize),
+        };
+
+        match joule_db_query::palimpzest::plan_and_execute_palimpzest(&pairs, &plan_req) {
+            Ok(receipt) => {
+                let joules = receipt.selected_expected_energy_uj * 1e-6;
+                ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null),
+                )
+                .with_energy(joules)
+            }
+            Err(msg) => ToolCallResponse::error(
+                request.id.clone(),
+                McpError {
+                    code: McpError::INTERNAL_ERROR,
+                    message: msg,
+                    data: None,
+                },
+            ),
+        }
+    }
+
+    fn handle_db_oltp_combiner_stats(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let stats = self.query_executor.oltp_combiner_stats().unwrap_or_default();
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "combiner": stats,
+            }),
         )
     }
 

@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 20 formats (.gguf, .safetensors, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 27 formats (.gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1446,7 +1446,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.list_binary_formats",
-        "List all 20 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering ML weights, columnar Parquet/Arrow, CAD/3D, GeoTIFF, FLAC/WAV/MP4, PDF, SQLite, WASM, ELF, and ZIP/USDZ/MCPB archives)",
+        "List all 27 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering ML weights, NumPy/FITS/NIfTI/DICOM science & medical, GDSII VLSI EDA, Parquet/Arrow, CAD/3D, JPEG/GeoTIFF, FLAC/WAV/MP4, PDF, SQLite, WASM, ELF, ZIP/USDZ/MCPB, and POSIX TAR OCI/WebDataset shards)",
         serde_json::json!({ "type": "object", "properties": {} }),
     ));
     tools.push(plain_tool(
@@ -1568,6 +1568,56 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
                 "verifying_key_hex": { "type": "string", "description": "32-byte Ed25519 public verifying key in hex" }
             }
         }),
+    ));
+    tools.push(plain_tool(
+        "query.free_join_exec",
+        "Execute SIGMOD 2023 Free Join with Column-Oriented Lazy Tries (COLT) over cyclic and hybrid cyclic+acyclic hypergraphs (triangles, 4-cycles C4, diamonds, 4-cliques K4) via live SQL tables or inline integer relations, preserving exact SQL bag multiplicities",
+        serde_json::json!({
+            "type": "object",
+            "required": ["spec"],
+            "properties": {
+                "spec": { "type": "string", "description": "Datalog-style hypergraph spec, e.g. 'edges(x,y); edges(y,z); edges(z,w); edges(w,x)'" },
+                "relations": { "type": "array", "description": "Optional inline [{name, arity, rows}] relations (otherwise loads live SQL tables)", "items": { "type": "object" } },
+                "output_vars": { "type": "array", "description": "Optional projected variable names", "items": { "type": "string" } },
+                "max_rows": { "type": "integer", "description": "Maximum rows to materialize (0 for exact bag COUNT(*), default 1000)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "semantic.palimpzest_plan",
+        "Execute CIDR 2025 Palimpzest / Abacus 3D Pareto semantic query planner & executor (Quality, Energy uJ, Latency ms) across physical lexical/RaBitQ-2b/RaBitQ-4b/LOTUS/Tier-2-Oracle pipelines with rank-metric predicate ordering",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "table": { "type": "string", "description": "SQL table name (optional when `candidates` array is provided)" },
+                "column": { "type": "string", "description": "Text column name (default 'body')" },
+                "candidates": { "type": "array", "description": "Optional inline [{id, text}] candidate documents", "items": { "type": "object" } },
+                "query": { "type": "string", "description": "Declarative semantic filter pipeline, e.g. 'telemetry @ 0.25 && battery fault @ 0.35'" },
+                "predicates": { "type": "array", "description": "Optional structured [{criterion, threshold}] predicates", "items": { "type": "object" } },
+                "min_quality": { "type": "number", "description": "Minimum expected recall/quality constraint in [0, 1] (default 0.90)" },
+                "max_energy_uj": { "type": "number", "description": "Optional maximum expected microjoule ceiling" },
+                "max_latency_ms": { "type": "number", "description": "Optional maximum expected latency ceiling in ms" },
+                "policy": { "type": "string", "description": "Pareto selection policy: min_energy | max_quality | min_latency | balanced_pareto" },
+                "top_k": { "type": "integer", "description": "Maximum ranked matches to return (default 25)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_eda_science_header",
+        "Sparse zero-tag structural inspector for scientific, medical, semiconductor EDA, photographic, and OCI/WebDataset tar shards (.npy, .fits, .nii, .dcm, .gds/.gds2, .jpg/.jpeg, .tar, plus all 27 BinaryMediaCAS formats), returning physical/spatial metadata and seekable WebDAV HTTP 206 byte-range URIs",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "WorldCommit branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside the world (e.g. '/eda/chip_top.gds' or '/neuro/brain.nii')" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "db.oltp_combiner_stats",
+        "Snapshot live Hendler et al. (SPAA 2010) Flat-Combining MVCC + WAL + Amorphic OLTP commit-wave telemetry (waves_executed, txns_submitted, txns_committed, txns_coalesced_followers, max_wave_size, avg_wave_size, lock_acquisitions_saved)",
+        serde_json::json!({ "type": "object", "properties": {} }),
     ));
     tools
 }

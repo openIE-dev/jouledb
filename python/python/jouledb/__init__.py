@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.34.0"
+__version__ = "0.35.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1292,7 +1292,7 @@ class Connection:
         return self.execute(f"SELECT * FROM GRAPH_PPR('{safe_tbl}', '{safe_seed}', {float(alpha)}, {int(top_k)})")
 
     def world_list_binary_formats(self) -> Dict[str, Any]:
-        """List all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS."""
+        """List all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS."""
         return self._json_request("GET", "/api/v1/worlds/formats")
 
     def semantic_lotus_cascade(
@@ -1319,6 +1319,60 @@ class Connection:
                 "top_k": int(top_k),
             },
         )
+
+    def free_join(
+        self,
+        spec: str,
+        relations: Optional[List[Dict[str, Any]]] = None,
+        output_vars: Optional[List[str]] = None,
+        max_rows: int = 1000,
+    ) -> Dict[str, Any]:
+        """Execute SIGMOD 2023 Free Join with COLT Column-Oriented Lazy Tries."""
+        return self._json_request(
+            "POST",
+            "/api/v1/query/free_join",
+            {
+                "spec": spec,
+                "relations": relations or [],
+                "output_vars": output_vars,
+                "max_rows": int(max_rows),
+            },
+        )
+
+    def semantic_palimpzest_plan(
+        self,
+        query: Optional[str] = None,
+        predicates: Optional[List[Dict[str, Any]]] = None,
+        table: Optional[str] = None,
+        column: str = "body",
+        candidates: Optional[List[Dict[str, str]]] = None,
+        min_quality: float = 0.90,
+        max_energy_uj: Optional[float] = None,
+        max_latency_ms: Optional[float] = None,
+        policy: str = "balanced_pareto",
+        top_k: int = 25,
+    ) -> Dict[str, Any]:
+        """Execute CIDR 2025 Palimpzest 3D Pareto semantic query planner & executor."""
+        return self._json_request(
+            "POST",
+            "/api/v1/semantic/plan",
+            {
+                "table": table,
+                "column": column,
+                "candidates": candidates or [],
+                "query": query,
+                "predicates": predicates or [],
+                "min_quality": float(min_quality),
+                "max_energy_uj": max_energy_uj,
+                "max_latency_ms": max_latency_ms,
+                "policy": policy,
+                "top_k": int(top_k),
+            },
+        )
+
+    def oltp_combiner_stats(self) -> Dict[str, Any]:
+        """Snapshot Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry."""
+        return self._json_request("GET", "/api/v1/oltp/combiner-stats")
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

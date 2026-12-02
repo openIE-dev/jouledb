@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.34.0.
+/// Official async .NET client for JouleDB v0.35.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.34.0";
+    public const string SdkVersion = "0.35.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -101,6 +101,15 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> SemanticLotusCascadeAsync(string table, string column, string query, double tauLow = 0.18, double tauHigh = 0.68, int topK = 16, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/semantic/cascade", new { table, column, query, tau_low = tauLow, tau_high = tauHigh, top_k = topK }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FreeJoinAsync(string spec, int maxRows = 1000, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/query/free_join", new { spec, max_rows = maxRows }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> SemanticPalimpzestPlanAsync(string table, string column, string query, string policy = "balanced_pareto", double minQuality = 0.90, int topK = 25, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/semantic/plan", new { table, column, query, policy, min_quality = minQuality, top_k = topK }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> OltpCombinerStatsAsync(CancellationToken ct = default)
+        => await GetJsonAsync("api/v1/oltp/combiner-stats", ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

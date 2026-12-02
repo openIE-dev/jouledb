@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.34.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.35.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.34.0"
+    public static let version = "0.35.0"
     private let baseURL: URL
     private let token: String?
 
@@ -149,6 +149,28 @@ public actor JouleDBClient {
             "tau_high": tauHigh,
             "top_k": topK,
         ])
+    }
+
+    public func freeJoin(spec: String, maxRows: Int = 1000) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/query/free_join", body: [
+            "spec": spec,
+            "max_rows": maxRows,
+        ])
+    }
+
+    public func semanticPalimpzestPlan(table: String, column: String = "body", query: String, policy: String = "balanced_pareto", minQuality: Double = 0.90, topK: Int = 25) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/semantic/plan", body: [
+            "table": table,
+            "column": column,
+            "query": query,
+            "policy": policy,
+            "min_quality": minQuality,
+            "top_k": topK,
+        ])
+    }
+
+    public func oltpCombinerStats() async throws -> [String: Any] {
+        try await getJSON(path: "/api/v1/oltp/combiner-stats")
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

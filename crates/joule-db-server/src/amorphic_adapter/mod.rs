@@ -683,6 +683,31 @@ impl HoloLock {
         Ok((commit_lsn, sync))
     }
 
+    /// Write and buffer a flat-combined wave of `1..W` atomic OLTP transactions under ONE
+    /// `WalManager` mutex acquisition and ONE contiguous `write_all`.
+    pub(crate) fn log_wal_tx_wave_unlocked(
+        &self,
+        wave: &[(u64, &[(u64, Vec<u8>)])],
+    ) -> Result<
+        (
+            Option<u64>,
+            Option<std::sync::Arc<joule_db_local::storage::wal::GroupSync>>,
+        ),
+        String,
+    > {
+        let sync = self.sync.clone();
+        if sync.as_ref().is_some_and(|s| s.has_failed()) {
+            return Err("WAL fsync failed earlier".into());
+        }
+        let defer_flush = sync.is_some();
+        let mut wal_guard = self.wal.lock().unwrap_or_else(|p| p.into_inner());
+        let max_lsn = wal_guard
+            .log_atomic_tx_wave_buffered(wave, defer_flush)
+            .map_err(|e| format!("WAL wave commit failed: {e}"))?;
+        drop(wal_guard);
+        Ok((max_lsn, sync))
+    }
+
     pub(crate) fn write_ram_only(
         &self,
     ) -> std::sync::LockResult<std::sync::RwLockWriteGuard<'_, DurableAmorphicStore>> {

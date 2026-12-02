@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.34.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.35.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.34.0"
+const Version = "0.35.0"
 
-// Client connects to a JouleDB v0.34.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.35.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -328,7 +328,7 @@ func (c *Client) StatWorldDirectoryTree(ctx context.Context, world, prefix strin
 	return out, err
 }
 
-// ListWorldBinaryFormats lists all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS.
+// ListWorldBinaryFormats lists all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS.
 func (c *Client) ListWorldBinaryFormats(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/formats", nil, &out)
@@ -349,5 +349,45 @@ func (c *Client) SemanticLotusCascade(ctx context.Context, table, column, query 
 		"tau_high": tauHigh,
 		"top_k":    topK,
 	}, &out)
+	return out, err
+}
+
+// FreeJoin executes SIGMOD 2023 Free Join with COLT Column-Oriented Lazy Tries.
+func (c *Client) FreeJoin(ctx context.Context, spec string, maxRows int) (map[string]any, error) {
+	if maxRows <= 0 {
+		maxRows = 1000
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/query/free_join", map[string]any{
+		"spec":     spec,
+		"max_rows": maxRows,
+	}, &out)
+	return out, err
+}
+
+// SemanticPalimpzestPlan executes CIDR 2025 Palimpzest 3D Pareto semantic query planning & execution.
+func (c *Client) SemanticPalimpzestPlan(ctx context.Context, table, column, query, policy string, minQuality float64, topK int) (map[string]any, error) {
+	if topK <= 0 {
+		topK = 25
+	}
+	if policy == "" {
+		policy = "balanced_pareto"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/semantic/plan", map[string]any{
+		"table":       table,
+		"column":      column,
+		"query":       query,
+		"policy":      policy,
+		"min_quality": minQuality,
+		"top_k":       topK,
+	}, &out)
+	return out, err
+}
+
+// OltpCombinerStats snapshots Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry.
+func (c *Client) OltpCombinerStats(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/oltp/combiner-stats", nil, &out)
 	return out, err
 }

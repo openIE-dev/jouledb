@@ -35,10 +35,57 @@ const TEXT_FLAG_FSST: u8 = 0x80;
 const FSST_ESCAPE: u8 = 0xFF;
 
 const JCOL_FD_STRIPES: usize = 64;
-#[cfg(target_os = "linux")]
-const JCOL_FD_PER_STRIPE: usize = 32;
-#[cfg(not(target_os = "linux"))]
-const JCOL_FD_PER_STRIPE: usize = 4;
+
+#[cfg(unix)]
+fn effective_jcol_fd_per_stripe() -> usize {
+    static PER_STRIPE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *PER_STRIPE.get_or_init(|| {
+        // macOS non-interactive shells default `RLIMIT_NOFILE` soft limit to `256` (`OPEN_MAX = 10240`),
+        // which exhausts FDs on `>= 256`-segment (`60M+` row) `.jcol` tables unless promoted.
+        let mut rl = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `rl` is a valid stack `libc::rlimit` struct for `getrlimit`/`setrlimit`.
+        let cur = unsafe {
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 {
+                #[cfg(target_os = "macos")]
+                let cap: libc::rlim_t = 10_240;
+                #[cfg(not(target_os = "macos"))]
+                let cap: libc::rlim_t = 65_536;
+                let target = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max > cap {
+                    cap
+                } else {
+                    rl.rlim_max
+                };
+                if rl.rlim_cur < target {
+                    let raised = libc::rlimit {
+                        rlim_cur: target,
+                        rlim_max: rl.rlim_max,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &raised) == 0 {
+                        rl.rlim_cur = target;
+                    }
+                }
+                rl.rlim_cur as usize
+            } else {
+                256
+            }
+        };
+        if cur >= 8_192 {
+            32
+        } else if cur >= 2_048 {
+            8
+        } else {
+            1
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn effective_jcol_fd_per_stripe() -> usize {
+    4
+}
 
 fn jcol_fd_cache() -> &'static [std::sync::RwLock<Vec<(PathBuf, Arc<File>)>>; JCOL_FD_STRIPES] {
     static CACHE: std::sync::OnceLock<
@@ -55,7 +102,16 @@ fn jcol_path_stripe(path: &Path) -> usize {
     (h.finish() as usize) & (JCOL_FD_STRIPES - 1)
 }
 
+fn clear_all_jcol_fd_stripes() {
+    for st in jcol_fd_cache() {
+        if let Ok(mut g) = st.write() {
+            g.clear();
+        }
+    }
+}
+
 fn open_jcol_cached(path: &Path) -> io::Result<Arc<File>> {
+    let per_stripe = effective_jcol_fd_per_stripe();
     let stripe = &jcol_fd_cache()[jcol_path_stripe(path)];
     if let Ok(guard) = stripe.read() {
         for (p, f) in guard.iter() {
@@ -64,14 +120,31 @@ fn open_jcol_cached(path: &Path) -> io::Result<Arc<File>> {
             }
         }
     }
-    let opened = Arc::new(File::open(path)?);
+    let opened = match File::open(path) {
+        Ok(f) => Arc::new(f),
+        Err(e) => {
+            #[cfg(unix)]
+            let is_fd_exhausted = matches!(
+                e.raw_os_error(),
+                Some(libc::EMFILE) | Some(libc::ENFILE)
+            );
+            #[cfg(not(unix))]
+            let is_fd_exhausted = false;
+            if is_fd_exhausted {
+                clear_all_jcol_fd_stripes();
+                Arc::new(File::open(path)?)
+            } else {
+                return Err(e);
+            }
+        }
+    };
     if let Ok(mut guard) = stripe.write() {
         for (p, f) in guard.iter() {
             if p.as_path() == path {
                 return Ok(Arc::clone(f));
             }
         }
-        if guard.len() >= JCOL_FD_PER_STRIPE {
+        if guard.len() >= per_stripe {
             guard.remove(0);
         }
         guard.push((path.to_path_buf(), Arc::clone(&opened)));
@@ -310,6 +383,7 @@ fn try_fsst_compress_dict(
 /// without starving 32-thread Rayon query workers on arena locks or 32 KiB TLB shootdowns.
 #[inline]
 pub fn ensure_linux_mmap_allocator() {
+    let _ = effective_jcol_fd_per_stripe();
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         static INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -2597,6 +2671,262 @@ impl DiskColumnTable {
             }
         }
         Some((non_null, total_sum))
+    }
+
+    /// Returns `true` if `col_name` exists and has `null_count == 0` in every segment.
+    pub fn col_has_no_nulls(&self, col_name: &str) -> bool {
+        let ci_opt = self.col_index.get(col_name).copied().or_else(|| {
+            self.col_order
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col_name))
+        });
+        let Some(ci) = ci_opt else {
+            return false;
+        };
+        self.segments
+            .iter()
+            .all(|seg| seg.len == 0 || seg.cols.get(ci).is_some_and(|m| m.null_count == 0))
+    }
+
+    /// Returns global `(min_i64, max_i64)` across all non-empty segments if `col_name` is non-null integer.
+    pub fn global_nonnull_int_bounds(&self, col_name: &str) -> Option<(i64, i64)> {
+        let ci = self.col_index.get(col_name).copied().or_else(|| {
+            self.col_order
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col_name))
+        })?;
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        let mut any = false;
+        for seg in &self.segments {
+            if seg.len == 0 {
+                continue;
+            }
+            let cm = seg.cols.get(ci)?;
+            if cm.null_count != 0 {
+                return None;
+            }
+            let slo = cm.min_int(seg.len)?;
+            let shi = cm.max_int(seg.len)?;
+            lo = lo.min(slo);
+            hi = hi.max(shi);
+            any = true;
+        }
+        any.then_some((lo, hi))
+    }
+
+    /// Zero-arena-expansion streaming `.jcol` `Text` / `FSST` predicate evaluator.
+    ///
+    /// Decodes each `FSST` dictionary entry into a single reusable `128`-byte L1 scratch buffer
+    /// (eliminating `> 1 GB` of `expanded: Vec<u8>` + `offs` + `comp_offs` heap allocations on
+    /// high-cardinality text columns like `orders.o_comment` in `TPC-H Q13` and `part.p_name` in `Q09`)!
+    ///
+    /// Returns:
+    /// - `Ok(None)` if `col_name` is not a `Text`/`AllNull` column (caller should fall back).
+    /// - `Ok(Some(None))` if zero rows in `seg_idx` match `pred`.
+    /// - `Ok(Some(Some(sel)))` with the matching non-empty `u32` row indices.
+    pub fn filter_raw_text_codes<F>(
+        &self,
+        seg_idx: usize,
+        col_name: &str,
+        prev_sel: Option<Vec<u32>>,
+        pred: F,
+    ) -> io::Result<Option<Option<Vec<u32>>>>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        let seg = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment index OOB"))?;
+        let seg_len = seg.len as usize;
+        if seg_len == 0 {
+            return Ok(Some(None));
+        }
+        let Some(&ci) = self.col_index.get(col_name) else {
+            return Ok(None);
+        };
+        let meta = &seg.cols[ci];
+        match meta.kind {
+            DiskColKind::AllNull => return Ok(Some(None)),
+            DiskColKind::Text => {}
+            _ => return Ok(None),
+        }
+        let file = open_jcol_cached(&seg.path)?;
+        let raw = read_slice_at(&file, meta.offset, meta.byte_len as usize)?;
+        if crc32_bytes(&raw) != meta.crc32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt .jcol text slice (CRC32 mismatch)",
+            ));
+        }
+        if raw.len() < 9 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "short text header",
+            ));
+        }
+        let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if dict_len == 0 {
+            return Ok(Some(None));
+        }
+        let raw_cw = raw[4];
+        let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
+        let code_width = raw_cw & 0x7F;
+        let need_codes = seg_len * (code_width as usize);
+
+        let mut ok_bits = vec![0u64; dict_len.div_ceil(64)];
+        let mut any_match = false;
+        let mut all_match = true;
+
+        let codes_off = if !is_fsst {
+            let offs_start = 5usize;
+            let offs_end = offs_start + (dict_len + 1) * 4;
+            if raw.len() < offs_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short text offsets",
+                ));
+            }
+            let last_o = offs_start + dict_len * 4;
+            let arena_len =
+                u32::from_le_bytes([raw[last_o], raw[last_o + 1], raw[last_o + 2], raw[last_o + 3]])
+                    as usize;
+            let arena_end = offs_end + arena_len;
+            if raw.len() < arena_end + need_codes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short text arena or codes",
+                ));
+            }
+            let mut a =
+                u32::from_le_bytes([raw[offs_start], raw[offs_start + 1], raw[offs_start + 2], raw[offs_start + 3]])
+                    as usize;
+            for i in 0..dict_len {
+                let bo = offs_start + (i + 1) * 4;
+                let b = u32::from_le_bytes([raw[bo], raw[bo + 1], raw[bo + 2], raw[bo + 3]]) as usize;
+                if b < a || b > arena_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid text dictionary offset",
+                    ));
+                }
+                let m = pred(&raw[offs_end + a..offs_end + b]);
+                if m {
+                    ok_bits[i >> 6] |= 1u64 << (i & 63);
+                    any_match = true;
+                } else {
+                    all_match = false;
+                }
+                a = b;
+            }
+            arena_end
+        } else {
+            let (ft, offs_start) = FsstTable::from_slice(&raw, 5)?;
+            let offs_end = offs_start + (dict_len + 1) * 4;
+            if raw.len() < offs_end {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short FSST text offsets",
+                ));
+            }
+            let last_o = offs_start + dict_len * 4;
+            let comp_arena_len =
+                u32::from_le_bytes([raw[last_o], raw[last_o + 1], raw[last_o + 2], raw[last_o + 3]])
+                    as usize;
+            let comp_arena_end = offs_end + comp_arena_len;
+            if raw.len() < comp_arena_end + need_codes {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "short FSST text arena or codes",
+                ));
+            }
+            let comp_arena = &raw[offs_end..comp_arena_end];
+            let mut scratch = Vec::with_capacity(128);
+            let mut a =
+                u32::from_le_bytes([raw[offs_start], raw[offs_start + 1], raw[offs_start + 2], raw[offs_start + 3]])
+                    as usize;
+            for i in 0..dict_len {
+                let bo = offs_start + (i + 1) * 4;
+                let b = u32::from_le_bytes([raw[bo], raw[bo + 1], raw[bo + 2], raw[bo + 3]]) as usize;
+                if b < a || b > comp_arena_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid FSST dictionary offset",
+                    ));
+                }
+                ft.decode_into(&comp_arena[a..b], &mut scratch)?;
+                let m = pred(&scratch);
+                if m {
+                    ok_bits[i >> 6] |= 1u64 << (i & 63);
+                    any_match = true;
+                } else {
+                    all_match = false;
+                }
+                a = b;
+            }
+            comp_arena_end
+        };
+
+        if !any_match {
+            return Ok(Some(None));
+        }
+        if all_match && meta.null_count == 0 {
+            let out = prev_sel.unwrap_or_else(|| (0..seg_len as u32).collect());
+            return Ok(Some(Some(out)));
+        }
+
+        let codes_raw = &raw[codes_off..codes_off + need_codes];
+        let code_ok = |ri: usize| -> bool {
+            match code_width {
+                1 => {
+                    let c = codes_raw[ri] as usize;
+                    c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                }
+                2 => {
+                    let c = u16::from_le_bytes([codes_raw[ri * 2], codes_raw[ri * 2 + 1]]) as usize;
+                    c != 0xFFFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                }
+                4 => {
+                    let base = ri * 4;
+                    let u = u32::from_le_bytes([
+                        codes_raw[base],
+                        codes_raw[base + 1],
+                        codes_raw[base + 2],
+                        codes_raw[base + 3],
+                    ]);
+                    let c = u as usize;
+                    u != NULL_CODE_U32 && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                }
+                _ => false,
+            }
+        };
+
+        let next = match prev_sel {
+            Some(prev) => {
+                let mut v = Vec::with_capacity(prev.len());
+                for r in prev {
+                    if code_ok(r as usize) {
+                        v.push(r);
+                    }
+                }
+                v
+            }
+            None => {
+                let mut v = Vec::with_capacity(seg_len / 2);
+                for ri in 0..seg_len {
+                    if code_ok(ri) {
+                        v.push(ri as u32);
+                    }
+                }
+                v
+            }
+        };
+        if next.is_empty() {
+            Ok(Some(None))
+        } else {
+            Ok(Some(Some(next)))
+        }
     }
 
     /// Read a `.jcol` `Text` column slice in zero-`Arc<str>` raw byte-arena form

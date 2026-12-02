@@ -117,12 +117,23 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".ppm",
         ".bmp",
         ".png",
+        ".jpg",
+        ".jpeg",
         ".tif",
         ".tiff",
         ".glb",
         ".obj",
         ".safetensors",
         ".gguf",
+        ".npy",
+        ".fits",
+        ".fit",
+        ".fts",
+        ".nii",
+        ".dcm",
+        ".dicom",
+        ".gds",
+        ".gds2",
         ".stl",
         ".step",
         ".stp",
@@ -148,12 +159,13 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".usdz",
         ".epub",
         ".docx",
+        ".tar",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `20` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `27` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
@@ -161,25 +173,32 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "ppm", "extensions": [".ppm"], "domain": "image_raw", "magic": "P6" },
         { "format": "bmp", "extensions": [".bmp"], "domain": "image_raster", "magic": "BM" },
         { "format": "png", "extensions": [".png"], "domain": "image_lossless", "magic": "\\x89PNG\\r\\n\\x1a\\n" },
+        { "format": "jpeg_exif", "extensions": [".jpg", ".jpeg"], "domain": "image_photographic_exif", "magic": "\\xff\\xd8\\xff" },
         { "format": "tiff_geotiff", "extensions": [".tif", ".tiff"], "domain": "geospatial_scientific_raster", "magic": "II*\\x00 | MM\\x00*" },
         { "format": "glb_gltf2", "extensions": [".glb"], "domain": "3d_spatial_scene", "magic": "glTF" },
         { "format": "obj_mesh", "extensions": [".obj"], "domain": "3d_mesh", "magic": "v / f" },
         { "format": "stl_cad", "extensions": [".stl"], "domain": "cad_manufacturing", "magic": "80B header + u32 tris | solid" },
         { "format": "step_iso10303", "extensions": [".step", ".stp"], "domain": "cad_bim_brep", "magic": "ISO-10303-21;" },
+        { "format": "gdsii_vlsi", "extensions": [".gds", ".gds2"], "domain": "semiconductor_vlsi_eda", "magic": "\\x00\\x06\\x00\\x02" },
         { "format": "mp4_isobmff", "extensions": [".mp4", ".m4a", ".mov"], "domain": "video_container", "magic": "....ftyp" },
         { "format": "pdf", "extensions": [".pdf"], "domain": "document_literature", "magic": "%PDF-" },
         { "format": "safetensors", "extensions": [".safetensors"], "domain": "ml_weights", "magic": "u64_le json_len + JSON" },
         { "format": "gguf", "extensions": [".gguf"], "domain": "llm_quantized_weights", "magic": "GGUF" },
+        { "format": "numpy_npy", "extensions": [".npy"], "domain": "scientific_ndarray", "magic": "\\x93NUMPY" },
+        { "format": "fits_astro", "extensions": [".fits", ".fit", ".fts"], "domain": "astrophysics_observational_hdu", "magic": "SIMPLE  =" },
+        { "format": "nifti1_neuro", "extensions": [".nii"], "domain": "neuroimaging_mri_volume", "magic": "sizeof_hdr=348 + n+1\\x00|ni1\\x00" },
+        { "format": "dicom_medical", "extensions": [".dcm", ".dicom"], "domain": "clinical_radiology_imaging", "magic": "128B preamble + DICM" },
         { "format": "parquet", "extensions": [".parquet"], "domain": "columnar_lakehouse", "magic": "PAR1...PAR1" },
         { "format": "arrow_ipc", "extensions": [".arrow", ".feather", ".ipc"], "domain": "columnar_ipc", "magic": "ARROW1\\x00\\x00" },
         { "format": "sqlite3", "extensions": [".sqlite", ".sqlite3", ".db"], "domain": "embedded_btree_db", "magic": "SQLite format 3\\x00" },
         { "format": "wasm", "extensions": [".wasm"], "domain": "bytecode_sandbox", "magic": "\\x00asm\\x01\\x00\\x00\\x00" },
         { "format": "elf", "extensions": [".elf", ".so"], "domain": "native_executable_firmware", "magic": "\\x7fELF" },
-        { "format": "zip_archive", "extensions": [".zip", ".whl", ".jar", ".apk", ".mcpb", ".usdz", ".epub", ".docx"], "domain": "package_bundle_spatial_usdz", "magic": "PK\\x03\\x04 / PK\\x05\\x06" }
+        { "format": "zip_archive", "extensions": [".zip", ".whl", ".jar", ".apk", ".mcpb", ".usdz", ".epub", ".docx"], "domain": "package_bundle_spatial_usdz", "magic": "PK\\x03\\x04 / PK\\x05\\x06" },
+        { "format": "tar_posix", "extensions": [".tar"], "domain": "oci_layer_webdataset_shard", "magic": "ustar (@257)" }
     ]);
     serde_json::json!({
         "ok": true,
-        "format_count": 20,
+        "format_count": 27,
         "formats": formats,
     })
 }
@@ -469,8 +488,23 @@ fn extract_spans_for_world_file(
     {
         return extract_zip_archive_sparse(world_rt, world, path, max_spans);
     }
+    if low.ends_with(".tar") {
+        return extract_tar_posix_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".npy") {
+        return extract_numpy_npy_sparse(world_rt, world, path);
+    }
+    if low.ends_with(".fits") || low.ends_with(".fit") || low.ends_with(".fts") {
+        return extract_fits_astro_sparse(world_rt, world, path);
+    }
+    if low.ends_with(".nii") {
+        return extract_nifti1_neuro_sparse(world_rt, world, path);
+    }
+    if low.ends_with(".dcm") || low.ends_with(".dicom") {
+        return extract_dicom_medical_sparse(world_rt, world, path);
+    }
 
-    // Read up to 64 MiB for acoustic/image/CAD/PDF/Wasm/ELF inspection via sparse range read:
+    // Read up to 64 MiB for acoustic/image/CAD/EDA/PDF/Wasm/ELF inspection via sparse range read:
     let Some((bytes, logical_size)) =
         world_rt.read_effective_range(world, path, 0, 64 * 1024 * 1024)?
     else {
@@ -490,6 +524,9 @@ fn extract_spans_for_world_file(
         Ok(extract_bmp_spans(&bytes, path))
     } else if low.ends_with(".png") {
         Ok(extract_png_spans(&bytes, logical_size, path))
+    } else if low.ends_with(".jpg") || low.ends_with(".jpeg") || bytes.starts_with(b"\xff\xd8\xff")
+    {
+        Ok(extract_jpeg_exif_spans(&bytes, logical_size, path))
     } else if low.ends_with(".tif") || low.ends_with(".tiff") {
         Ok(extract_tiff_geotiff_spans(&bytes, logical_size, path))
     } else if low.ends_with(".obj") {
@@ -498,6 +535,16 @@ fn extract_spans_for_world_file(
         Ok(extract_stl_cad_spans(&bytes, logical_size, path))
     } else if low.ends_with(".step") || low.ends_with(".stp") {
         Ok(extract_step_iso10303_spans(&bytes, path, max_spans))
+    } else if low.ends_with(".gds")
+        || low.ends_with(".gds2")
+        || (bytes.len() >= 4 && bytes[2] == 0x00 && bytes[3] == 0x02)
+    {
+        Ok(extract_gdsii_vlsi_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
     } else if low.ends_with(".pdf") {
         Ok(extract_pdf_document_spans(
             &bytes,
@@ -509,6 +556,18 @@ fn extract_spans_for_world_file(
         Ok(extract_wasm_module_spans(&bytes, path, max_spans))
     } else if low.ends_with(".elf") || low.ends_with(".so") || bytes.starts_with(b"\x7fELF") {
         Ok(extract_elf_binary_spans(&bytes, logical_size, path))
+    } else if bytes.starts_with(b"\x93NUMPY") {
+        extract_numpy_npy_sparse(world_rt, world, path)
+    } else if bytes.starts_with(b"SIMPLE  =") {
+        extract_fits_astro_sparse(world_rt, world, path)
+    } else if bytes.len() >= 348
+        && (&bytes[344..348] == b"n+1\0" || &bytes[344..348] == b"ni1\0")
+    {
+        extract_nifti1_neuro_sparse(world_rt, world, path)
+    } else if bytes.len() >= 132 && &bytes[128..132] == b"DICM" {
+        extract_dicom_medical_sparse(world_rt, world, path)
+    } else if bytes.len() >= 262 && &bytes[257..262] == b"ustar" {
+        extract_tar_posix_sparse(world_rt, world, path, max_spans)
     } else {
         Ok(Vec::new())
     }
@@ -530,7 +589,7 @@ pub fn inspect_world_binary_header(
     } else {
         format!("/{}", raw_path.trim())
     };
-    let Some((magic_buf, logical_bytes)) = world_rt.read_effective_range(world, &path, 0, 64)?
+    let Some((magic_buf, logical_bytes)) = world_rt.read_effective_range(world, &path, 0, 512)?
     else {
         return Err(QueryErrorResponse::execution_error(&format!(
             "path '{path}' not found in world '{world}'"
@@ -540,6 +599,22 @@ pub fn inspect_world_binary_header(
     let detected_format = spans.first().map(|s| s.format).unwrap_or_else(|| {
         if magic_buf.starts_with(b"GGUF") {
             "gguf"
+        } else if magic_buf.starts_with(b"\x93NUMPY") {
+            "numpy_npy"
+        } else if magic_buf.starts_with(b"SIMPLE  =") {
+            "fits_astro"
+        } else if magic_buf.len() >= 348
+            && (&magic_buf[344..348] == b"n+1\0" || &magic_buf[344..348] == b"ni1\0")
+        {
+            "nifti1_neuro"
+        } else if magic_buf.len() >= 132 && &magic_buf[128..132] == b"DICM" {
+            "dicom_medical"
+        } else if magic_buf.starts_with(b"\xff\xd8\xff") {
+            "jpeg_exif"
+        } else if magic_buf.len() >= 4 && magic_buf[0..4] == [0x00, 0x06, 0x00, 0x02] {
+            "gdsii_vlsi"
+        } else if magic_buf.len() >= 262 && &magic_buf[257..262] == b"ustar" {
+            "tar_posix"
         } else if magic_buf.starts_with(b"SQLite format 3\0") {
             "sqlite3"
         } else if magic_buf.starts_with(b"PAR1") {
@@ -3381,4 +3456,970 @@ fn extract_elf_binary_spans(bytes: &[u8], logical_size: u64, path: &str) -> Vec<
         });
     }
     out
+}
+
+// ── 18. NumPy `.npy` (`\x93NUMPY`) Scientific NDArray Tensor ────────────────
+
+fn parse_npy_header_field<'a>(hdr: &'a str, key: &str) -> Option<&'a str> {
+    let idx = hdr.find(key)?;
+    let rest = hdr[idx + key.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    Some(rest)
+}
+
+fn extract_numpy_npy_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr_buf, total_bytes)) = world_rt.read_effective_range(world, path, 0, 65_536)?
+    else {
+        return Ok(Vec::new());
+    };
+    if hdr_buf.len() < 10 || &hdr_buf[0..6] != b"\x93NUMPY" {
+        return Ok(Vec::new());
+    }
+    let major = hdr_buf[6];
+    let minor = hdr_buf[7];
+    let (hdr_len, prefix_len) = match major {
+        1 => (u16::from_le_bytes([hdr_buf[8], hdr_buf[9]]) as usize, 10usize),
+        2 | 3 if hdr_buf.len() >= 12 => (
+            u32::from_le_bytes([hdr_buf[8], hdr_buf[9], hdr_buf[10], hdr_buf[11]]) as usize,
+            12usize,
+        ),
+        _ => return Ok(Vec::new()),
+    };
+    let data_offset = prefix_len.saturating_add(hdr_len);
+    if data_offset > hdr_buf.len() || (data_offset as u64) > total_bytes {
+        return Ok(Vec::new());
+    }
+    let dict_str = String::from_utf8_lossy(&hdr_buf[prefix_len..data_offset]);
+    let descr = parse_npy_header_field(&dict_str, "'descr'")
+        .or_else(|| parse_npy_header_field(&dict_str, "\"descr\""))
+        .and_then(|s| {
+            let q = s.chars().next()?;
+            if q == '\'' || q == '"' {
+                let inner = &s[1..];
+                let end = inner.find(q)?;
+                Some(&inner[..end])
+            } else {
+                None
+            }
+        })
+        .unwrap_or("<f4")
+        .to_string();
+    let fortran_order = parse_npy_header_field(&dict_str, "'fortran_order'")
+        .or_else(|| parse_npy_header_field(&dict_str, "\"fortran_order\""))
+        .is_some_and(|s| s.starts_with("True"));
+    let mut shape: Vec<u64> = Vec::new();
+    if let Some(sh_rest) = parse_npy_header_field(&dict_str, "'shape'")
+        .or_else(|| parse_npy_header_field(&dict_str, "\"shape\""))
+        && let Some(lp) = sh_rest.find('(')
+        && let Some(rp) = sh_rest[lp + 1..].find(')')
+    {
+        for part in sh_rest[lp + 1..lp + 1 + rp].split(',') {
+            let trimmed = part.trim();
+            if !trimmed.is_empty()
+                && let Ok(d) = trimmed.parse::<u64>()
+            {
+                shape.push(d);
+            }
+        }
+    }
+    let numel: u64 = if shape.is_empty() {
+        1
+    } else {
+        shape.iter().copied().fold(1u64, u64::saturating_mul)
+    };
+    let shape_str = if shape.is_empty() {
+        "scalar".to_string()
+    } else {
+        shape
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("x")
+    };
+    let mut rms = 0.0f32;
+    if (descr == "<f4" || descr == "|f4" || descr == "f4")
+        && (data_offset as u64) < total_bytes
+        && let Ok(Some((probe, _))) =
+            world_rt.read_effective_range(world, path, data_offset as u64, 128)
+    {
+        let mut acc = 0.0f64;
+        let mut cnt = 0usize;
+        for ch in probe.chunks_exact(4) {
+            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+            if v.is_finite() {
+                acc += f64::from(v * v);
+                cnt += 1;
+            }
+        }
+        if cnt > 0 {
+            rms = (acc / (cnt as f64)).sqrt() as f32;
+        }
+    }
+
+    let mut out = vec![RawExtractedSpan {
+        format: "numpy_npy",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "scientific_ndarray",
+        label: "npy:header".to_string(),
+        summary_text: format!(
+            "NumPy v{major}.{minor} header descr={descr} shape=[{shape_str}] fortran_order={fortran_order} ({data_offset} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: data_offset as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![major as f32, shape.len() as f32, (numel as f32).ln_1p()],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:numpy_npy".to_string(),
+            format!("dtype:{descr}"),
+            format!("shape:{shape_str}"),
+        ],
+    }];
+    if (data_offset as u64) < total_bytes {
+        let payload_len = total_bytes - data_offset as u64;
+        out.push(RawExtractedSpan {
+            format: "numpy_npy",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "scientific_ndarray",
+            label: format!("npy:ndarray:{shape_str}"),
+            summary_text: format!(
+                "NumPy NDArray payload descr={descr} shape=[{shape_str}] elems={numel} bytes={payload_len} in {path}"
+            ),
+            byte_start: data_offset as u64,
+            byte_end: total_bytes,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![
+                (numel as f32).ln_1p(),
+                shape.len() as f32,
+                (payload_len as f32).ln_1p(),
+                rms,
+            ],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:numpy_npy".to_string(),
+                format!("dtype:{descr}"),
+                format!("shape:{shape_str}"),
+            ],
+        });
+    }
+    Ok(out)
+}
+
+// ── 19. NASA/IAU `.fits` (`SIMPLE  =`) Astrophysics & Observational HDU ─────
+
+fn extract_fits_astro_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, total_bytes)) = world_rt.read_effective_range(world, path, 0, 115_200)? else {
+        return Ok(Vec::new());
+    };
+    if hdr.len() < 80 || !hdr.starts_with(b"SIMPLE  =") {
+        return Ok(Vec::new());
+    }
+    let mut bitpix: i64 = 0;
+    let mut naxis: usize = 0;
+    let mut axes: Vec<u64> = Vec::new();
+    let mut object_name = String::new();
+    let mut telescop = String::new();
+    let mut end_card_idx: Option<usize> = None;
+
+    for (ci, card) in hdr.chunks_exact(80).enumerate() {
+        let line = String::from_utf8_lossy(card);
+        let key = line.get(..8).unwrap_or("").trim();
+        if key == "END" {
+            end_card_idx = Some(ci);
+            break;
+        }
+        if let Some(eq_rest) = line.get(8..).and_then(|s| s.strip_prefix("= ")) {
+            let val_part = eq_rest.split('/').next().unwrap_or("").trim();
+            if key == "BITPIX" {
+                bitpix = val_part.parse::<i64>().unwrap_or(0);
+            } else if key == "NAXIS" {
+                naxis = val_part.parse::<usize>().unwrap_or(0).min(16);
+                axes.resize(naxis, 0);
+            } else if let Some(ax_num) = key.strip_prefix("NAXIS")
+                && let Ok(idx1) = ax_num.parse::<usize>()
+                && idx1 >= 1
+                && idx1 <= 16
+            {
+                if axes.len() < idx1 {
+                    axes.resize(idx1, 0);
+                }
+                axes[idx1 - 1] = val_part.parse::<u64>().unwrap_or(0);
+            } else if key == "OBJECT" {
+                object_name = val_part.trim_matches('\'').trim().to_string();
+            } else if key == "TELESCOP" {
+                telescop = val_part.trim_matches('\'').trim().to_string();
+            }
+        }
+    }
+
+    let cards_used = end_card_idx.map_or(36, |i| i + 1);
+    let raw_hdr_bytes = (cards_used as u64).saturating_mul(80);
+    let hdr_end = raw_hdr_bytes.div_ceil(2880).saturating_mul(2880).min(total_bytes);
+    let axes_str = if axes.is_empty() {
+        "0".to_string()
+    } else {
+        axes.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join("x")
+    };
+    let elem_bytes = (bitpix.unsigned_abs() / 8).max(1);
+    let numel = if axes.is_empty() {
+        0u64
+    } else {
+        axes.iter().copied().fold(1u64, u64::saturating_mul)
+    };
+    let raw_data_bytes = numel.saturating_mul(elem_bytes);
+
+    let mut tags = vec![
+        "medium:fits_astro".to_string(),
+        format!("bitpix:{bitpix}"),
+        format!("axes:{axes_str}"),
+    ];
+    if !telescop.is_empty() {
+        tags.push(format!("telescope:{telescop}"));
+    }
+    let obj_tag = if object_name.is_empty() {
+        "primary_hdu"
+    } else {
+        object_name.as_str()
+    };
+
+    let mut out = vec![RawExtractedSpan {
+        format: "fits_astro",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "astrophysics_hdu",
+        label: format!("fits:hdu0_header:{obj_tag}"),
+        summary_text: format!(
+            "FITS Primary HDU header BITPIX={bitpix} NAXIS={naxis} axes=[{axes_str}] object='{obj_tag}' ({hdr_end} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![bitpix as f32, naxis as f32, (numel as f32).ln_1p()],
+        spatial_xyz: None,
+        matter_tags: tags.clone(),
+    }];
+
+    if hdr_end < total_bytes && raw_data_bytes > 0 {
+        let data_end = hdr_end.saturating_add(raw_data_bytes).min(total_bytes);
+        out.push(RawExtractedSpan {
+            format: "fits_astro",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "astrophysics_hdu",
+            label: format!("fits:hdu0_data:{axes_str}"),
+            summary_text: format!(
+                "FITS Primary Array BITPIX={bitpix} axes=[{axes_str}] elems={numel} ({} B) in {path}",
+                data_end - hdr_end
+            ),
+            byte_start: hdr_end,
+            byte_end: data_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![bitpix as f32, (numel as f32).ln_1p(), ((data_end - hdr_end) as f32).ln_1p()],
+            spatial_xyz: None,
+            matter_tags: tags,
+        });
+    }
+    Ok(out)
+}
+
+// ── 20. NIfTI-1 `.nii` (`n+1\0` / `ni1\0`) 3D/4D Neuroimaging MRI Volume ────
+
+fn extract_nifti1_neuro_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, total_bytes)) = world_rt.read_effective_range(world, path, 0, 1024)? else {
+        return Ok(Vec::new());
+    };
+    if hdr.len() < 348 || (&hdr[344..348] != b"n+1\0" && &hdr[344..348] != b"ni1\0") {
+        return Ok(Vec::new());
+    }
+    let sizeof_le = i32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let sizeof_be = i32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let le = if sizeof_le == 348 {
+        true
+    } else if sizeof_be == 348 {
+        false
+    } else {
+        return Ok(Vec::new());
+    };
+    let rd16 = |off: usize| -> i16 {
+        if le {
+            i16::from_le_bytes([hdr[off], hdr[off + 1]])
+        } else {
+            i16::from_be_bytes([hdr[off], hdr[off + 1]])
+        }
+    };
+    let rdf32 = |off: usize| -> f32 {
+        let b = [hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]];
+        if le {
+            f32::from_le_bytes(b)
+        } else {
+            f32::from_be_bytes(b)
+        }
+    };
+
+    let ndim = rd16(40).clamp(1, 7) as usize;
+    let mut dims = Vec::with_capacity(ndim);
+    let mut voxels = 1u64;
+    for i in 1..=ndim {
+        let d = rd16(40 + i * 2).max(1) as u64;
+        dims.push(d);
+        voxels = voxels.saturating_mul(d);
+    }
+    let datatype = rd16(70);
+    let bitpix = rd16(72).max(8) as u64;
+    let dx = rdf32(80).abs().max(0.001);
+    let dy = rdf32(84).abs().max(0.001);
+    let dz = rdf32(88).abs().max(0.001);
+    let vox_off_raw = rdf32(108);
+    let vox_offset = if vox_off_raw.is_finite() && vox_off_raw >= 348.0 {
+        (vox_off_raw as u64).min(total_bytes)
+    } else {
+        352u64.min(total_bytes)
+    };
+    let nx = dims.first().copied().unwrap_or(1) as f32;
+    let ny = dims.get(1).copied().unwrap_or(1) as f32;
+    let nz = dims.get(2).copied().unwrap_or(1) as f32;
+    let center_mm = [nx * dx * 0.5, ny * dy * 0.5, nz * dz * 0.5];
+    let dims_str = dims
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join("x");
+    let dt_name = match datatype {
+        2 => "uint8",
+        4 => "int16",
+        8 => "int32",
+        16 => "float32",
+        64 => "float64",
+        512 => "uint16",
+        _ => "nifti_vox",
+    };
+
+    let mut out = vec![RawExtractedSpan {
+        format: "nifti1_neuro",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "neuroimaging_volume",
+        label: "nifti:header".to_string(),
+        summary_text: format!(
+            "NIfTI-1 neuroimaging header dims=[{dims_str}] dtype={dt_name} ({bitpix}-bit) pixdim_mm=[{dx:.2},{dy:.2},{dz:.2}] in {path}"
+        ),
+        byte_start: 0,
+        byte_end: 348,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![ndim as f32, bitpix as f32, dx, dy, dz],
+        spatial_xyz: Some(center_mm),
+        matter_tags: vec![
+            "medium:nifti1_neuro".to_string(),
+            format!("dtype:{dt_name}"),
+            format!("dims:{dims_str}"),
+        ],
+    }];
+
+    if vox_offset < total_bytes {
+        out.push(RawExtractedSpan {
+            format: "nifti1_neuro",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "neuroimaging_volume",
+            label: format!("nifti:voxels:{dims_str}"),
+            summary_text: format!(
+                "NIfTI-1 3D/4D voxel volume dims=[{dims_str}] voxels={voxels} dtype={dt_name} ({} B) in {path}",
+                total_bytes - vox_offset
+            ),
+            byte_start: vox_offset,
+            byte_end: total_bytes,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(voxels as f32).ln_1p(), dx, dy, dz],
+            spatial_xyz: Some(center_mm),
+            matter_tags: vec![
+                "medium:nifti1_neuro".to_string(),
+                format!("dtype:{dt_name}"),
+                format!("dims:{dims_str}"),
+            ],
+        });
+    }
+    Ok(out)
+}
+
+// ── 21. DICOM `.dcm` (`128B` + `DICM`) Clinical Radiology Imaging ───────────
+
+fn is_dicom_long_explicit_vr(vr: &[u8; 2]) -> bool {
+    matches!(
+        vr,
+        b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"SV" | b"UC" | b"UN" | b"UR"
+            | b"UT" | b"UV"
+    )
+}
+
+fn extract_dicom_medical_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((buf, total_bytes)) = world_rt.read_effective_range(world, path, 0, 262_144)? else {
+        return Ok(Vec::new());
+    };
+    if buf.len() < 132 || &buf[128..132] != b"DICM" {
+        return Ok(Vec::new());
+    }
+    let mut pos = 132usize;
+    let mut modality_code = "OT".to_string();
+    let mut rows: u16 = 0;
+    let mut cols: u16 = 0;
+    let mut bits_alloc: u16 = 16;
+    let mut pixel_data_span: Option<(u64, u64)> = None;
+
+    for _ in 0..4096 {
+        if pos + 8 > buf.len() {
+            break;
+        }
+        let group = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
+        let elem = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]);
+        let vr_cand = [buf[pos + 4], buf[pos + 5]];
+        let explicit_vr = vr_cand[0].is_ascii_uppercase() && vr_cand[1].is_ascii_uppercase();
+        let (val_off, val_len) = if explicit_vr {
+            if is_dicom_long_explicit_vr(&vr_cand) {
+                if pos + 12 > buf.len() {
+                    break;
+                }
+                let vl = u32::from_le_bytes([
+                    buf[pos + 8],
+                    buf[pos + 9],
+                    buf[pos + 10],
+                    buf[pos + 11],
+                ]) as usize;
+                (pos + 12, vl)
+            } else {
+                let vl = u16::from_le_bytes([buf[pos + 6], buf[pos + 7]]) as usize;
+                (pos + 8, vl)
+            }
+        } else {
+            let vl =
+                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
+                    as usize;
+            (pos + 8, vl)
+        };
+
+        if (group, elem) == (0x7FE0, 0x0010) {
+            let p_start = val_off as u64;
+            let p_end = if val_len == 0xFFFF_FFFF {
+                total_bytes
+            } else {
+                p_start.saturating_add(val_len as u64).min(total_bytes)
+            };
+            pixel_data_span = Some((p_start, p_end));
+            break;
+        }
+        if val_len == 0xFFFF_FFFF || val_off.saturating_add(val_len) > buf.len() {
+            break;
+        }
+        let vslice = &buf[val_off..val_off + val_len];
+        match (group, elem) {
+            (0x0008, 0x0060) => {
+                let s = String::from_utf8_lossy(vslice)
+                    .trim_matches([' ', '\0'])
+                    .to_string();
+                if !s.is_empty() {
+                    modality_code = s;
+                }
+            }
+            (0x0028, 0x0010) if vslice.len() >= 2 => {
+                rows = u16::from_le_bytes([vslice[0], vslice[1]]);
+            }
+            (0x0028, 0x0011) if vslice.len() >= 2 => {
+                cols = u16::from_le_bytes([vslice[0], vslice[1]]);
+            }
+            (0x0028, 0x0100) if vslice.len() >= 2 => {
+                bits_alloc = u16::from_le_bytes([vslice[0], vslice[1]]);
+            }
+            _ => {}
+        }
+        pos = val_off + val_len;
+    }
+
+    let meta_end = pixel_data_span
+        .map_or((pos as u64).min(total_bytes), |(ps, _)| ps.min(total_bytes))
+        .max(132);
+    let mut out = vec![RawExtractedSpan {
+        format: "dicom_medical",
+        modality: MorphicModality::Image,
+        modality_label: "medical_imaging",
+        label: format!("dicom:metadata:{modality_code}"),
+        summary_text: format!(
+            "DICOM Part-10 metadata modality={modality_code} {cols}x{rows} {bits_alloc}-bit ({meta_end} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: meta_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![f32::from(cols), f32::from(rows), f32::from(bits_alloc)],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:dicom_medical".to_string(),
+            format!("dicom_modality:{modality_code}"),
+            format!("dims:{cols}x{rows}"),
+        ],
+    }];
+    if let Some((p_start, p_end)) = pixel_data_span
+        && p_end > p_start
+    {
+        out.push(RawExtractedSpan {
+            format: "dicom_medical",
+            modality: MorphicModality::Image,
+            modality_label: "medical_imaging",
+            label: format!("dicom:pixel_data:{modality_code}:{cols}x{rows}"),
+            summary_text: format!(
+                "DICOM (7FE0,0010) PixelData modality={modality_code} {cols}x{rows} {bits_alloc}-bit ({} B) in {path}",
+                p_end - p_start
+            ),
+            byte_start: p_start,
+            byte_end: p_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![
+                f32::from(cols),
+                f32::from(rows),
+                ((p_end - p_start) as f32).ln_1p(),
+            ],
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:dicom_medical".to_string(),
+                format!("dicom_modality:{modality_code}"),
+            ],
+        });
+    }
+    Ok(out)
+}
+
+// ── 22. Calma `GDSII` `.gds` / `.gds2` Semiconductor VLSI & Photonics EDA ───
+
+fn extract_gdsii_vlsi_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 6 {
+        return Vec::new();
+    }
+    let first_len = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
+    if first_len < 4 || bytes[2] != 0x00 || bytes[3] != 0x02 {
+        return Vec::new();
+    }
+    let mut lib_name = "chip_lib".to_string();
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut cur_cell_start: Option<usize> = None;
+    let mut cur_cell_name = String::new();
+    let mut cur_min_x = i32::MAX;
+    let mut cur_max_x = i32::MIN;
+    let mut cur_min_y = i32::MAX;
+    let mut cur_max_y = i32::MIN;
+    let mut cur_layer: i16 = 0;
+    let mut poly_count = 0usize;
+
+    while pos + 4 <= bytes.len() && out.len() < max_spans {
+        let rlen = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if rlen < 4 || pos + rlen > bytes.len() {
+            break;
+        }
+        let rtype = bytes[pos + 2];
+        let payload = &bytes[pos + 4..pos + rlen];
+        match rtype {
+            0x02 => {
+                let s = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
+                if !s.is_empty() {
+                    lib_name = s;
+                }
+            }
+            0x05 => {
+                cur_cell_start = Some(pos);
+                cur_cell_name.clear();
+                cur_min_x = i32::MAX;
+                cur_max_x = i32::MIN;
+                cur_min_y = i32::MAX;
+                cur_max_y = i32::MIN;
+                cur_layer = 0;
+                poly_count = 0;
+            }
+            0x06 => {
+                cur_cell_name = String::from_utf8_lossy(payload)
+                    .trim_matches('\0')
+                    .trim()
+                    .to_string();
+            }
+            0x08 | 0x09 | 0x0A => {
+                poly_count += 1;
+            }
+            0x0D if payload.len() >= 2 => {
+                cur_layer = i16::from_be_bytes([payload[0], payload[1]]);
+            }
+            0x10 => {
+                for xy in payload.chunks_exact(8) {
+                    let x = i32::from_be_bytes([xy[0], xy[1], xy[2], xy[3]]);
+                    let y = i32::from_be_bytes([xy[4], xy[5], xy[6], xy[7]]);
+                    cur_min_x = cur_min_x.min(x);
+                    cur_max_x = cur_max_x.max(x);
+                    cur_min_y = cur_min_y.min(y);
+                    cur_max_y = cur_max_y.max(y);
+                }
+            }
+            0x07 => {
+                if let Some(cstart) = cur_cell_start.take() {
+                    let cend = (pos + rlen) as u64;
+                    let cname = if cur_cell_name.is_empty() {
+                        format!("cell_{}", out.len())
+                    } else {
+                        cur_cell_name.clone()
+                    };
+                    let xyz = if cur_min_x <= cur_max_x && cur_min_y <= cur_max_y {
+                        Some([
+                            ((cur_min_x as f64 + cur_max_x as f64) * 0.5e-3) as f32,
+                            ((cur_min_y as f64 + cur_max_y as f64) * 0.5e-3) as f32,
+                            f32::from(cur_layer),
+                        ])
+                    } else {
+                        None
+                    };
+                    out.push(RawExtractedSpan {
+                        format: "gdsii_vlsi",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "vlsi_layout_cell",
+                        label: format!("gdsii:{lib_name}:{cname}"),
+                        summary_text: format!(
+                            "GDSII VLSI layout cell '{cname}' in library '{lib_name}' elements={poly_count} layer={cur_layer} ({} B) in {path}",
+                            cend - cstart as u64
+                        ),
+                        byte_start: cstart as u64,
+                        byte_end: cend.min(logical_size),
+                        t_start_ms: 0,
+                        t_end_ms: 0,
+                        media_duration_ms: 0,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![poly_count as f32, f32::from(cur_layer), (cend - cstart as u64) as f32],
+                        spatial_xyz: xyz,
+                        matter_tags: vec![
+                            "medium:gdsii_vlsi".to_string(),
+                            format!("gds_lib:{lib_name}"),
+                            format!("gds_cell:{cname}"),
+                        ],
+                    });
+                }
+            }
+            0x04 => break, // ENDLIB
+            _ => {}
+        }
+        pos += rlen;
+    }
+
+    if out.is_empty() {
+        out.push(RawExtractedSpan {
+            format: "gdsii_vlsi",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "vlsi_layout_cell",
+            label: format!("gdsii:{lib_name}:stream"),
+            summary_text: format!(
+                "GDSII VLSI stream header library='{lib_name}' ({logical_size} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:gdsii_vlsi".to_string(), format!("gds_lib:{lib_name}")],
+        });
+    }
+    out
+}
+
+// ── 23. ISO/IEC 10918 `.jpg` / `.jpeg` (`\xFF\xD8\xFF`) JFIF / Exif Image ───
+
+fn extract_jpeg_exif_spans(bytes: &[u8], logical_size: u64, path: &str) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 4 || !bytes.starts_with(b"\xff\xd8\xff") {
+        return Vec::new();
+    }
+    let mut pos = 2usize;
+    let mut width: u16 = 0;
+    let mut height: u16 = 0;
+    let mut comps: u8 = 0;
+    let mut bits: u8 = 8;
+    let mut coding = "baseline_dct";
+    let mut has_exif = false;
+    let mut sos_data_off: Option<usize> = None;
+
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            pos += 1;
+            continue;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0x00 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        match marker {
+            0xE1 if payload.starts_with(b"Exif\0\0") => {
+                has_exif = true;
+            }
+            0xC0 | 0xC1 | 0xC2 if payload.len() >= 6 => {
+                if marker == 0xC2 {
+                    coding = "progressive_dct";
+                }
+                bits = payload[0];
+                height = u16::from_be_bytes([payload[1], payload[2]]);
+                width = u16::from_be_bytes([payload[3], payload[4]]);
+                comps = payload[5];
+            }
+            0xDA => {
+                sos_data_off = Some(pos + seg_len);
+                break;
+            }
+            _ => {}
+        }
+        pos += seg_len;
+    }
+
+    let hdr_end = sos_data_off.map_or(logical_size.min(bytes.len() as u64), |o| o as u64);
+    let mut tags = vec![
+        "medium:jpeg_exif".to_string(),
+        format!("coding:{coding}"),
+        format!("dims:{width}x{height}"),
+    ];
+    if has_exif {
+        tags.push("exif:present".to_string());
+    }
+    let mut out = vec![RawExtractedSpan {
+        format: "jpeg_exif",
+        modality: MorphicModality::Image,
+        modality_label: "image_frame",
+        label: format!("jpeg:headers:{width}x{height}"),
+        summary_text: format!(
+            "JPEG ({coding}, exif={has_exif}) frame header {width}x{height}x{comps} ({bits}-bit, {hdr_end} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![f32::from(width), f32::from(height), f32::from(comps)],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: tags.clone(),
+    }];
+    if let Some(scan_off) = sos_data_off
+        && (scan_off as u64) < logical_size
+    {
+        out.push(RawExtractedSpan {
+            format: "jpeg_exif",
+            modality: MorphicModality::Image,
+            modality_label: "image_frame",
+            label: format!("jpeg:entropy_scan:{width}x{height}"),
+            summary_text: format!(
+                "JPEG Huffman/arithmetic entropy scan {width}x{height} ({} B) in {path}",
+                logical_size - scan_off as u64
+            ),
+            byte_start: scan_off as u64,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![
+                f32::from(width),
+                f32::from(height),
+                ((logical_size - scan_off as u64) as f32).ln_1p(),
+            ],
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: tags,
+        });
+    }
+    out
+}
+
+// ── 24. POSIX `ustar` `.tar` OCI Container Layer & WebDataset Shard ─────────
+
+fn parse_tar_octal_or_bin(field: &[u8]) -> Option<u64> {
+    if field.is_empty() {
+        return None;
+    }
+    if (field[0] & 0x80) != 0 {
+        // GNU/STAR base-256 big-endian binary size extension
+        let mut acc = 0u64;
+        for &b in &field[1..] {
+            acc = acc.checked_shl(8)?.saturating_add(u64::from(b));
+        }
+        return Some(acc);
+    }
+    let s = String::from_utf8_lossy(field);
+    let trimmed = s.trim_matches([' ', '\0']);
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    u64::from_str_radix(trimmed, 8).ok()
+}
+
+fn extract_tar_posix_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let mut out = Vec::new();
+    let mut off = 0u64;
+    for _ in 0..max_spans.saturating_mul(2).max(16) {
+        if out.len() >= max_spans {
+            break;
+        }
+        let Some((hdr, total_bytes)) = world_rt.read_effective_range(world, path, off, 512)? else {
+            break;
+        };
+        if hdr.len() < 512 || off >= total_bytes {
+            break;
+        }
+        if hdr.iter().all(|&b| b == 0) {
+            break;
+        }
+        let has_ustar = &hdr[257..262] == b"ustar";
+        if !has_ustar {
+            // Verify standard 512-byte unsigned header checksum when `ustar` magic is absent (v7 tar)
+            let Some(stored_chk) = parse_tar_octal_or_bin(&hdr[148..156]) else {
+                break;
+            };
+            let mut calc_chk = 0u64;
+            for (i, &b) in hdr[..512].iter().enumerate() {
+                calc_chk += if (148..156).contains(&i) {
+                    32
+                } else {
+                    u64::from(b)
+                };
+            }
+            if calc_chk != stored_chk {
+                break;
+            }
+        }
+
+        let Some(member_size) = parse_tar_octal_or_bin(&hdr[124..136]) else {
+            break;
+        };
+        let name_part = String::from_utf8_lossy(&hdr[0..100])
+            .trim_matches('\0')
+            .to_string();
+        let prefix_part = String::from_utf8_lossy(&hdr[345..500])
+            .trim_matches('\0')
+            .to_string();
+        let full_name = if prefix_part.is_empty() {
+            name_part
+        } else {
+            format!("{prefix_part}/{name_part}")
+        };
+        let typeflag = hdr[156];
+        let data_start = off.saturating_add(512);
+        let data_end = data_start.saturating_add(member_size).min(total_bytes);
+
+        if (typeflag == 0 || typeflag == b'0') && !full_name.is_empty() && data_end >= data_start {
+            let span_start = if member_size > 0 { data_start } else { off };
+            let span_end = if member_size > 0 {
+                data_end
+            } else {
+                data_start.min(total_bytes)
+            };
+            out.push(RawExtractedSpan {
+                format: "tar_posix",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "archive_member",
+                label: format!("tar:{full_name}"),
+                summary_text: format!(
+                    "POSIX tar member '{full_name}' ({member_size} B uncompressed, zero-extract HTTP 206 slice) in {path}"
+                ),
+                byte_start: span_start,
+                byte_end: span_end,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(member_size as f32).ln_1p()],
+                spatial_xyz: None,
+                matter_tags: vec![
+                    "medium:tar_posix".to_string(),
+                    format!("tar_member:{full_name}"),
+                ],
+            });
+        }
+
+        let padded = member_size.div_ceil(512).saturating_mul(512);
+        let Some(next_off) = data_start.checked_add(padded) else {
+            break;
+        };
+        if next_off <= off || next_off >= total_bytes {
+            break;
+        }
+        off = next_off;
+    }
+    Ok(out)
 }

@@ -1,7 +1,7 @@
 {
   "name": "jouledb",
-  "version": "0.34.0",
-  "description": "JouleDB v0.34.0 108-tool MCP server, 20-Format Universal Binary CAS (.gguf, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Extended RaBitQ (1/2/4/8-bit), LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, causal SuccessorLocks, durable Scholar × JouleDB JMS1 + COSE_Sign1 receipts, 5-sort WorldCommit sandboxes, & responsive 5-tab Studio MCP App (ui://jouledb/studio.html).",
+  "version": "0.35.0",
+  "description": "JouleDB v0.35.0 112-tool MCP server, 27-Format Universal Binary CAS (.gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Free Join COLT, Palimpzest SEM_PLAN, Extended RaBitQ, LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, causal SuccessorLocks, durable Scholar × JouleDB JMS1 + COSE_Sign1 receipts, 5-sort WorldCommit sandboxes, & responsive 5-tab Studio MCP App (ui://jouledb/studio.html).",
   "icon": "assets/logo.svg",
   "suggestedPrompts": [
     "Open JouleDB Studio and inspect the current database tables and energy telemetry",

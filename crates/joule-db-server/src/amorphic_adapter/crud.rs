@@ -35,6 +35,7 @@ pub struct PreparedAtomicBatch {
 }
 
 /// Group-commit durability waiter returned after releasing the store write lock.
+#[derive(Clone)]
 pub struct DeferredBatchSync {
     pub(crate) sync: Option<std::sync::Arc<joule_db_local::storage::wal::GroupSync>>,
     pub(crate) lsn: Option<u64>,
@@ -537,27 +538,55 @@ impl AmorphicTableStorage {
         &self,
         prepared: PreparedAtomicBatch,
     ) -> QueryResult<(DeferredBatchSync, PendingEqShardBatch)> {
-        if prepared.wal_pages.is_empty() && prepared.ram_ops.is_empty() {
+        let (sync, mut shards_vec) = self.commit_prepared_wave_split(vec![prepared])?;
+        let eq_shards = shards_vec.pop().unwrap_or_default();
+        Ok((sync, eq_shards))
+    }
+
+    /// Flat-combining wave commit: writes all `1..W` WAL transactions in ONE `WalManager` lock +
+    /// ONE contiguous `write_all` buffer, and applies all `ram_ops` across all `W` batches under
+    /// ONE `HoloLock::write_ram_only()` acquisition!
+    pub fn commit_prepared_wave_split(
+        &self,
+        wave: Vec<PreparedAtomicBatch>,
+    ) -> QueryResult<(DeferredBatchSync, Vec<PendingEqShardBatch>)> {
+        if wave.is_empty() {
             return Ok((
                 DeferredBatchSync {
                     sync: None,
                     lsn: None,
                 },
-                PendingEqShardBatch::default(),
+                Vec::new(),
+            ));
+        }
+        let any_non_empty = wave
+            .iter()
+            .any(|p| !p.wal_pages.is_empty() || !p.ram_ops.is_empty());
+        if !any_non_empty {
+            let empty_shards = (0..wave.len())
+                .map(|_| PendingEqShardBatch::default())
+                .collect();
+            return Ok((
+                DeferredBatchSync {
+                    sync: None,
+                    lsn: None,
+                },
+                empty_shards,
             ));
         }
 
-        // Write + flush single-buffer atomic WAL transaction under `wal` mutex ONLY
-        // (concurrent `SELECT` / `UPDATE` SQL readers on `AmorphicStore` are NOT blocked!).
-        let (commit_lsn, sync_arc) = self
+        // Write + buffer entire wave of atomic WAL transactions under ONE `wal` mutex acquisition!
+        let wal_refs: Vec<(u64, &[(u64, Vec<u8>)])> = wave
+            .iter()
+            .map(|p| (p.tx_id, p.wal_pages.as_slice()))
+            .collect();
+        let (max_commit_lsn, sync_arc) = self
             .store
-            .log_wal_tx_unlocked(prepared.tx_id, &prepared.wal_pages)
+            .log_wal_tx_wave_unlocked(&wal_refs)
             .map_err(QueryError::ExecutionError)?;
 
         // Strict lock hierarchy (`store` -> `eq_*_meta` -> `eq_*_shards`):
-        // Acquire `store.write_ram_only()` FIRST so we never invert lock order against readers
-        // seeding `eq_*_meta.write()` under `store.read()`, then drop `guard` BEFORE touching
-        // the 64-way `eq_agg_shards` / `eq_row_shards`!
+        // Acquire `store.write_ram_only()` ONCE for all `W` transactions in the wave!
         let mut guard = self.store.write_ram_only().map_err(lock_error)?;
         let maintain_eq_agg = self
             .has_eq_agg_cache
@@ -581,130 +610,40 @@ impl AmorphicTableStorage {
             None
         };
 
-        let mut pending_agg: Vec<(u32, String, i64, i64, Option<AmorphicValue>)> = Vec::new();
-        let mut pending_row: Vec<PendingEqRowOp> = Vec::new();
-        let mut invalidate_row_specs: Vec<(String, u32)> = Vec::new();
         let mut sec_mask_bits = 0u64;
-        for rop in prepared.ram_ops {
-            let sec_before = guard.pending_secondary_indexes();
-            match rop {
-                PreparedRamOp::Insert(id, fields) => {
-                    let row_tbl_bit = fields.get(TABLE_FIELD).and_then(|v| match v {
-                        AmorphicValue::String(tbl) => Some(table_sec_bit(tbl)),
-                        _ => None,
-                    });
-                    if (agg_meta_guard.is_some() || row_meta_guard.is_some())
-                        && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
-                    {
-                        if let Some(ref areg) = agg_meta_guard
-                            && let Some(specs) = areg.by_table.get(tbl)
+        let mut out_shards: Vec<PendingEqShardBatch> = Vec::with_capacity(wave.len());
+
+        for prepared in wave {
+            let mut pending_agg: Vec<(u32, String, i64, i64, Option<AmorphicValue>)> = Vec::new();
+            let mut pending_row: Vec<PendingEqRowOp> = Vec::new();
+            let mut invalidate_row_specs: Vec<(String, u32)> = Vec::new();
+            for rop in prepared.ram_ops {
+                let sec_before = guard.pending_secondary_indexes();
+                match rop {
+                    PreparedRamOp::Insert(id, fields) => {
+                        let row_tbl_bit = fields.get(TABLE_FIELD).and_then(|v| match v {
+                            AmorphicValue::String(tbl) => Some(table_sec_bit(tbl)),
+                            _ => None,
+                        });
+                        if (agg_meta_guard.is_some() || row_meta_guard.is_some())
+                            && let Some(AmorphicValue::String(tbl)) = fields.get(TABLE_FIELD)
                         {
-                            for spec in specs {
-                                if let Some(AmorphicValue::Int(ek)) = fields.get(&spec.eq_col) {
-                                    let av = if spec.agg_col.is_empty() {
-                                        None
-                                    } else {
-                                        fields.get(&spec.agg_col).cloned()
-                                    };
-                                    pending_agg.push((
-                                        spec.spec_id,
-                                        spec.agg_col.clone(),
-                                        *ek,
-                                        1,
-                                        av,
-                                    ));
-                                }
-                            }
-                        }
-                        if let Some(ref reg) = row_meta_guard
-                            && let Some(rspec_list) = reg.by_table.get(tbl)
-                        {
-                            let mut built_vals: Option<std::sync::Arc<Vec<AmorphicValue>>> = None;
-                            for rspec in rspec_list {
-                                if rspec.epoch != cur_epoch {
-                                    continue;
-                                }
-                                match fields.get(&rspec.eq_col) {
-                                    None | Some(AmorphicValue::Null) => {}
-                                    Some(AmorphicValue::Int(ek)) => {
-                                        let vals = built_vals
-                                            .get_or_insert_with(|| {
-                                                let mut v = Vec::with_capacity(rspec.columns.len());
-                                                for c in rspec.columns.iter() {
-                                                    v.push(
-                                                        fields
-                                                            .get(c)
-                                                            .cloned()
-                                                            .unwrap_or(AmorphicValue::Null),
-                                                    );
-                                                }
-                                                std::sync::Arc::new(v)
-                                            })
-                                            .clone();
-                                        pending_row.push(PendingEqRowOp::Push(
-                                            rspec.spec_id,
-                                            *ek,
-                                            id,
-                                            vals,
-                                        ));
-                                    }
-                                    Some(_) => {
-                                        invalidate_row_specs.push((tbl.clone(), rspec.spec_id));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let _ = guard.apply_oltp_ram_insert(id, fields);
-                    if guard.pending_secondary_indexes() > sec_before {
-                        sec_mask_bits |= row_tbl_bit.unwrap_or(u64::MAX);
-                    }
-                }
-                PreparedRamOp::Update(id, updates) => {
-                    let mut upd_tbl_bit: Option<u64> = None;
-                    if let Some(old_rec) = guard.get(id)
-                        && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
-                    {
-                        upd_tbl_bit = Some(table_sec_bit(tbl));
-                        if agg_meta_guard.is_some() || row_meta_guard.is_some() {
                             if let Some(ref areg) = agg_meta_guard
                                 && let Some(specs) = areg.by_table.get(tbl)
                             {
                                 for spec in specs {
-                                    let touches_eq = updates.contains_key(&spec.eq_col);
-                                    let touches_agg = !spec.agg_col.is_empty()
-                                        && updates.contains_key(&spec.agg_col);
-                                    if !touches_eq && !touches_agg {
-                                        continue;
-                                    }
-                                    let old_eq = old_rec.get(&spec.eq_col);
-                                    let old_av = if spec.agg_col.is_empty() {
-                                        None
-                                    } else {
-                                        old_rec.get(&spec.agg_col)
-                                    };
-                                    if let Some(AmorphicValue::Int(ek_old)) = old_eq {
+                                    if let Some(AmorphicValue::Int(ek)) = fields.get(&spec.eq_col) {
+                                        let av = if spec.agg_col.is_empty() {
+                                            None
+                                        } else {
+                                            fields.get(&spec.agg_col).cloned()
+                                        };
                                         pending_agg.push((
                                             spec.spec_id,
                                             spec.agg_col.clone(),
-                                            *ek_old,
-                                            -1,
-                                            old_av.cloned(),
-                                        ));
-                                    }
-                                    let new_eq = updates.get(&spec.eq_col).or(old_eq);
-                                    let new_av = if spec.agg_col.is_empty() {
-                                        None
-                                    } else {
-                                        updates.get(&spec.agg_col).or(old_av)
-                                    };
-                                    if let Some(AmorphicValue::Int(ek_new)) = new_eq {
-                                        pending_agg.push((
-                                            spec.spec_id,
-                                            spec.agg_col.clone(),
-                                            *ek_new,
+                                            *ek,
                                             1,
-                                            new_av.cloned(),
+                                            av,
                                         ));
                                     }
                                 }
@@ -718,56 +657,154 @@ impl AmorphicTableStorage {
                                     if rspec.epoch != cur_epoch {
                                         continue;
                                     }
-                                    let old_eq = old_rec.get(&rspec.eq_col);
-                                    let new_eq = updates.get(&rspec.eq_col).or(old_eq);
-                                    let new_vals = built_vals
-                                        .get_or_insert_with(|| {
-                                            let mut v = Vec::with_capacity(rspec.columns.len());
-                                            for c in rspec.columns.iter() {
-                                                v.push(
-                                                    updates
-                                                        .get(c)
-                                                        .or_else(|| old_rec.get(c))
-                                                        .cloned()
-                                                        .unwrap_or(AmorphicValue::Null),
-                                                );
-                                            }
-                                            std::sync::Arc::new(v)
-                                        })
-                                        .clone();
-                                    match (old_eq, new_eq) {
-                                        (
-                                            Some(AmorphicValue::Int(ok)),
-                                            Some(AmorphicValue::Int(nk)),
-                                        ) if ok == nk => {
-                                            pending_row.push(PendingEqRowOp::UpsertSameKey(
+                                    match fields.get(&rspec.eq_col) {
+                                        None | Some(AmorphicValue::Null) => {}
+                                        Some(AmorphicValue::Int(ek)) => {
+                                            let vals = built_vals
+                                                .get_or_insert_with(|| {
+                                                    let mut v =
+                                                        Vec::with_capacity(rspec.columns.len());
+                                                    for c in rspec.columns.iter() {
+                                                        v.push(
+                                                            fields
+                                                                .get(c)
+                                                                .cloned()
+                                                                .unwrap_or(AmorphicValue::Null),
+                                                        );
+                                                    }
+                                                    std::sync::Arc::new(v)
+                                                })
+                                                .clone();
+                                            pending_row.push(PendingEqRowOp::Push(
                                                 rspec.spec_id,
-                                                *ok,
+                                                *ek,
                                                 id,
-                                                new_vals,
+                                                vals,
                                             ));
                                         }
-                                        _ => {
-                                            if let Some(AmorphicValue::Int(ok)) = old_eq {
-                                                pending_row.push(PendingEqRowOp::Remove(
+                                        Some(_) => {
+                                            invalidate_row_specs.push((tbl.clone(), rspec.spec_id));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = guard.apply_oltp_ram_insert(id, fields);
+                        if guard.pending_secondary_indexes() > sec_before {
+                            sec_mask_bits |= row_tbl_bit.unwrap_or(u64::MAX);
+                        }
+                    }
+                    PreparedRamOp::Update(id, updates) => {
+                        let mut upd_tbl_bit: Option<u64> = None;
+                        if let Some(old_rec) = guard.get(id)
+                            && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
+                        {
+                            upd_tbl_bit = Some(table_sec_bit(tbl));
+                            if agg_meta_guard.is_some() || row_meta_guard.is_some() {
+                                if let Some(ref areg) = agg_meta_guard
+                                    && let Some(specs) = areg.by_table.get(tbl)
+                                {
+                                    for spec in specs {
+                                        let touches_eq = updates.contains_key(&spec.eq_col);
+                                        let touches_agg = !spec.agg_col.is_empty()
+                                            && updates.contains_key(&spec.agg_col);
+                                        if !touches_eq && !touches_agg {
+                                            continue;
+                                        }
+                                        let old_eq = old_rec.get(&spec.eq_col);
+                                        let old_av = if spec.agg_col.is_empty() {
+                                            None
+                                        } else {
+                                            old_rec.get(&spec.agg_col)
+                                        };
+                                        if let Some(AmorphicValue::Int(ek_old)) = old_eq {
+                                            pending_agg.push((
+                                                spec.spec_id,
+                                                spec.agg_col.clone(),
+                                                *ek_old,
+                                                -1,
+                                                old_av.cloned(),
+                                            ));
+                                        }
+                                        let new_eq = updates.get(&spec.eq_col).or(old_eq);
+                                        let new_av = if spec.agg_col.is_empty() {
+                                            None
+                                        } else {
+                                            updates.get(&spec.agg_col).or(old_av)
+                                        };
+                                        if let Some(AmorphicValue::Int(ek_new)) = new_eq {
+                                            pending_agg.push((
+                                                spec.spec_id,
+                                                spec.agg_col.clone(),
+                                                *ek_new,
+                                                1,
+                                                new_av.cloned(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                if let Some(ref reg) = row_meta_guard
+                                    && let Some(rspec_list) = reg.by_table.get(tbl)
+                                {
+                                    let mut built_vals: Option<
+                                        std::sync::Arc<Vec<AmorphicValue>>,
+                                    > = None;
+                                    for rspec in rspec_list {
+                                        if rspec.epoch != cur_epoch {
+                                            continue;
+                                        }
+                                        let old_eq = old_rec.get(&rspec.eq_col);
+                                        let new_eq = updates.get(&rspec.eq_col).or(old_eq);
+                                        let new_vals = built_vals
+                                            .get_or_insert_with(|| {
+                                                let mut v =
+                                                    Vec::with_capacity(rspec.columns.len());
+                                                for c in rspec.columns.iter() {
+                                                    v.push(
+                                                        updates
+                                                            .get(c)
+                                                            .or_else(|| old_rec.get(c))
+                                                            .cloned()
+                                                            .unwrap_or(AmorphicValue::Null),
+                                                    );
+                                                }
+                                                std::sync::Arc::new(v)
+                                            })
+                                            .clone();
+                                        match (old_eq, new_eq) {
+                                            (
+                                                Some(AmorphicValue::Int(ok)),
+                                                Some(AmorphicValue::Int(nk)),
+                                            ) if ok == nk => {
+                                                pending_row.push(PendingEqRowOp::UpsertSameKey(
                                                     rspec.spec_id,
                                                     *ok,
                                                     id,
+                                                    new_vals,
                                                 ));
                                             }
-                                            match new_eq {
-                                                None | Some(AmorphicValue::Null) => {}
-                                                Some(AmorphicValue::Int(nk)) => {
-                                                    pending_row.push(PendingEqRowOp::Push(
+                                            _ => {
+                                                if let Some(AmorphicValue::Int(ok)) = old_eq {
+                                                    pending_row.push(PendingEqRowOp::Remove(
                                                         rspec.spec_id,
-                                                        *nk,
+                                                        *ok,
                                                         id,
-                                                        new_vals,
                                                     ));
                                                 }
-                                                Some(_) => {
-                                                    invalidate_row_specs
-                                                        .push((tbl.clone(), rspec.spec_id));
+                                                match new_eq {
+                                                    None | Some(AmorphicValue::Null) => {}
+                                                    Some(AmorphicValue::Int(nk)) => {
+                                                        pending_row.push(PendingEqRowOp::Push(
+                                                            rspec.spec_id,
+                                                            *nk,
+                                                            id,
+                                                            new_vals,
+                                                        ));
+                                                    }
+                                                    Some(_) => {
+                                                        invalidate_row_specs
+                                                            .push((tbl.clone(), rspec.spec_id));
+                                                    }
                                                 }
                                             }
                                         }
@@ -775,80 +812,88 @@ impl AmorphicTableStorage {
                                 }
                             }
                         }
+                        let _ = guard.apply_oltp_ram_update(id, updates);
+                        if guard.pending_secondary_indexes() > sec_before {
+                            sec_mask_bits |= upd_tbl_bit.unwrap_or(u64::MAX);
+                        }
                     }
-                    let _ = guard.apply_oltp_ram_update(id, updates);
-                    if guard.pending_secondary_indexes() > sec_before {
-                        sec_mask_bits |= upd_tbl_bit.unwrap_or(u64::MAX);
-                    }
-                }
-                PreparedRamOp::Delete(id) => {
-                    if (agg_meta_guard.is_some() || row_meta_guard.is_some())
-                        && let Some(old_rec) = guard.get(id)
-                        && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
-                    {
-                        if let Some(ref areg) = agg_meta_guard
-                            && let Some(specs) = areg.by_table.get(tbl)
+                    PreparedRamOp::Delete(id) => {
+                        if (agg_meta_guard.is_some() || row_meta_guard.is_some())
+                            && let Some(old_rec) = guard.get(id)
+                            && let Some(AmorphicValue::String(tbl)) = old_rec.get(TABLE_FIELD)
                         {
-                            for spec in specs {
-                                if let Some(AmorphicValue::Int(ek)) = old_rec.get(&spec.eq_col) {
-                                    let av = if spec.agg_col.is_empty() {
-                                        None
-                                    } else {
-                                        old_rec.get(&spec.agg_col).cloned()
-                                    };
-                                    pending_agg.push((
-                                        spec.spec_id,
-                                        spec.agg_col.clone(),
-                                        *ek,
-                                        -1,
-                                        av,
-                                    ));
+                            if let Some(ref areg) = agg_meta_guard
+                                && let Some(specs) = areg.by_table.get(tbl)
+                            {
+                                for spec in specs {
+                                    if let Some(AmorphicValue::Int(ek)) = old_rec.get(&spec.eq_col)
+                                    {
+                                        let av = if spec.agg_col.is_empty() {
+                                            None
+                                        } else {
+                                            old_rec.get(&spec.agg_col).cloned()
+                                        };
+                                        pending_agg.push((
+                                            spec.spec_id,
+                                            spec.agg_col.clone(),
+                                            *ek,
+                                            -1,
+                                            av,
+                                        ));
+                                    }
+                                }
+                            }
+                            if let Some(ref reg) = row_meta_guard
+                                && let Some(rspec_list) = reg.by_table.get(tbl)
+                            {
+                                for rspec in rspec_list {
+                                    if rspec.epoch == cur_epoch
+                                        && let Some(AmorphicValue::Int(ok)) =
+                                            old_rec.get(&rspec.eq_col)
+                                    {
+                                        pending_row.push(PendingEqRowOp::Remove(
+                                            rspec.spec_id,
+                                            *ok,
+                                            id,
+                                        ));
+                                    }
                                 }
                             }
                         }
-                        if let Some(ref reg) = row_meta_guard
-                            && let Some(rspec_list) = reg.by_table.get(tbl)
-                        {
-                            for rspec in rspec_list {
-                                if rspec.epoch == cur_epoch
-                                    && let Some(AmorphicValue::Int(ok)) = old_rec.get(&rspec.eq_col)
-                                {
-                                    pending_row.push(PendingEqRowOp::Remove(
-                                        rspec.spec_id,
-                                        *ok,
-                                        id,
-                                    ));
-                                }
-                            }
-                        }
+                        let _ = guard.apply_oltp_ram_delete(id);
                     }
-                    let _ = guard.apply_oltp_ram_delete(id);
                 }
             }
-        }
-        let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
-        if sec_mask_bits != 0 {
-            self.store.mark_sec_pending_mask(sec_mask_bits);
-        } else if guard.pending_secondary_indexes() > 0 {
-            self.store.mark_sec_pending_mask(u64::MAX);
-        }
-        // Release meta guards and global `AmorphicStore` write lock immediately!
-        drop(agg_meta_guard);
-        drop(row_meta_guard);
-        drop(guard);
-
-        Ok((
-            DeferredBatchSync {
-                sync: sync_arc,
-                lsn: Some(commit_lsn),
-            },
-            PendingEqShardBatch {
+            let has_pending_holo = prepared.any_holo_change && guard.pending_holograms() > 0;
+            out_shards.push(PendingEqShardBatch {
                 cur_epoch,
                 pending_agg,
                 pending_row,
                 invalidate_row_specs,
                 has_pending_holo,
+            });
+        }
+
+        if sec_mask_bits != 0 {
+            self.store.mark_sec_pending_mask(sec_mask_bits);
+        } else if guard.pending_secondary_indexes() > 0 {
+            self.store.mark_sec_pending_mask(u64::MAX);
+        }
+        drop(agg_meta_guard);
+        drop(row_meta_guard);
+        drop(guard);
+
+        let effective_sync = if max_commit_lsn.is_some() {
+            sync_arc
+        } else {
+            None
+        };
+        Ok((
+            DeferredBatchSync {
+                sync: effective_sync,
+                lsn: max_commit_lsn,
             },
+            out_shards,
         ))
     }
 

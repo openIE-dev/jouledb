@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.34.0 client query, Lore 20-format binary CAS, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.34.0");
+test("@openie/jouledb v0.35.0 client query, Lore 27-format binary CAS, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.35.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -100,9 +100,15 @@ test("@openie/jouledb v0.34.0 client query, Lore 20-format binary CAS, LOTUS cas
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else if (req.url === "/api/v1/worlds/formats") {
-      res.end(JSON.stringify({ ok: true, format_count: 20, formats: [{ format: "parquet" }] }));
+      res.end(JSON.stringify({ ok: true, format_count: 27, formats: [{ format: "parquet" }] }));
     } else if (req.url === "/api/v1/semantic/cascade") {
       res.end(JSON.stringify({ ok: true, receipt: { oracle_calls_saved_pct: 75.0 } }));
+    } else if (req.url === "/api/v1/query/free_join") {
+      res.end(JSON.stringify({ ok: true, receipt: { total_bag_multiplicity: 4, is_cyclic: true } }));
+    } else if (req.url === "/api/v1/semantic/plan") {
+      res.end(JSON.stringify({ ok: true, receipt: { pareto_frontier_size: 4, energy_savings_vs_naive_pct: 88.5 } }));
+    } else if (req.url === "/api/v1/oltp/combiner-stats") {
+      res.end(JSON.stringify({ ok: true, combiner: { waves_executed: 12, txns_coalesced_followers: 64 } }));
     } else {
       res.end(JSON.stringify({ all_36_pillars_passed: true, total_certified_pillars: 36 }));
     }
@@ -178,9 +184,15 @@ test("@openie/jouledb v0.34.0 client query, Lore 20-format binary CAS, LOTUS cas
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 20);
+    assert.equal(fmts.format_count, 27);
     const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
     assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
+    const fj = await db.freeJoin("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", { relations: [{ name: "edges", rows: [[1, 2], [2, 3], [3, 4], [4, 1]] }] });
+    assert.equal(fj.receipt.total_bag_multiplicity, 4);
+    const pz = await db.semanticPalimpzestPlan({ query: "telemetry && fault", candidates: [{ id: "1", text: "telemetry fault" }] });
+    assert.equal(pz.receipt.pareto_frontier_size, 4);
+    const cs = await db.oltpCombinerStats();
+    assert.equal(cs.combiner.txns_coalesced_followers, 64);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

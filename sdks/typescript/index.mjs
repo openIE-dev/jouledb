@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.34.0
+ * @openie/jouledb v0.35.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.34.0";
+export const VERSION = "0.35.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -507,7 +507,7 @@ export class JouleDBClient {
     return this.query(`SELECT * FROM GRAPH_PPR('${safeTbl}', '${safeSeed}', ${alpha}, ${topK})`);
   }
 
-  /** List all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS. */
+  /** List all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS. */
   async listWorldBinaryFormats() {
     return this._request("GET", "/api/v1/worlds/formats");
   }
@@ -523,6 +523,37 @@ export class JouleDBClient {
       tau_high: options.tauHigh ?? options.tau_high ?? 0.68,
       top_k: options.topK ?? options.top_k ?? 16,
     });
+  }
+
+  /** Execute SIGMOD 2023 Free Join with COLT Column-Oriented Lazy Tries. */
+  async freeJoin(spec, options = {}) {
+    return this._request("POST", "/api/v1/query/free_join", {
+      spec,
+      relations: options.relations ?? [],
+      output_vars: options.outputVars ?? options.output_vars ?? null,
+      max_rows: options.maxRows ?? options.max_rows ?? 1000,
+    });
+  }
+
+  /** Execute CIDR 2025 Palimpzest 3D Pareto semantic query planner & executor. */
+  async semanticPalimpzestPlan(options = {}) {
+    return this._request("POST", "/api/v1/semantic/plan", {
+      table: options.table ?? null,
+      column: options.column ?? "body",
+      candidates: options.candidates ?? [],
+      query: options.query ?? null,
+      predicates: options.predicates ?? [],
+      min_quality: options.minQuality ?? options.min_quality ?? 0.9,
+      max_energy_uj: options.maxEnergyUj ?? options.max_energy_uj ?? null,
+      max_latency_ms: options.maxLatencyMs ?? options.max_latency_ms ?? null,
+      policy: options.policy ?? "balanced_pareto",
+      top_k: options.topK ?? options.top_k ?? 25,
+    });
+  }
+
+  /** Snapshot Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry. */
+  async oltpCombinerStats() {
+    return this._request("GET", "/api/v1/oltp/combiner-stats");
   }
 }
 

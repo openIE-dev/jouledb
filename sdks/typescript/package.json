@@ -1,7 +1,7 @@
 {
   "name": "@openie/jouledb",
-  "version": "0.34.0",
-  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.34.0 (pre-1.0 preview) — SQL, 108-Tool Claude/MCP Apps, 20-Format Universal Binary CAS (.gguf, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Extended RaBitQ (1/2/4/8-bit), LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.",
+  "version": "0.35.0",
+  "description": "In-tree zero-dependency TypeScript / JavaScript / Deno / Bun client SDK for JouleDB v0.35.0 (pre-1.0 preview) — SQL, 112-Tool Claude/MCP Apps, 27-Format Universal Binary CAS (.gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Free Join COLT, Palimpzest SEM_PLAN, Extended RaBitQ, LOTUS SEM_CASCADE, FlatDirIndex, ACORN-2, GRAPH_PPR, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.",
   "license": "Apache-2.0 OR MIT",
   "type": "module",
   "main": "./index.mjs",

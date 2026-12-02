@@ -309,6 +309,27 @@ export declare class JouleDBClient {
       topK?: number;
     }
   ): Promise<Record<string, unknown>>;
+  freeJoin(
+    spec: string,
+    options?: {
+      relations?: Array<{ name: string; arity?: number; rows: number[][] }>;
+      outputVars?: string[] | null;
+      maxRows?: number;
+    }
+  ): Promise<Record<string, unknown>>;
+  semanticPalimpzestPlan(options?: {
+    table?: string | null;
+    column?: string;
+    candidates?: Array<{ id: string; text: string }>;
+    query?: string | null;
+    predicates?: Array<{ criterion: string; threshold?: number }>;
+    minQuality?: number;
+    maxEnergyUj?: number | null;
+    maxLatencyMs?: number | null;
+    policy?: string;
+    topK?: number;
+  }): Promise<Record<string, unknown>>;
+  oltpCombinerStats(): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

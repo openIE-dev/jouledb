@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.34.0"
+version = "0.35.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.34.0 pre-1.0 preview) — 20-Format Universal Binary CAS (.gguf, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Extended RaBitQ (1/2/4/8-bit), LOTUS SEM_CASCADE, 108-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, 64-Shard Lock-Free OLTP, ALP+FSST .jcol Analytics, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.35.0 pre-1.0 preview) — 27-Format Universal Binary CAS (.gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Free Join COLT, Palimpzest SEM_PLAN, Extended RaBitQ, LOTUS SEM_CASCADE, 112-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, Flat-Combining 64-Shard OLTP, ALP+FSST .jcol Analytics, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

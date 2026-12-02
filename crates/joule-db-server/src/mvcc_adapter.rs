@@ -32,7 +32,8 @@ use joule_db_query::error::{QueryError, QueryResult};
 use joule_db_query::executor::{RowData, TableStorage};
 
 use crate::amorphic_adapter::{
-    AmorphicTableStorage, AtomicBatchOp, DeferredBatchSync, evaluate_mvcc_predicate,
+    AmorphicTableStorage, AtomicBatchOp, DeferredBatchSync, PendingEqShardBatch,
+    PreparedAtomicBatch, evaluate_mvcc_predicate,
 };
 
 /// Base offset for temporary MVCC record IDs assigned to uncommitted `INSERT` rows,
@@ -484,6 +485,41 @@ fn record_id_shard_idx(amorphic_id: u64) -> usize {
     (amorphic_id.wrapping_mul(0x9e3779b97f4a7c15) as usize) & (SESSION_SHARDS - 1)
 }
 
+/// Live telemetry for Hendler et al. (*SPAA 2010*) Flat-Combining OLTP Commit Waves.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct OltpCombinerStats {
+    pub waves_executed: u64,
+    pub txns_submitted: u64,
+    pub txns_committed: u64,
+    pub txns_coalesced_followers: u64,
+    pub max_wave_size: u64,
+    pub avg_wave_size: f64,
+    pub lock_acquisitions_saved: u64,
+}
+
+struct CombinerPayload {
+    prepared: PreparedAtomicBatch,
+    deleted_tracking: Vec<(String, u64, Option<u64>)>,
+}
+
+struct CombinerSlot {
+    ready: std::sync::atomic::AtomicBool,
+    res: Mutex<Option<QueryResult<(DeferredBatchSync, PendingEqShardBatch)>>>,
+    cvar: std::sync::Condvar,
+}
+
+struct CombinerWaiter {
+    tx: MvccTransaction,
+    payload: CombinerPayload,
+    slot: Arc<CombinerSlot>,
+}
+
+#[derive(Default)]
+struct CombinerQueue {
+    leader_active: bool,
+    waiters: Vec<CombinerWaiter>,
+}
+
 /// MVCC-backed table storage with 64-way sharded session management and lazy Amorphic synchronization.
 pub struct MvccTableStorage {
     tx_manager: MvccTransactionManager,
@@ -503,6 +539,13 @@ pub struct MvccTableStorage {
     mvcc_col_updated_shards:
         Box<[Mutex<HashMap<(String, String), rustc_hash::FxHashSet<u64>>>; SESSION_SHARDS]>,
     has_any_col_updated: std::sync::atomic::AtomicBool,
+    /// Hendler et al. (*SPAA 2010*) Flat-Combining OLTP Commit Queue + telemetry.
+    combiner_queue: Mutex<CombinerQueue>,
+    combiner_waves: AtomicU64,
+    combiner_submitted: AtomicU64,
+    combiner_committed: AtomicU64,
+    combiner_followers: AtomicU64,
+    combiner_max_wave: AtomicU64,
 }
 
 impl MvccTableStorage {
@@ -529,7 +572,200 @@ impl MvccTableStorage {
             mvcc_updated_cols: std::sync::RwLock::new(rustc_hash::FxHashSet::default()),
             mvcc_col_updated_shards,
             has_any_col_updated: std::sync::atomic::AtomicBool::new(false),
+            combiner_queue: Mutex::new(CombinerQueue::default()),
+            combiner_waves: AtomicU64::new(0),
+            combiner_submitted: AtomicU64::new(0),
+            combiner_committed: AtomicU64::new(0),
+            combiner_followers: AtomicU64::new(0),
+            combiner_max_wave: AtomicU64::new(0),
         }
+    }
+
+    /// Snapshot live Hendler et al. (*SPAA 2010*) Flat-Combining OLTP wave telemetry.
+    pub fn combiner_stats(&self) -> OltpCombinerStats {
+        let waves = self.combiner_waves.load(Ordering::Relaxed);
+        let submitted = self.combiner_submitted.load(Ordering::Relaxed);
+        let committed = self.combiner_committed.load(Ordering::Relaxed);
+        let followers = self.combiner_followers.load(Ordering::Relaxed);
+        let max_wave = self.combiner_max_wave.load(Ordering::Relaxed);
+        let avg_wave = if waves > 0 {
+            (submitted as f64) / (waves as f64)
+        } else {
+            0.0
+        };
+        OltpCombinerStats {
+            waves_executed: waves,
+            txns_submitted: submitted,
+            txns_committed: committed,
+            txns_coalesced_followers: followers,
+            max_wave_size: max_wave,
+            avg_wave_size: avg_wave,
+            lock_acquisitions_saved: followers.saturating_mul(3),
+        }
+    }
+
+    fn execute_flat_wave(
+        &self,
+        entries: Vec<(MvccTransaction, CombinerPayload)>,
+    ) -> Vec<QueryResult<(DeferredBatchSync, PendingEqShardBatch)>> {
+        let wave_len = entries.len() as u64;
+        self.combiner_waves.fetch_add(1, Ordering::Relaxed);
+        self.combiner_submitted
+            .fetch_add(wave_len, Ordering::Relaxed);
+        if wave_len > 1 {
+            self.combiner_followers
+                .fetch_add(wave_len - 1, Ordering::Relaxed);
+        }
+        self.combiner_max_wave
+            .fetch_max(wave_len, Ordering::Relaxed);
+
+        let raw_results = MvccTransaction::commit_wave_with_hook(entries, |payloads| {
+            let mut batch_vec = Vec::with_capacity(payloads.len());
+            let mut all_deletes: Vec<(String, u64, Option<u64>)> = Vec::new();
+            for p in payloads {
+                batch_vec.push(p.prepared);
+                all_deletes.extend(p.deleted_tracking);
+            }
+            let (shared_sync, eq_vec) = self
+                .amorphic
+                .commit_prepared_wave_split(batch_vec)
+                .map_err(|e| format!("WAL batch error: {e}"))?;
+
+            if !all_deletes.is_empty() {
+                let mut del = crate::lock_util::write_lock(&self.mvcc_deleted_ids);
+                for (tbl, mid, aid_opt) in all_deletes {
+                    if let Some(aid) = aid_opt {
+                        let mut map = crate::lock_util::mutex_lock(
+                            &self.table_id_shards[record_id_shard_idx(aid)],
+                        );
+                        if let Some(tmap) = map.get_mut(&tbl) {
+                            tmap.remove(&aid);
+                        }
+                    }
+                    del.entry(tbl).or_default().insert(mid);
+                }
+                self.has_any_deleted.store(true, Ordering::Release);
+            }
+
+            Ok(eq_vec
+                .into_iter()
+                .map(|eq| (shared_sync.clone(), eq))
+                .collect())
+        });
+
+        let mut ok_cnt = 0u64;
+        let out: Vec<QueryResult<(DeferredBatchSync, PendingEqShardBatch)>> = raw_results
+            .into_iter()
+            .map(|r| match r {
+                Ok(pair) => {
+                    ok_cnt += 1;
+                    Ok(pair)
+                }
+                Err(e) => Err(QueryError::ExecutionError(format!(
+                    "MVCC commit failed: {}",
+                    e
+                ))),
+            })
+            .collect();
+        if ok_cnt > 0 {
+            self.combiner_committed.fetch_add(ok_cnt, Ordering::Relaxed);
+        }
+        out
+    }
+
+    fn commit_via_flat_combiner(
+        &self,
+        tx: MvccTransaction,
+        payload: CombinerPayload,
+    ) -> QueryResult<(DeferredBatchSync, PendingEqShardBatch)> {
+        let follower_slot: Option<Arc<CombinerSlot>>;
+        let mut leader_self: Option<(MvccTransaction, CombinerPayload)> = None;
+        {
+            let mut q = crate::lock_util::mutex_lock(&self.combiner_queue);
+            if !q.leader_active {
+                q.leader_active = true;
+                follower_slot = None;
+                leader_self = Some((tx, payload));
+            } else {
+                let slot = Arc::new(CombinerSlot {
+                    ready: std::sync::atomic::AtomicBool::new(false),
+                    res: Mutex::new(None),
+                    cvar: std::sync::Condvar::new(),
+                });
+                q.waiters.push(CombinerWaiter {
+                    tx,
+                    payload,
+                    slot: slot.clone(),
+                });
+                follower_slot = Some(slot);
+            }
+        }
+
+        if let Some(slot) = follower_slot {
+            for _ in 0..64 {
+                if slot.ready.load(Ordering::Acquire) {
+                    if let Some(res) = crate::lock_util::mutex_lock(&slot.res).take() {
+                        return res;
+                    }
+                    break;
+                }
+                std::hint::spin_loop();
+            }
+            let mut g = crate::lock_util::mutex_lock(&slot.res);
+            while g.is_none() {
+                g = slot.cvar.wait(g).unwrap_or_else(|p| p.into_inner());
+            }
+            return g.take().unwrap_or_else(|| {
+                Err(QueryError::ExecutionError(
+                    "Flat combiner dropped commit result".to_string(),
+                ))
+            });
+        }
+
+        // Wave Leader loop: drain up to 64 concurrent followers per wave!
+        let mut my_result: Option<QueryResult<(DeferredBatchSync, PendingEqShardBatch)>> = None;
+        loop {
+            let drained: Vec<CombinerWaiter> = {
+                let mut q = crate::lock_util::mutex_lock(&self.combiner_queue);
+                if leader_self.is_none() && q.waiters.is_empty() {
+                    q.leader_active = false;
+                    break;
+                }
+                let take_n = q.waiters.len().min(63);
+                q.waiters.drain(..take_n).collect()
+            };
+
+            let has_self = leader_self.is_some();
+            let mut wave_entries: Vec<(MvccTransaction, CombinerPayload)> =
+                Vec::with_capacity(usize::from(has_self) + drained.len());
+            let mut follower_slots: Vec<Arc<CombinerSlot>> = Vec::with_capacity(drained.len());
+            if let Some(me) = leader_self.take() {
+                wave_entries.push(me);
+            }
+            for w in drained {
+                wave_entries.push((w.tx, w.payload));
+                follower_slots.push(w.slot);
+            }
+
+            let mut wave_results = self.execute_flat_wave(wave_entries).into_iter();
+            if has_self {
+                my_result = wave_results.next();
+            }
+            for (slot, res) in follower_slots.into_iter().zip(wave_results) {
+                {
+                    let mut g = crate::lock_util::mutex_lock(&slot.res);
+                    *g = Some(res);
+                }
+                slot.ready.store(true, Ordering::Release);
+                slot.cvar.notify_one();
+            }
+        }
+
+        my_result.unwrap_or_else(|| {
+            Err(QueryError::ExecutionError(
+                "Flat combiner leader missing result".to_string(),
+            ))
+        })
     }
 
     /// Idempotently seed the MVCC store with all existing records from amorphic storage
@@ -985,56 +1221,32 @@ impl MvccTableStorage {
                 .insert(*real_id, *mvcc_id);
         }
 
-        let mut pending_sync: Option<DeferredBatchSync> = None;
-        let mut pending_eq_shards: Option<crate::amorphic_adapter::PendingEqShardBatch> = None;
+        let combine_res = self.commit_via_flat_combiner(
+            tx,
+            CombinerPayload {
+                prepared,
+                deleted_tracking,
+            },
+        );
 
-        let commit_res = tx.commit_with_hook(|_write_set| {
-            let (sync_handle, eq_shards) = self
-                .amorphic
-                .commit_prepared_batch_split(prepared)
-                .map_err(|e| format!("WAL batch error: {e}"))?;
-            pending_sync = Some(sync_handle);
-            pending_eq_shards = Some(eq_shards);
-
-            if !deleted_tracking.is_empty() {
-                let mut del = crate::lock_util::write_lock(&self.mvcc_deleted_ids);
-                for (tbl, mid, aid_opt) in deleted_tracking {
-                    if let Some(aid) = aid_opt {
-                        let mut map = crate::lock_util::mutex_lock(
-                            &self.table_id_shards[record_id_shard_idx(aid)],
-                        );
-                        if let Some(tmap) = map.get_mut(&tbl) {
-                            tmap.remove(&aid);
-                        }
+        let (sync_handle, eq_shards) = match combine_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                for (tbl, real_id, _) in &pre_shard_inserts {
+                    let mut map = crate::lock_util::mutex_lock(
+                        &self.table_id_shards[record_id_shard_idx(*real_id)],
+                    );
+                    if let Some(tmap) = map.get_mut(tbl) {
+                        tmap.remove(real_id);
                     }
-                    del.entry(tbl).or_default().insert(mid);
                 }
-                self.has_any_deleted.store(true, Ordering::Release);
+                return Err(e);
             }
-
-            Ok(Vec::new())
-        });
-
-        if let Err(e) = commit_res {
-            for (tbl, real_id, _) in &pre_shard_inserts {
-                let mut map = crate::lock_util::mutex_lock(
-                    &self.table_id_shards[record_id_shard_idx(*real_id)],
-                );
-                if let Some(tmap) = map.get_mut(tbl) {
-                    tmap.remove(real_id);
-                }
-            }
-            return Err(QueryError::ExecutionError(format!(
-                "MVCC commit failed: {}",
-                e
-            )));
-        }
+        };
 
         // Apply 64-shard `eq_agg_shards` / `eq_row_shards` and `mvcc_col_updated_shards`
-        // completely OUTSIDE `MvccStore::commit_lock`!
-        if let Some(eq_shards) = pending_eq_shards {
-            eq_shards.apply(&self.amorphic);
-        }
+        // completely OUTSIDE `MvccStore::commit_lock` across each caller's own thread!
+        eq_shards.apply(&self.amorphic);
 
         if !updated_col_tracking.is_empty() {
             let need_new_col = {
@@ -1058,10 +1270,7 @@ impl MvccTableStorage {
             self.has_any_col_updated.store(true, Ordering::Release);
         }
 
-        Ok(pending_sync.unwrap_or(DeferredBatchSync {
-            sync: None,
-            lsn: None,
-        }))
+        Ok(sync_handle)
     }
 
     /// Rollback a transaction, discarding all buffered writes.

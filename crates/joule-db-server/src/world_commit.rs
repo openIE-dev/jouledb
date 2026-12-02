@@ -6778,6 +6778,51 @@ struct SemanticCascadeHttpReq {
     top_k: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct FreeJoinHttpRelationInput {
+    name: String,
+    #[serde(default)]
+    arity: Option<usize>,
+    rows: Vec<Vec<i64>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FreeJoinHttpReq {
+    spec: String,
+    #[serde(default)]
+    relations: Vec<FreeJoinHttpRelationInput>,
+    #[serde(default)]
+    output_vars: Option<Vec<String>>,
+    #[serde(default)]
+    max_rows: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PalimpzestHttpReq {
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    candidates: Vec<SemanticCascadeHttpCandidate>,
+    #[serde(default)]
+    predicates: Vec<joule_db_query::palimpzest::SemanticPredicateSpec>,
+    #[serde(default)]
+    query: Option<String>,
+    #[serde(default)]
+    relational_selectivity: Option<f64>,
+    #[serde(default)]
+    min_quality: Option<f64>,
+    #[serde(default)]
+    max_energy_uj: Option<f64>,
+    #[serde(default)]
+    max_latency_ms: Option<f64>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    top_k: Option<usize>,
+}
+
 fn default_webhook_kind() -> String {
     "webhook".to_string()
 }
@@ -7587,6 +7632,168 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                     )
                 },
             ),
+        )
+        .route(
+            "/api/v1/query/free_join",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<FreeJoinHttpReq>| async move {
+                    let atoms = match joule_db_query::free_join::parse_free_join_spec(&req.spec) {
+                        Ok(a) => a,
+                        Err(msg) => {
+                            return lore_err_resp(QueryErrorResponse {
+                                code: "42601".into(),
+                                message: msg,
+                                line: None,
+                                column: None,
+                            });
+                        }
+                    };
+                    if !req.relations.is_empty() {
+                        let rels: Vec<joule_db_query::free_join::FreeJoinRelation> = req
+                            .relations
+                            .into_iter()
+                            .map(|r| {
+                                let ar = r.arity.unwrap_or_else(|| {
+                                    r.rows.first().map_or(2, Vec::len)
+                                });
+                                joule_db_query::free_join::FreeJoinRelation::from_rows(
+                                    r.name, ar, &r.rows,
+                                )
+                            })
+                            .collect();
+                        return match joule_db_query::free_join::execute_free_join(
+                            &atoms,
+                            &rels,
+                            req.output_vars.as_deref(),
+                            Some(req.max_rows.unwrap_or(1_000)),
+                        ) {
+                            Ok(receipt) => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "receipt": receipt,
+                                })),
+                            )
+                                .into_response(),
+                            Err(msg) => lore_err_resp(QueryErrorResponse::execution_error(&msg)),
+                        };
+                    }
+                    let max_r = req.max_rows.unwrap_or(1_000).clamp(1, 100_000);
+                    let safe_spec = req.spec.replace('\'', "''");
+                    exec_world_sql_http(
+                        &st.executor,
+                        format!("SELECT * FROM FREE_JOIN('{safe_spec}', {max_r})"),
+                    )
+                },
+            ),
+        )
+        .route(
+            "/api/v1/semantic/plan",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PalimpzestHttpReq>| async move {
+                    let mut preds = req.predicates;
+                    if preds.is_empty()
+                        && let Some(ref q) = req.query
+                    {
+                        preds = joule_db_query::palimpzest::parse_semantic_predicates(q, 0.30);
+                    }
+                    if preds.is_empty() {
+                        return lore_err_resp(QueryErrorResponse {
+                            code: "42601".into(),
+                            message: "provide `predicates` or `query`".into(),
+                            line: None,
+                            column: None,
+                        });
+                    }
+                    let pairs: Vec<(String, String)> = if !req.candidates.is_empty() {
+                        req.candidates.into_iter().map(|c| (c.id, c.text)).collect()
+                    } else if let Some(ref table) = req.table {
+                        let safe_tbl: String = table
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        let col = req.column.as_deref().unwrap_or("body");
+                        let sub = st.executor.execute(&crate::query::QueryRequest {
+                            sql: format!("SELECT * FROM {safe_tbl}"),
+                            ..Default::default()
+                        });
+                        let resp = match sub {
+                            Ok(r) => r,
+                            Err(e) => return lore_err_resp(e),
+                        };
+                        let Some(t_idx) = resp
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(col))
+                        else {
+                            return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                                "column '{col}' not found in '{safe_tbl}'"
+                            )));
+                        };
+                        let id_idx = resp
+                            .columns
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case("id"))
+                            .unwrap_or(0);
+                        let mut v = Vec::with_capacity(resp.rows.len());
+                        for (ri, r) in resp.rows.iter().enumerate() {
+                            if let Some(serde_json::Value::String(txt)) = r.get(t_idx) {
+                                let rid = match r.get(id_idx) {
+                                    Some(serde_json::Value::String(s)) => s.clone(),
+                                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                                    _ => (ri + 1).to_string(),
+                                };
+                                v.push((rid, txt.clone()));
+                            }
+                        }
+                        v
+                    } else {
+                        return lore_err_resp(QueryErrorResponse {
+                            code: "42601".into(),
+                            message: "provide `candidates` or (`table` + `column`)".into(),
+                            line: None,
+                            column: None,
+                        });
+                    };
+
+                    match joule_db_query::palimpzest::plan_and_execute_palimpzest(
+                        &pairs,
+                        &joule_db_query::palimpzest::PalimpzestPlanRequest {
+                            predicates: preds,
+                            relational_selectivity: req.relational_selectivity,
+                            min_quality: req.min_quality,
+                            max_energy_uj: req.max_energy_uj,
+                            max_latency_ms: req.max_latency_ms,
+                            policy: req.policy,
+                            top_k: req.top_k,
+                        },
+                    ) {
+                        Ok(receipt) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "receipt": receipt,
+                            })),
+                        )
+                            .into_response(),
+                        Err(msg) => lore_err_resp(QueryErrorResponse::execution_error(&msg)),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/oltp/combiner-stats",
+            get(|State(st): State<WorldHttpState>| async move {
+                let stats = st.executor.oltp_combiner_stats().unwrap_or_default();
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "combiner": stats,
+                    })),
+                )
+                    .into_response()
+            }),
         )
         .route(
             "/api/v1/worlds/{world}/fs/stat-tree",

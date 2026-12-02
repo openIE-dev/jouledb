@@ -293,6 +293,11 @@ pub trait QueryExecutor: Send + Sync {
     > {
         None
     }
+
+    /// Snapshot live Hendler et al. (*SPAA 2010*) Flat-Combining OLTP wave telemetry.
+    fn oltp_combiner_stats(&self) -> Option<crate::mvcc_adapter::OltpCombinerStats> {
+        None
+    }
 }
 
 /// Rows per validated insert batch in bulk COPY / file import (one store
@@ -1442,6 +1447,371 @@ impl SimpleQueryExecutor {
             energy_receipt: None,
         }))
     }
+
+    /// Parse comma-separated SQL TVF string/number arguments starting right after `fn_name(`.
+    fn parse_tvf_call_args(
+        trimmed: &str,
+        fn_name_lower: &str,
+    ) -> Option<Result<(Vec<String>, String), QueryErrorResponse>> {
+        let lower = trimmed.to_ascii_lowercase();
+        let needle = format!("{fn_name_lower}(");
+        let fn_pos = lower.find(&needle)?;
+        let prefix = lower[..fn_pos].trim_end();
+        let is_from_tvf = prefix.is_empty()
+            || prefix == "select"
+            || prefix.ends_with(" from")
+            || prefix.ends_with("\nfrom")
+            || prefix.ends_with("\tfrom");
+        if !is_from_tvf {
+            return None;
+        }
+        let args_start = fn_pos + needle.len();
+        let rest = &trimmed[args_start..];
+        let mut depth = 1i32;
+        let mut in_sq = false;
+        let mut close_rel = None;
+        let chars: Vec<(usize, char)> = rest.char_indices().collect();
+        let mut ci = 0usize;
+        while ci < chars.len() {
+            let (bi, ch) = chars[ci];
+            if ch == '\'' {
+                if in_sq && ci + 1 < chars.len() && chars[ci + 1].1 == '\'' {
+                    ci += 2;
+                    continue;
+                }
+                in_sq = !in_sq;
+            } else if !in_sq {
+                if ch == '(' {
+                    depth += 1;
+                } else if ch == ')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        close_rel = Some(bi);
+                        break;
+                    }
+                }
+            }
+            ci += 1;
+        }
+        let Some(close_pos) = close_rel else {
+            return Some(Err(QueryErrorResponse::syntax_error(
+                &format!("unclosed parenthesis in {fn_name_lower}(...)"),
+                1,
+                fn_pos + 1,
+            )));
+        };
+        let arg_body = &rest[..close_pos];
+        let mut raw_args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut sq = false;
+        let achars: Vec<char> = arg_body.chars().collect();
+        let mut ai = 0usize;
+        while ai < achars.len() {
+            let c = achars[ai];
+            if c == '\'' {
+                if sq && ai + 1 < achars.len() && achars[ai + 1] == '\'' {
+                    cur.push('\'');
+                    ai += 2;
+                    continue;
+                }
+                sq = !sq;
+            } else if c == ',' && !sq {
+                raw_args.push(cur.trim().to_string());
+                cur.clear();
+            } else {
+                cur.push(c);
+            }
+            ai += 1;
+        }
+        if !cur.trim().is_empty() {
+            raw_args.push(cur.trim().to_string());
+        }
+        let after_paren = rest[close_pos + 1..].trim().to_string();
+        Some(Ok((raw_args, after_paren)))
+    }
+
+    /// Execute `SELECT * FROM FREE_JOIN('edges(x,y); edges(y,z); edges(z,w); edges(w,x)' [, limit])`
+    /// (`SIGMOD 2023 Free Join` + `COLT` Column-Oriented Lazy Tries over live SQL tables!).
+    pub fn try_execute_free_join_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let (raw_args, after_paren) = match Self::parse_tvf_call_args(trimmed, "free_join")? {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.is_empty() || raw_args.len() > 2 {
+            return Some(Err(QueryErrorResponse::syntax_error(
+                "FREE_JOIN expects ('rel1(x,y); rel2(y,z); ...' [, max_rows])",
+                1,
+                1,
+            )));
+        }
+        let atoms = match joule_db_query::free_join::parse_free_join_spec(&raw_args[0]) {
+            Ok(a) => a,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+        let mut max_rows = raw_args
+            .get(1)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(1_000)
+            .clamp(1, 100_000);
+        if let Some(lim_pos) = after_paren.to_ascii_lowercase().find("limit ") {
+            let lim_tok: String = after_paren[lim_pos + 6..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(ov) = lim_tok.parse::<usize>() {
+                max_rows = ov.clamp(1, 100_000);
+            }
+        }
+
+        // Load each distinct relation referenced by `atoms`
+        let mut loaded_rels: HashMap<String, joule_db_query::free_join::FreeJoinRelation> =
+            HashMap::new();
+        for atom in &atoms {
+            let rel_low = atom.relation.to_ascii_lowercase();
+            if loaded_rels.contains_key(&rel_low) {
+                continue;
+            }
+            if !atom
+                .relation
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "FREE_JOIN: invalid relation identifier '{}'",
+                    atom.relation
+                ))));
+            }
+            let sub_req = QueryRequest {
+                sql: format!("SELECT * FROM {}", atom.relation),
+                session_id: session_id.map(str::to_string),
+                ..Default::default()
+            };
+            let resp = match self.execute(&sub_req) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            let arity = atom.vars.len();
+            if resp.columns.len() < arity {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "FREE_JOIN: table '{}' has {} columns, atom needs {}",
+                    atom.relation,
+                    resp.columns.len(),
+                    arity
+                ))));
+            }
+            let mut cols = vec![Vec::with_capacity(resp.rows.len()); arity];
+            'rscan: for r in &resp.rows {
+                let mut ivals = Vec::with_capacity(arity);
+                for c in 0..arity {
+                    match r.get(c).and_then(serde_json::Value::as_i64) {
+                        Some(iv) => ivals.push(iv),
+                        None => continue 'rscan,
+                    }
+                }
+                for (c, iv) in ivals.into_iter().enumerate() {
+                    cols[c].push(iv);
+                }
+            }
+            loaded_rels.insert(
+                rel_low.clone(),
+                joule_db_query::free_join::FreeJoinRelation {
+                    name: rel_low,
+                    cols,
+                },
+            );
+        }
+
+        let rel_vec: Vec<joule_db_query::free_join::FreeJoinRelation> =
+            loaded_rels.into_values().collect();
+        let receipt = match joule_db_query::free_join::execute_free_join(
+            &atoms,
+            &rel_vec,
+            None,
+            Some(max_rows),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .rows
+            .into_iter()
+            .map(|r| r.into_iter().map(|v| serde_json::json!(v)).collect())
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: receipt.output_variables,
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: receipt.truncated,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2023_FreeJoin_COLT".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute `SELECT * FROM SEM_PLAN('<table>', '<text_col>', '<pred1 && pred2>' [, <min_quality>, <policy>, <top_k>])`
+    /// (`CIDR 2025 Palimpzest / Abacus` 3D Pareto semantic query planner & executor).
+    pub fn try_execute_sem_plan_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let (raw_args, after_paren) = match Self::parse_tvf_call_args(trimmed, "sem_plan")? {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 3 || raw_args.len() > 6 {
+            return Some(Err(QueryErrorResponse::syntax_error(
+                "SEM_PLAN expects (table, text_col, predicates [, min_quality, policy, top_k])",
+                1,
+                1,
+            )));
+        }
+        let tbl = raw_args[0].trim_matches('"').trim();
+        let text_col = raw_args[1].trim_matches('"').trim();
+        let valid_ident = |s: &str| {
+            !s.is_empty()
+                && s.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        };
+        if !valid_ident(tbl) || !valid_ident(text_col) {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "SEM_PLAN: invalid table or column identifier",
+            )));
+        }
+        let predicates =
+            joule_db_query::palimpzest::parse_semantic_predicates(&raw_args[2], 0.30);
+        let min_quality = raw_args.get(3).and_then(|s| s.parse::<f64>().ok());
+        let policy = raw_args.get(4).cloned();
+        let mut top_k = raw_args
+            .get(5)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(20)
+            .clamp(1, 10_000);
+        if let Some(lim_pos) = after_paren.to_ascii_lowercase().find("limit ") {
+            let lim_tok: String = after_paren[lim_pos + 6..]
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(ov) = lim_tok.parse::<usize>() {
+                top_k = ov.clamp(1, 10_000);
+            }
+        }
+
+        let sub_req = QueryRequest {
+            sql: format!("SELECT * FROM {tbl}"),
+            session_id: session_id.map(str::to_string),
+            ..Default::default()
+        };
+        let src_resp = match self.execute(&sub_req) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let Some(text_idx) = src_resp
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(text_col))
+        else {
+            return Some(Err(QueryErrorResponse::execution_error(&format!(
+                "SEM_PLAN: column '{text_col}' not found in table '{tbl}'"
+            ))));
+        };
+        let id_idx = src_resp
+            .columns
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case("id"))
+            .unwrap_or(0);
+
+        let mut cands: Vec<(String, String)> = Vec::with_capacity(src_resp.rows.len());
+        for (ri, r) in src_resp.rows.iter().enumerate() {
+            let txt = match r.get(text_idx) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Null) | None => continue,
+                Some(other) => other.to_string(),
+            };
+            let rid = match r.get(id_idx) {
+                Some(serde_json::Value::String(s)) => s.clone(),
+                Some(serde_json::Value::Number(n)) => n.to_string(),
+                _ => (ri + 1).to_string(),
+            };
+            cands.push((rid, txt));
+        }
+
+        let receipt = match joule_db_query::palimpzest::plan_and_execute_palimpzest(
+            &cands,
+            &joule_db_query::palimpzest::PalimpzestPlanRequest {
+                predicates,
+                relational_selectivity: None,
+                min_quality,
+                max_energy_uj: None,
+                max_latency_ms: None,
+                policy,
+                top_k: Some(top_k),
+            },
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+
+        let plan_id = receipt.selected_plan.plan_id.clone();
+        let savings_pct = receipt.energy_savings_vs_naive_pct;
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .hits
+            .into_iter()
+            .enumerate()
+            .map(|(rk, h)| {
+                vec![
+                    serde_json::json!((rk + 1) as i64),
+                    serde_json::json!(h.row_id),
+                    serde_json::json!(h.combined_score),
+                    serde_json::json!(h.stages_evaluated as i64),
+                    serde_json::json!(plan_id.clone()),
+                    serde_json::json!(savings_pct),
+                    serde_json::json!(h.text),
+                ]
+            })
+            .collect();
+
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "rank".to_string(),
+                "row_id".to_string(),
+                "score".to_string(),
+                "stages_evaluated".to_string(),
+                "plan_id".to_string(),
+                "energy_savings_pct".to_string(),
+                "text".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("CIDR2025_Palimpzest_Pareto".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
 }
 
 impl Default for SimpleQueryExecutor {
@@ -1910,6 +2280,10 @@ impl QueryExecutor for SimpleQueryExecutor {
             }
         }
         result
+    }
+
+    fn oltp_combiner_stats(&self) -> Option<crate::mvcc_adapter::OltpCombinerStats> {
+        Some(self.mvcc.combiner_stats())
     }
 
     fn try_commit_wire_deferred(
@@ -3243,6 +3617,38 @@ impl SimpleQueryExecutor {
                 start,
             ) {
                 return cas_res;
+            }
+        }
+
+        // Native SIGMOD 2023 Free Join + COLT Lazy Tries SQL TVF (`SELECT * FROM FREE_JOIN(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"free_join(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(fj_res) = self.try_execute_free_join_sql(
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            ) {
+                return fj_res;
+            }
+        }
+
+        // Native CIDR 2025 Palimpzest Pareto Semantic Planner SQL TVF (`SELECT * FROM SEM_PLAN(...)`)
+        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_plan(") {
+            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                std::borrow::Cow::Borrowed(sql)
+            } else {
+                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+            };
+            if let Some(sp_res) = self.try_execute_sem_plan_sql(
+                &effective_sql,
+                request.session_id.as_deref(),
+                start,
+            ) {
+                return sp_res;
             }
         }
 

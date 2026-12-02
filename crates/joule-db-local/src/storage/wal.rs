@@ -1099,6 +1099,125 @@ impl WalManager {
         Ok(commit_lsn)
     }
 
+    /// Encode and buffer a flat-combined wave of `1..W` atomic OLTP transactions
+    /// (`[(tx_id, &[(PageId, Vec<u8>)])]`) into ONE contiguous buffer and ONE `write_all` syscall,
+    /// reserving all LSNs atomically in a single `fetch_add` and returning the wave's maximum `commit_lsn`.
+    pub fn log_atomic_tx_wave_buffered(
+        &mut self,
+        wave: &[(u64, &[(PageId, Vec<u8>)])],
+        defer_flush: bool,
+    ) -> Result<Option<u64>, StorageError> {
+        let non_empty_count = wave.iter().filter(|(_, p)| !p.is_empty()).count();
+        if non_empty_count == 0 {
+            return Ok(None);
+        }
+
+        let mut total_frames = 0u64;
+        let mut total_bytes = 0usize;
+        for (_, pages) in wave {
+            if pages.is_empty() {
+                continue;
+            }
+            total_frames += pages.len() as u64 + 1;
+            total_bytes += WAL_HEADER_SIZE + 8;
+            for (_, data) in *pages {
+                let payload_size = 16 + data.len();
+                if payload_size > MAX_WAL_PAYLOAD {
+                    return Err(StorageError::Backend(format!(
+                        "WAL entry payload too large: {} bytes (max {})",
+                        payload_size, MAX_WAL_PAYLOAD
+                    )));
+                }
+                total_bytes += WAL_HEADER_SIZE + payload_size;
+            }
+        }
+
+        let first_lsn = self.current_lsn.fetch_add(total_frames, Ordering::SeqCst);
+        let last_commit_lsn = first_lsn + total_frames - 1;
+        if self.writer.is_none() {
+            self.committed_lsn
+                .fetch_max(last_commit_lsn, Ordering::AcqRel);
+            return Ok(Some(last_commit_lsn));
+        }
+
+        thread_local! {
+            static WAL_WAVE_BUF: std::cell::RefCell<Vec<u8>> =
+                std::cell::RefCell::new(Vec::with_capacity(16384));
+        }
+
+        self.ensure_wal_capacity(total_bytes as u64)?;
+        let write_res: Result<(), StorageError> = WAL_WAVE_BUF.with(|cell| {
+            let mut buf = cell.borrow_mut();
+            buf.clear();
+            buf.reserve(total_bytes);
+            let mut cur_lsn = first_lsn;
+            for &(tx_id, pages) in wave {
+                if pages.is_empty() {
+                    continue;
+                }
+                for (page_id, data) in pages {
+                    let entry_start = buf.len();
+                    let lsn = cur_lsn;
+                    cur_lsn += 1;
+                    let payload_size = 16 + data.len();
+                    buf.extend_from_slice(&WAL_MAGIC);
+                    buf.extend_from_slice(&[0u8; 4]);
+                    buf.extend_from_slice(&lsn.to_le_bytes());
+                    buf.push(WalEntryType::PageWrite as u8);
+                    buf.extend_from_slice(&(payload_size as u32).to_le_bytes());
+                    buf.extend_from_slice(&tx_id.to_le_bytes());
+                    buf.extend_from_slice(&page_id.to_le_bytes());
+                    buf.extend_from_slice(data);
+                    let crc = crc32(&buf[entry_start + 8..]);
+                    buf[entry_start + 4..entry_start + 8].copy_from_slice(&crc.to_le_bytes());
+                }
+
+                let commit_lsn = cur_lsn;
+                cur_lsn += 1;
+                let commit_start = buf.len();
+                buf.extend_from_slice(&WAL_MAGIC);
+                buf.extend_from_slice(&[0u8; 4]);
+                buf.extend_from_slice(&commit_lsn.to_le_bytes());
+                buf.push(WalEntryType::Commit as u8);
+                buf.extend_from_slice(&8u32.to_le_bytes());
+                buf.extend_from_slice(&tx_id.to_le_bytes());
+                let commit_crc = crc32(&buf[commit_start + 8..]);
+                buf[commit_start + 4..commit_start + 8].copy_from_slice(&commit_crc.to_le_bytes());
+            }
+
+            if let Some(ref mut writer) = self.writer {
+                if defer_flush {
+                    writer
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                } else if writer.buffer().is_empty() {
+                    writer
+                        .get_mut()
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                } else {
+                    writer
+                        .write_all(&buf)
+                        .map_err(|e| StorageError::Backend(format!("WAL write error: {}", e)))?;
+                    writer
+                        .flush()
+                        .map_err(|e| StorageError::Backend(format!("WAL flush error: {}", e)))?;
+                }
+            }
+            if buf.capacity() > 524_288 {
+                buf.shrink_to(16384);
+            }
+            Ok(())
+        });
+        write_res?;
+        self.file_position
+            .fetch_add(total_bytes as u64, Ordering::SeqCst);
+        self.committed_lsn
+            .fetch_max(last_commit_lsn, Ordering::AcqRel);
+
+        Ok(Some(last_commit_lsn))
+    }
+
     /// Encode and flush an entire atomic OLTP transaction (`PageWrite` frames + `Commit` frame)
     /// in a single contiguous buffer, single `write_all`, single `BufWriter::flush()`, and zero
     /// `active_transactions` lock churn. Returns the committed LSN for `GroupSync::wait_durable`.

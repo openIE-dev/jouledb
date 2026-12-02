@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.34.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.35.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.34.0"
+#define JOULEDB_SDK_VERSION "0.35.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -295,13 +295,38 @@ static inline int jouledb_world_stat_dir_tree_local(
     return jouledb_http_get_local(port, route, out_buf, out_cap);
 }
 
-/* Lists all 20 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
+/* Lists all 27 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
 static inline int jouledb_world_list_binary_formats_local(
     unsigned short port,
     char *out_buf,
     size_t out_cap
 ) {
     return jouledb_http_get_local(port, "/api/v1/worlds/formats", out_buf, out_cap);
+}
+
+/* Snapshots Hendler et al. (SPAA 2010) Flat-Combining OLTP commit-wave telemetry on 127.0.0.1:`port`. */
+static inline int jouledb_oltp_combiner_stats_local(
+    unsigned short port,
+    char *out_buf,
+    size_t out_cap
+) {
+    return jouledb_http_get_local(port, "/api/v1/oltp/combiner-stats", out_buf, out_cap);
+}
+
+/* Executes SIGMOD 2023 Free Join with COLT Lazy Tries on 127.0.0.1:`port`. */
+static inline int jouledb_free_join_local(
+    unsigned short port,
+    const char *spec,
+    unsigned int max_rows,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!spec) return -1;
+    if (max_rows == 0) max_rows = 1000;
+    char body[1024];
+    int bn = snprintf(body, sizeof(body), "{\"spec\":\"%s\",\"max_rows\":%u}", spec, max_rows);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/query/free_join", body, out_buf, out_cap);
 }
 
 /* Executes VLDB 2025 LOTUS two-threshold semantic confidence cascade on `table`.`column` on 127.0.0.1:`port`. */

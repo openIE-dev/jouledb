@@ -117,6 +117,13 @@ def duck_type_to_sql(dtype: str) -> str:
 
 def read_proc_mem_mb(pid: int) -> tuple[float | None, float | None]:
     if not sys.platform.startswith("linux"):
+        try:
+            out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip()
+            if out:
+                rss = round(int(out) / 1024.0, 2)
+                return rss, rss
+        except Exception:
+            pass
         return None, None
     rss_mb = None
     hwm_mb = None
@@ -194,7 +201,33 @@ def main() -> int:
     args = ap.parse_args()
 
     rapl_path = detect_rapl()
-    energy_tag = "reported_j" if rapl_path is not None else "unavailable"
+    fallback_meter = None
+    if rapl_path is None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from harness import make_meter as _make_meter  # type: ignore
+
+        m_cand = _make_meter()
+        if not m_cand.source.startswith("none"):
+            fallback_meter = m_cand
+            fallback_meter.start()
+    energy_source = (
+        "rapl-package"
+        if rapl_path is not None
+        else (fallback_meter.source if fallback_meter is not None else "none")
+    )
+    energy_tag = "reported_j" if (rapl_path is not None or fallback_meter is not None) else "unavailable"
+
+    def _begin_e() -> tuple[int | None, float]:
+        return read_rapl_uj(rapl_path), time.monotonic()
+
+    def _end_e(state: tuple[int | None, float]) -> float | None:
+        u0, tm0 = state
+        if rapl_path is not None:
+            return rapl_delta_j(u0, read_rapl_uj(rapl_path), rapl_path)
+        if fallback_meter is not None:
+            val = fallback_meter.joules(tm0, time.monotonic())
+            return round(val, 6) if val is not None else None
+        return None
 
     cleanup_dir = False
     if args.work_dir:
@@ -243,13 +276,13 @@ def main() -> int:
     if duck_db_path.exists():
         duck_db_path.unlink()
     d_bench = duckdb.connect(str(duck_db_path))
-    u_di0 = read_rapl_uj(rapl_path)
+    e_di0 = _begin_e()
     t_di0 = time.perf_counter()
     for tbl in TPCH_TABLES:
         pq_path = parquet_dir / f"{tbl}.parquet"
         d_bench.execute(f"CREATE TABLE {tbl} AS SELECT * FROM read_parquet('{pq_path}');")
     duck_ingest_s = round(time.perf_counter() - t_di0, 4)
-    duck_ingest_j = rapl_delta_j(u_di0, read_rapl_uj(rapl_path))
+    duck_ingest_j = _end_e(e_di0)
 
     # Start JouleDB server
     env = os.environ.copy()
@@ -290,7 +323,7 @@ def main() -> int:
         )
 
         # Ingest all 8 Parquet tables over pgwire
-        u_ji0 = read_rapl_uj(rapl_path)
+        e_ji0 = _begin_e()
         t_ji0 = time.perf_counter()
         per_table_ingest_s: dict[str, float] = {}
         with conn.cursor() as cur:
@@ -301,7 +334,7 @@ def main() -> int:
                 cur.execute(f"COPY {tbl} FROM '{tbl}.parquet' (FORMAT parquet);")
                 per_table_ingest_s[tbl] = round(time.perf_counter() - t_t0, 4)
         jdb_ingest_s = round(time.perf_counter() - t_ji0, 4)
-        jdb_ingest_j = rapl_delta_j(u_ji0, read_rapl_uj(rapl_path))
+        jdb_ingest_j = _end_e(e_ji0)
         post_load_rss_mb, _ = read_proc_mem_mb(proc.pid)
         print(f"[tpch] Ingested {total_rows:,} rows into JouleDB (.jcol + Amorphic) in {jdb_ingest_s:.3f}s (DuckDB: {duck_ingest_s:.3f}s, post_load_rss_mb={post_load_rss_mb}).")
 
@@ -322,7 +355,7 @@ def main() -> int:
             duck_rows: list[tuple[Any, ...]] = []
             total_iters = (1 + args.runs) if args.runs > 1 else 1
             for it in range(total_iters):
-                u0 = read_rapl_uj(rapl_path)
+                e_du0 = _begin_e()
                 t0 = time.perf_counter()
                 last_res: list[tuple[Any, ...]] = []
                 for st in stmts:
@@ -330,7 +363,7 @@ def main() -> int:
                     if st.lstrip().upper().startswith(("SELECT", "WITH")):
                         last_res = rel.fetchall()
                 dt_ms = (time.perf_counter() - t0) * 1000.0
-                dj = rapl_delta_j(u0, read_rapl_uj(rapl_path))
+                dj = _end_e(e_du0)
                 if it == 0 and total_iters > 1:
                     duck_rows = last_res
                 else:
@@ -350,7 +383,7 @@ def main() -> int:
             jdb_err: str | None = None
 
             for it in range(total_iters):
-                u0 = read_rapl_uj(rapl_path)
+                e_ju0 = _begin_e()
                 t0 = time.perf_counter()
                 rss_tripped: list[str] = []
                 stop_watch = threading.Event()
@@ -388,7 +421,7 @@ def main() -> int:
                     signal.setitimer(signal.ITIMER_REAL, 0.0)
                     stop_watch.set()
                     dt_ms = (time.perf_counter() - t0) * 1000.0
-                    jj = rapl_delta_j(u0, read_rapl_uj(rapl_path))
+                    jj = _end_e(e_ju0)
                     if it == 0 and total_iters > 1:
                         jdb_rows = last_j
                     else:
@@ -493,10 +526,12 @@ def main() -> int:
             "transport": "TCP pgwire (psycopg3) vs DuckDB native Python C++ API",
             "duckdb_version": duckdb.__version__,
             "platform": {
+                "host": platform.node(),
                 "system": platform.system(),
                 "machine": platform.machine(),
                 "processor": platform.processor(),
                 "cpu_count": os.cpu_count(),
+                "energy_source": energy_source,
                 "energy_tag": energy_tag,
             },
             "memory": {
@@ -534,6 +569,8 @@ def main() -> int:
         )
         conn.close()
     finally:
+        if fallback_meter is not None:
+            fallback_meter.stop()
         proc.terminate()
         try:
             proc.wait(timeout=5)

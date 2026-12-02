@@ -59,17 +59,23 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":20}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":27}`))
 		case "/api/v1/semantic/cascade":
 			_, _ = w.Write([]byte(`{"ok":true,"oracle_calls_saved_pct":75.0}`))
+		case "/api/v1/query/free_join":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"total_bag_multiplicity":4}}`))
+		case "/api/v1/semantic/plan":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"pareto_frontier_size":4}}`))
+		case "/api/v1/oltp/combiner-stats":
+			_, _ = w.Write([]byte(`{"ok":true,"combiner":{"waves_executed":12}}`))
 		default:
 			_, _ = w.Write([]byte(`{"all_36_pillars_passed":true,"total_certified_pillars":36}`))
 		}
 	}))
 	defer ts.Close()
 
-	if Version != "0.34.0" {
-		t.Fatalf("expected Version 0.34.0, got %s", Version)
+	if Version != "0.35.0" {
+		t.Fatalf("expected Version 0.35.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -134,6 +140,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	cas, err := c.SemanticLotusCascade(ctx, "docs", "body", "flux pinning", 0.18, 0.68, 8)
 	if err != nil || cas["ok"] != true {
 		t.Fatalf("semantic lotus cascade error: %v", err)
+	}
+	fj, err := c.FreeJoin(ctx, "edges(x,y); edges(y,z); edges(z,w); edges(w,x)", 100)
+	if err != nil || fj["ok"] != true {
+		t.Fatalf("free join error: %v", err)
+	}
+	pz, err := c.SemanticPalimpzestPlan(ctx, "docs", "body", "telemetry && fault", "min_energy", 0.92, 10)
+	if err != nil || pz["ok"] != true {
+		t.Fatalf("palimpzest plan error: %v", err)
+	}
+	cs, err := c.OltpCombinerStats(ctx)
+	if err != nil || cs["ok"] != true {
+		t.Fatalf("oltp combiner stats error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

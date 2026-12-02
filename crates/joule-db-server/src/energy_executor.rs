@@ -278,6 +278,10 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.execute_wire(request)
     }
 
+    fn oltp_combiner_stats(&self) -> Option<crate::mvcc_adapter::OltpCombinerStats> {
+        self.inner.oltp_combiner_stats()
+    }
+
     fn try_commit_wire_deferred(
         &self,
         request: &QueryRequest,

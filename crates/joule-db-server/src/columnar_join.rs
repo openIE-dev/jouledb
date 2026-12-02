@@ -205,6 +205,53 @@ impl ColRel {
         IntKeySet::from_vec(all).estimated_len() == total
     }
 
+    fn col_has_no_nulls(&self, col_name: &str) -> bool {
+        let Some(rc) = self.resolve_col_name(col_name) else {
+            return false;
+        };
+        match self {
+            ColRel::Disk(dt) => dt.col_has_no_nulls(&rc),
+            ColRel::Mem(tc) => match tc.cols.get(&rc) {
+                Some(Col::Int(_, nulls)) | Some(Col::Float(_, nulls)) => {
+                    nulls.is_empty() || nulls.iter().all(|&b| !b)
+                }
+                Some(Col::Text(codes, _)) => codes.iter().all(|&c| c != NULL_TEXT_CODE),
+                _ => false,
+            },
+            ColRel::PreFilteredSegs(pf) => pf.segs.iter().all(|tc| match tc.cols.get(&rc) {
+                Some(Col::Int(_, nulls)) | Some(Col::Float(_, nulls)) => {
+                    nulls.is_empty() || nulls.iter().all(|&b| !b)
+                }
+                Some(Col::Text(codes, _)) => codes.iter().all(|&c| c != NULL_TEXT_CODE),
+                _ => false,
+            }),
+        }
+    }
+
+    fn col_nonnull_int_bounds(&self, col_name: &str) -> Option<(i64, i64)> {
+        let rc = self.resolve_col_name(col_name)?;
+        match self {
+            ColRel::Disk(dt) => dt.global_nonnull_int_bounds(&rc),
+            ColRel::Mem(tc) => {
+                let Col::Int(ints, nulls) = tc.cols.get(&rc)? else {
+                    return None;
+                };
+                if tc.len == 0 || (!nulls.is_empty() && nulls.iter().any(|&b| b)) {
+                    return None;
+                }
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                for i in 0..ints.len() {
+                    let v = ints.at(i);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                Some((lo, hi))
+            }
+            ColRel::PreFilteredSegs(_) => None,
+        }
+    }
+
     /// Return `Some(per_seg_bounds)` when `col_name` is a non-null integer column on a `.jcol`
     /// `DiskColumnTable` whose segment ZoneMap intervals `[lo, hi]` are mutually disjoint or
     /// overlap only at segment boundaries (`Q18`: `lineitem.l_orderkey` across 230 segments where
@@ -890,86 +937,22 @@ fn apply_raw_text_dict_filters(
     let seg_len = dt.segments.get(seg_idx).ok_or(())?.len as usize;
 
     for (col, exprs) in grouped {
-        let ts_opt = dt.read_raw_text_slice(seg_idx, &col).map_err(|_| ())?;
-        let Some(ts) = ts_opt else {
-            for ex in exprs {
-                fallback_lfs.push(LocalFilter::Expr(ex.clone()));
-            }
-            continue;
-        };
-        if ts.dict_len == 0 {
-            return Ok((None, Vec::new()));
-        }
-        let mut ok = vec![true; ts.dict_len];
-        let mut any_match = false;
-        let mut all_match = true;
-        for (di, slot) in ok.iter_mut().enumerate() {
-            let db = ts.dict_bytes(di);
-            let m = exprs.iter().all(|ex| eval_raw_text_expr_on_bytes(ex, db));
-            *slot = m;
-            any_match |= m;
-            all_match &= m;
-        }
-        if !any_match {
-            return Ok((None, Vec::new()));
-        }
-        let no_nulls = dt
-            .col_index
-            .get(&col)
-            .is_some_and(|&ci| dt.segments[seg_idx].cols[ci].null_count == 0);
-        if all_match && no_nulls {
-            continue;
-        }
-        let codes_raw = &ts.raw[ts.codes_off..];
-        let code_ok = |ri: usize| -> bool {
-            match ts.code_width {
-                1 => {
-                    let b = codes_raw[ri];
-                    b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
-                }
-                2 => {
-                    let u = u16::from_le_bytes([codes_raw[ri * 2], codes_raw[ri * 2 + 1]]);
-                    u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
-                }
-                4 => {
-                    let base = ri * 4;
-                    let u = u32::from_le_bytes([
-                        codes_raw[base],
-                        codes_raw[base + 1],
-                        codes_raw[base + 2],
-                        codes_raw[base + 3],
-                    ]);
-                    u != NULL_TEXT_CODE && (u as usize) < ok.len() && ok[u as usize]
-                }
-                _ => false,
-            }
-        };
-        cur_sel = match cur_sel {
-            Some(prev) => {
-                let mut next = Vec::with_capacity(prev.len());
-                for r in prev {
-                    if code_ok(r as usize) {
-                        next.push(r);
-                    }
-                }
-                if next.is_empty() {
-                    return Ok((None, Vec::new()));
-                }
-                Some(next)
-            }
+        let eval_res = dt
+            .filter_raw_text_codes(seg_idx, &col, cur_sel.take(), |db| {
+                exprs.iter().all(|ex| eval_raw_text_expr_on_bytes(ex, db))
+            })
+            .map_err(|_| ())?;
+        match eval_res {
             None => {
-                let mut next = Vec::with_capacity(seg_len / 4);
-                for ri in 0..ts.seg_len {
-                    if code_ok(ri) {
-                        next.push(ri as u32);
-                    }
+                for ex in exprs {
+                    fallback_lfs.push(LocalFilter::Expr(ex.clone()));
                 }
-                if next.is_empty() {
-                    return Ok((None, Vec::new()));
-                }
-                Some(next)
             }
-        };
+            Some(None) => return Ok((None, Vec::new())),
+            Some(Some(next_sel)) => {
+                cur_sel = Some(next_sel);
+            }
+        }
     }
     let out_sel = cur_sel.unwrap_or_else(|| (0..seg_len as u32).collect());
     Ok((Some(out_sel), fallback_lfs))
@@ -4203,13 +4186,22 @@ fn exec_core_query_seeded(
     }
 
     // 8a. Propagate selective dimension key sets BEFORE decorrelating subqueries (`Q02`, `Q21`!)
+    let mut prop_scanned: HashSet<(usize, String, usize)> = HashSet::new();
+    let mut prop_pushed_edges: HashSet<(usize, String, usize, String)> = HashSet::new();
     if !deferred_subq_conjs.is_empty() {
-        propagate_initial_key_sets(&rels, &equi_edges, &mut local_filters)?;
+        propagate_initial_key_sets(
+            &rels,
+            &equi_edges,
+            &mut local_filters,
+            &mut prop_scanned,
+            &mut prop_pushed_edges,
+        )?;
     }
 
     // 8b. Decorrelate `IN`, `EXISTS` / `NOT EXISTS` (fusing same-relation `NeqExists` pairs like `Q21` into a single pass!),
     // correlated scalar `< / > / =`, and uncorrelated scalar subqueries!
     let mut consumed_subq = vec![false; deferred_subq_conjs.len()];
+    let only_two_subq = deferred_subq_conjs.len() == 2;
     if deferred_subq_conjs.len() >= 2 {
         for i in 0..deferred_subq_conjs.len() {
             if consumed_subq[i] {
@@ -4222,7 +4214,11 @@ fn exec_core_query_seeded(
                 if try_decorrelate_fused_neq_exists_pair(
                     &deferred_subq_conjs[i],
                     &deferred_subq_conjs[j],
-                    &rels,
+                    &query,
+                    resolved_having.as_ref(),
+                    &residual_conjs,
+                    only_two_subq,
+                    &mut rels,
                     &equi_edges,
                     &mut local_filters,
                     amorphic,
@@ -4253,7 +4249,13 @@ fn exec_core_query_seeded(
     }
 
     // 9. Propagate newly produced `KeyIn` / selective dimension key sets across equivalence classes!
-    propagate_initial_key_sets(&rels, &equi_edges, &mut local_filters)?;
+    propagate_initial_key_sets(
+        &rels,
+        &equi_edges,
+        &mut local_filters,
+        &mut prop_scanned,
+        &mut prop_pushed_edges,
+    )?;
 
     // 9b. Worst-Case Optimal / Free Join (`CSR-Leapfrog WCOJ`, Ngo et al. PODS 2012 / Veldhuizen ICDT 2014 /
     //     Wang et al. SIGMOD 2023): intercept closed 3-relation cyclic integer equi-joins (`a ⋈ b ⋈ c ⋈ a`)
@@ -4267,6 +4269,20 @@ fn exec_core_query_seeded(
         &residual_conjs,
     ) {
         return Some(wcoj_res);
+    }
+
+    // 9c. Generalized SIGMOD 2023 Free Join (`COLT` Column-Oriented Lazy Tries, Wang et al. SIGMOD 2023):
+    //     intercept 4-cycles, diamonds (`K4 - e`), 4-cliques (`K4`), and hybrid cyclic+acyclic integer
+    //     pattern joins with `O(|R|)` lazy prefix expansion and exact SQL bag multiplicities!
+    if let Some(fj_res) = try_execute_general_cyclic_free_join(
+        &query,
+        resolved_having.as_ref(),
+        &rels,
+        &equi_edges,
+        &local_filters,
+        &residual_conjs,
+    ) {
+        return Some(fj_res);
     }
 
     // 10. Execute single-relation or bushy star-join query!
@@ -4634,6 +4650,259 @@ fn try_execute_cyclic_csr_wcoj(
     Some((out_names, rows))
 }
 
+/// Generalized SIGMOD 2023 Free Join (`COLT` Lazy Tries) for >=3-relation cyclic & hybrid
+/// cyclic+acyclic integer equi-join graph/pattern queries (`C4`, `K4`, diamond, triangle+tail).
+fn try_execute_general_cyclic_free_join(
+    query: &SqlQuery,
+    resolved_having: Option<&Expression>,
+    rels: &[RelEntry],
+    equi_edges: &[((usize, String), (usize, String))],
+    local_filters: &[Vec<LocalFilter>],
+    residual_conjs: &[Expression],
+) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+    if rels.len() < 3
+        || equi_edges.len() < rels.len()
+        || !residual_conjs.is_empty()
+        || resolved_having.is_some()
+        || !query.group_by.is_empty()
+    {
+        return None;
+    }
+
+    // Build connected equivalence classes over `(ri, resolved_col_name)`
+    let mut node_list: Vec<(usize, String)> = Vec::new();
+    let mut resolved_edges: Vec<((usize, String), (usize, String))> =
+        Vec::with_capacity(equi_edges.len());
+    for ((ra, ca), (rb, cb)) in equi_edges {
+        let rca = rels[*ra].rel.resolve_col_name(ca)?;
+        let rcb = rels[*rb].rel.resolve_col_name(cb)?;
+        if !rels[*ra].rel.col_is_int(&rca) || !rels[*rb].rel.col_is_int(&rcb) {
+            return None;
+        }
+        let na = (*ra, rca);
+        let nb = (*rb, rcb);
+        if !node_list.contains(&na) {
+            node_list.push(na.clone());
+        }
+        if !node_list.contains(&nb) {
+            node_list.push(nb.clone());
+        }
+        resolved_edges.push((na, nb));
+    }
+
+    let mut parent: Vec<usize> = (0..node_list.len()).collect();
+    fn uf_find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for (na, nb) in &resolved_edges {
+        let ia = node_list.iter().position(|n| n == na)?;
+        let ib = node_list.iter().position(|n| n == nb)?;
+        let ra = uf_find(&mut parent, ia);
+        let rb = uf_find(&mut parent, ib);
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut root_to_var: HashMap<usize, String> = HashMap::new();
+    let mut node_to_var: HashMap<(usize, String), String> = HashMap::new();
+    for i in 0..node_list.len() {
+        let r = uf_find(&mut parent, i);
+        let next_idx = root_to_var.len();
+        let vname = root_to_var
+            .entry(r)
+            .or_insert_with(|| format!("v{next_idx}"))
+            .clone();
+        node_to_var.insert(node_list[i].clone(), vname);
+    }
+
+    // Collect participating columns per relation `ri`
+    let mut rel_cols_vars: Vec<Vec<(String, String)>> = vec![Vec::new(); rels.len()];
+    for ((ri, col), vname) in &node_to_var {
+        rel_cols_vars[*ri].push((col.clone(), vname.clone()));
+    }
+    if rel_cols_vars.iter().any(Vec::is_empty) {
+        return None;
+    }
+    for slot in &mut rel_cols_vars {
+        slot.sort();
+    }
+
+    let is_count_star = query.columns.len() == 1
+        && matches!(
+            &query.columns[0].expr,
+            Expression::Function { name, args }
+                if name.eq_ignore_ascii_case("COUNT")
+                    && (args.is_empty() || matches!(args.first(), Some(Expression::Wildcard)))
+        );
+
+    let mut out_names = Vec::with_capacity(query.columns.len());
+    let mut proj_vars: Vec<String> = Vec::new();
+    if is_count_star {
+        out_names.push(
+            query.columns[0]
+                .alias
+                .clone()
+                .unwrap_or_else(|| "COUNT".to_string()),
+        );
+    } else {
+        for sc in &query.columns {
+            let (ri, col) = resolve_rel_col(rels, &sc.expr)?;
+            let rcol = rels[ri].rel.resolve_col_name(&col)?;
+            let vname = node_to_var.get(&(ri, rcol))?.clone();
+            let dname = match &sc.expr {
+                Expression::Column(c) => c.clone(),
+                Expression::QualifiedColumn { column, .. } => column.clone(),
+                _ => vname.clone(),
+            };
+            out_names.push(sc.alias.clone().unwrap_or(dname));
+            proj_vars.push(vname);
+        }
+    }
+
+    let mut order_specs: Vec<(usize, bool)> = Vec::with_capacity(query.order_by.len());
+    for ob in &query.order_by {
+        if is_count_star {
+            return None;
+        }
+        let col_idx = match &ob.expr {
+            Expression::Literal(AstValue::Int(ord))
+                if *ord >= 1 && (*ord as usize) <= proj_vars.len() =>
+            {
+                (*ord as usize) - 1
+            }
+            Expression::Column(c) if out_names.iter().any(|n| n.eq_ignore_ascii_case(c)) => {
+                out_names.iter().position(|n| n.eq_ignore_ascii_case(c))?
+            }
+            other => {
+                let (ri, col) = resolve_rel_col(rels, other)?;
+                let rcol = rels[ri].rel.resolve_col_name(&col)?;
+                let v = node_to_var.get(&(ri, rcol))?;
+                proj_vars.iter().position(|pv| pv == v)?
+            }
+        };
+        order_specs.push((col_idx, ob.descending));
+    }
+
+    let mut fj_atoms = Vec::with_capacity(rels.len());
+    for (ri, r) in rels.iter().enumerate() {
+        let rel_key = format!("rel_{ri}");
+        let vars: Vec<String> = rel_cols_vars[ri].iter().map(|(_, v)| v.clone()).collect();
+        fj_atoms.push(joule_db_query::free_join::FreeJoinAtom {
+            relation: rel_key,
+            alias: r.alias.clone(),
+            vars,
+        });
+    }
+    if !joule_db_query::free_join::is_hypergraph_cyclic(&fj_atoms) {
+        return None;
+    }
+
+    // Materialize filtered integer columns per relation in parallel across segments!
+    let mut fj_rels = Vec::with_capacity(rels.len());
+    for (ri, r) in rels.iter().enumerate() {
+        let col_names: Vec<String> = rel_cols_vars[ri].iter().map(|(c, _)| c.clone()).collect();
+        let col_refs: Vec<&str> = col_names.iter().map(String::as_str).collect();
+        let arity = col_names.len();
+        let seg_vecs: Option<Vec<Vec<Vec<i64>>>> = (0..r.rel.num_segments())
+            .into_par_iter()
+            .map(|si| {
+                let Some((seg, sel)) = r
+                    .rel
+                    .load_filtered_segment(si, &col_refs, &local_filters[ri])?
+                else {
+                    return Some(vec![Vec::new(); arity]);
+                };
+                if sel.is_empty() {
+                    return Some(vec![Vec::new(); arity]);
+                }
+                let tc = seg.tc();
+                let mut src_cols = Vec::with_capacity(arity);
+                for cn in &col_names {
+                    let Col::Int(ref ints, ref nls) = *tc.cols.get(cn)? else {
+                        return None;
+                    };
+                    src_cols.push((ints, nls.as_slice()));
+                }
+                let mut cols_out = vec![Vec::with_capacity(sel.len()); arity];
+                'r_loop: for &row_u32 in &sel {
+                    let row = row_u32 as usize;
+                    for &(_, nls) in &src_cols {
+                        if nl(nls, row) {
+                            continue 'r_loop;
+                        }
+                    }
+                    for (ci, &(ints, _)) in src_cols.iter().enumerate() {
+                        cols_out[ci].push(ints.at(row));
+                    }
+                }
+                Some(cols_out)
+            })
+            .collect();
+        let parts = seg_vecs?;
+        let total_r: usize = parts.iter().map(|p| p[0].len()).sum();
+        let mut merged_cols = vec![Vec::with_capacity(total_r); arity];
+        for p in parts {
+            for (ci, sub) in p.into_iter().enumerate() {
+                merged_cols[ci].extend(sub);
+            }
+        }
+        fj_rels.push(joule_db_query::free_join::FreeJoinRelation {
+            name: format!("rel_{ri}"),
+            cols: merged_cols,
+        });
+    }
+
+    let off = query.offset.unwrap_or(0);
+    let take = query.limit.map(|l| off.saturating_add(l));
+    let max_rows_req = if is_count_star {
+        Some(0)
+    } else if order_specs.is_empty() {
+        Some(take.unwrap_or(1_000_000))
+    } else {
+        Some(2_000_000)
+    };
+
+    let out_vars_slice = if is_count_star {
+        None
+    } else {
+        Some(proj_vars.as_slice())
+    };
+    let receipt =
+        joule_db_query::free_join::execute_free_join(&fj_atoms, &fj_rels, out_vars_slice, max_rows_req)
+            .ok()?;
+
+    if is_count_star {
+        let all_rows = vec![vec![serde_json::json!(receipt.total_bag_multiplicity as i64)]];
+        let end = take.unwrap_or(usize::MAX).min(all_rows.len());
+        return Some((out_names, all_rows[off.min(end)..end].to_vec()));
+    }
+
+    let mut mat_rows = receipt.rows;
+    if !order_specs.is_empty() {
+        mat_rows.sort_unstable_by(|a, b| {
+            for &(ci, desc) in &order_specs {
+                let ord = a[ci].cmp(&b[ci]);
+                let ord = if desc { ord.reverse() } else { ord };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+    let end = take.unwrap_or(usize::MAX).min(mat_rows.len());
+    let json_rows: Vec<Vec<serde_json::Value>> = mat_rows[off.min(end)..end]
+        .iter()
+        .map(|r| r.iter().map(|&v| serde_json::json!(v)).collect())
+        .collect();
+    Some((out_names, json_rows))
+}
+
 /// Zero-JSON parallel atomic `LEFT OUTER JOIN` grouped count directly producing `TableColumns`
 /// (`Q13`: `SELECT c_custkey, COUNT(o_orderkey) FROM customer LEFT OUTER JOIN orders ... GROUP BY c_custkey`).
 /// Eliminates `34` `FxHashMap` builds and `1,500,000` `Vec<serde_json::Value>` intermediate heap allocations!
@@ -4738,38 +5007,8 @@ fn exec_left_outer_grouped_to_tc(
         return None;
     }
 
-    // 1. Scan `left` (`customer`) segments in parallel to collect `(left_keys, min_k, max_k)`.
-    let mut l_needed = HashSet::new();
-    l_needed.insert(left_key.clone());
-    for lf in &left_filters {
-        lf.collect_cols(&rels[0].rel, &mut l_needed);
-    }
-    let l_col_vec: Vec<String> = l_needed.into_iter().collect();
-    let l_col_refs: Vec<&str> = l_col_vec.iter().map(String::as_str).collect();
-    let n_lsegs = rels[0].rel.num_segments();
-    let l_parts: Option<Vec<(Vec<i64>, i64, i64)>> = (0..n_lsegs)
-        .into_par_iter()
-        .map(|si| {
-            let seg = rels[0].rel.load_segment(si, &l_col_refs)?;
-            let tc = seg.tc();
-            let sel = filter_segment_rows(tc, &left_filters)?;
-            let lk_col = tc.cols.get(&left_key)?;
-            let mut keys = Vec::with_capacity(sel.len());
-            let mut lo = i64::MAX;
-            let mut hi = i64::MIN;
-            for &r_u32 in &sel {
-                if let BVal::Int(k) = read_col_bval(lk_col, r_u32 as usize) {
-                    lo = lo.min(k);
-                    hi = hi.max(k);
-                    keys.push(k);
-                }
-            }
-            Some((keys, lo, hi))
-        })
-        .collect();
-    let l_parts = l_parts?;
-    let total_left: usize = l_parts.iter().map(|(v, _, _)| v.len()).sum();
-
+    // 1. Fast metadata shortcut when `left` (`customer`) has no filters and `left_key` is a dense
+    // contiguous `1..N` unique non-null integer PK (`0` `customer` segment `pread`s!)
     let mut out_col_names = vec![
         query.columns[0]
             .alias
@@ -4786,61 +5025,116 @@ fn exec_left_outer_grouped_to_tc(
         out_col_names = rc.to_vec();
     }
 
-    if total_left == 0 {
-        let mut tc = TableColumns::empty_with_len(0, out_col_names.clone());
-        tc.insert_decoded_columns(
-            0,
-            vec![
-                (
-                    out_col_names[0].clone(),
-                    Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
-                ),
-                (
-                    out_col_names[1].clone(),
-                    Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
-                ),
-            ],
-        );
-        return Some(tc);
-    }
-
-    let min_k = l_parts.iter().map(|(_, lo, _)| *lo).min().unwrap_or(0);
-    let max_k = l_parts.iter().map(|(_, _, hi)| *hi).max().unwrap_or(-1);
-    let span = (max_k as i128) - (min_k as i128);
-    if !(0..=32_000_000).contains(&span) || (span as usize) > total_left.saturating_mul(8).max(4096)
+    let dense_contiguous_bounds: Option<(i64, i64, usize)> = if left_filters.is_empty()
+        && rels[0].rel.total_rows() > 0
+        && let Some((lo, hi)) = rels[0].rel.col_nonnull_int_bounds(&left_key)
+        && hi >= lo
+        && ((hi as i128 - lo as i128 + 1) as usize) == rels[0].rel.total_rows()
+        && rels[0].rel.col_is_unique_nonnull_int(&left_key)
     {
-        return None;
-    }
-    let span_len = (span as usize) + 1;
+        Some((lo, hi, rels[0].rel.total_rows()))
+    } else {
+        None
+    };
 
-    // Verify uniqueness & build flat `left_keys` vector (`1.5M` ints = 12 MB)
-    let mut left_multiplicity = vec![0u16; span_len];
-    let mut unique_keys = Vec::with_capacity(total_left);
-    for (part_keys, _, _) in l_parts {
-        for k in part_keys {
-            let idx = (k - min_k) as usize;
-            if left_multiplicity[idx] == 0 {
-                unique_keys.push(k);
+    let (min_k, max_k, span_len, left_multiplicity, unique_keys) =
+        if let Some((lo, hi, tot)) = dense_contiguous_bounds {
+            (lo, hi, tot, Vec::<u16>::new(), Vec::<i64>::new())
+        } else {
+            // Scan `left` (`customer`) segments in parallel to collect `(left_keys, min_k, max_k)`.
+            let mut l_needed = HashSet::new();
+            l_needed.insert(left_key.clone());
+            for lf in &left_filters {
+                lf.collect_cols(&rels[0].rel, &mut l_needed);
             }
-            left_multiplicity[idx] = left_multiplicity[idx].saturating_add(1);
-            if left_multiplicity[idx] == u16::MAX {
+            let l_col_vec: Vec<String> = l_needed.into_iter().collect();
+            let l_col_refs: Vec<&str> = l_col_vec.iter().map(String::as_str).collect();
+            let n_lsegs = rels[0].rel.num_segments();
+            let l_parts: Option<Vec<(Vec<i64>, i64, i64)>> = (0..n_lsegs)
+                .into_par_iter()
+                .map(|si| {
+                    let seg = rels[0].rel.load_segment(si, &l_col_refs)?;
+                    let tc = seg.tc();
+                    let sel = filter_segment_rows(tc, &left_filters)?;
+                    let lk_col = tc.cols.get(&left_key)?;
+                    let mut keys = Vec::with_capacity(sel.len());
+                    let mut lo = i64::MAX;
+                    let mut hi = i64::MIN;
+                    for &r_u32 in &sel {
+                        if let BVal::Int(k) = read_col_bval(lk_col, r_u32 as usize) {
+                            lo = lo.min(k);
+                            hi = hi.max(k);
+                            keys.push(k);
+                        }
+                    }
+                    Some((keys, lo, hi))
+                })
+                .collect();
+            let l_parts = l_parts?;
+            let total_left: usize = l_parts.iter().map(|(v, _, _)| v.len()).sum();
+
+            if total_left == 0 {
+                let mut tc = TableColumns::empty_with_len(0, out_col_names.clone());
+                tc.insert_decoded_columns(
+                    0,
+                    vec![
+                        (
+                            out_col_names[0].clone(),
+                            Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
+                        ),
+                        (
+                            out_col_names[1].clone(),
+                            Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
+                        ),
+                    ],
+                );
+                return Some(tc);
+            }
+
+            let min_k = l_parts.iter().map(|(_, lo, _)| *lo).min().unwrap_or(0);
+            let max_k = l_parts.iter().map(|(_, _, hi)| *hi).max().unwrap_or(-1);
+            let span = (max_k as i128) - (min_k as i128);
+            if !(0..=32_000_000).contains(&span)
+                || (span as usize) > total_left.saturating_mul(8).max(4096)
+            {
                 return None;
             }
-        }
-    }
+            let span_len = (span as usize) + 1;
+
+            let mut mult = vec![0u16; span_len];
+            let mut ukeys = Vec::with_capacity(total_left);
+            for (part_keys, _, _) in l_parts {
+                for k in part_keys {
+                    let idx = (k - min_k) as usize;
+                    if mult[idx] == 0 {
+                        ukeys.push(k);
+                    }
+                    mult[idx] = mult[idx].saturating_add(1);
+                    if mult[idx] == u16::MAX {
+                        return None;
+                    }
+                }
+            }
+            (min_k, max_k, span_len, mult, ukeys)
+        };
 
     // 2. Stream `right` (`orders` `15M` rows) in parallel with lock-free `AtomicU32` increments!
+    // Skip `pread`ing `cnt_col` (`o_orderkey`) completely when `null_count == 0` across all segments!
+    let cnt_guaranteed_nonnull =
+        cnt_col.eq_ignore_ascii_case(&right_key) || rels[1].rel.col_has_no_nulls(&cnt_col);
     let mut r_needed = HashSet::new();
     r_needed.insert(right_key.clone());
-    r_needed.insert(cnt_col.clone());
+    if !cnt_guaranteed_nonnull {
+        r_needed.insert(cnt_col.clone());
+    }
     for rf in &right_filters {
         rf.collect_cols(&rels[1].rel, &mut r_needed);
     }
     let r_col_vec: Vec<String> = r_needed.into_iter().collect();
     let r_col_refs: Vec<&str> = r_col_vec.iter().map(String::as_str).collect();
-    let same_cnt_col = cnt_col.eq_ignore_ascii_case(&right_key);
 
     let atomic_counts: Vec<std::sync::atomic::AtomicU32> = (0..span_len)
+        .into_par_iter()
         .map(|_| std::sync::atomic::AtomicU32::new(0))
         .collect();
 
@@ -4861,20 +5155,39 @@ fn exec_left_outer_grouped_to_tc(
             let Some(rk_col) = tc.cols.get(&right_key) else {
                 return false;
             };
-            let rc_col = if same_cnt_col {
-                rk_col
-            } else {
-                let Some(c) = tc.cols.get(&cnt_col) else {
-                    return false;
-                };
-                c
+            if cnt_guaranteed_nonnull {
+                if let Col::Int(ints, nls) = rk_col
+                    && nls.is_empty()
+                {
+                    for &row_u32 in &sel {
+                        let k = ints.at(row_u32 as usize);
+                        if k >= min_k && k <= max_k {
+                            atomic_counts[(k - min_k) as usize]
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                    }
+                    return true;
+                }
+                for &row_u32 in &sel {
+                    if let BVal::Int(k) = read_col_bval(rk_col, row_u32 as usize)
+                        && k >= min_k
+                        && k <= max_k
+                    {
+                        atomic_counts[(k - min_k) as usize]
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+                return true;
+            }
+            let Some(rc_col) = tc.cols.get(&cnt_col) else {
+                return false;
             };
             for &row_u32 in &sel {
                 let row = row_u32 as usize;
                 if let BVal::Int(k) = read_col_bval(rk_col, row)
                     && k >= min_k
                     && k <= max_k
-                    && (same_cnt_col || !matches!(read_col_bval(rc_col, row), BVal::Null))
+                    && !matches!(read_col_bval(rc_col, row), BVal::Null)
                 {
                     atomic_counts[(k - min_k) as usize]
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4885,6 +5198,39 @@ fn exec_left_outer_grouped_to_tc(
         .collect();
     if ok_scan.iter().any(|&ok| !ok) {
         return None;
+    }
+
+    if dense_contiguous_bounds.is_some() {
+        let n_groups = span_len;
+        let keys_col = if min_k >= i32::MIN as i64 && max_k <= i32::MAX as i64 {
+            let kv: Vec<i32> = (0..n_groups)
+                .into_par_iter()
+                .map(|i| (min_k + i as i64) as i32)
+                .collect();
+            Col::Int(crate::columnar_exec::Ints::I32(kv), Vec::new())
+        } else {
+            let kv: Vec<i64> = (0..n_groups)
+                .into_par_iter()
+                .map(|i| min_k + i as i64)
+                .collect();
+            Col::Int(crate::columnar_exec::Ints::I64(kv), Vec::new())
+        };
+        let counts_i32: Vec<i32> = atomic_counts
+            .into_par_iter()
+            .map(|a| a.into_inner() as i32)
+            .collect();
+        let mut tc = TableColumns::empty_with_len(n_groups, out_col_names.clone());
+        tc.insert_decoded_columns(
+            n_groups,
+            vec![
+                (out_col_names[0].clone(), keys_col),
+                (
+                    out_col_names[1].clone(),
+                    Col::Int(crate::columnar_exec::Ints::I32(counts_i32), Vec::new()),
+                ),
+            ],
+        );
+        return Some(tc);
     }
 
     let n_groups = unique_keys.len();
@@ -5372,13 +5718,92 @@ fn scan_distinct_int_keys_multi(
     Some(merged.into_iter().map(IntKeySet::from_vec).collect())
 }
 
+/// Collect resolved column names on `target_ri` referenced by `expr` (`false` if wildcard/subquery).
+fn collect_rel_cols_in_expr(
+    expr: &Expression,
+    target_ri: usize,
+    rels: &[RelEntry],
+    select_aliases: &[Option<String>],
+    inside_fn: bool,
+    out: &mut HashSet<String>,
+) -> bool {
+    match expr {
+        Expression::Literal(_) => true,
+        Expression::Wildcard if inside_fn => true,
+        Expression::Column(c)
+            if select_aliases
+                .iter()
+                .flatten()
+                .any(|al| al.eq_ignore_ascii_case(c)) =>
+        {
+            true
+        }
+        Expression::Column(_) | Expression::QualifiedColumn { .. } => {
+            if let Some((ri, real_c)) = resolve_rel_col(rels, expr) {
+                if ri == target_ri {
+                    out.insert(real_c);
+                }
+                true
+            } else {
+                false
+            }
+        }
+        Expression::Binary { left, right, .. } => {
+            collect_rel_cols_in_expr(left, target_ri, rels, select_aliases, inside_fn, out)
+                && collect_rel_cols_in_expr(right, target_ri, rels, select_aliases, inside_fn, out)
+        }
+        Expression::Unary { expr: x, .. }
+        | Expression::IsNull { expr: x, .. }
+        | Expression::Like { expr: x, .. }
+        | Expression::Cast { expr: x, .. } => {
+            collect_rel_cols_in_expr(x, target_ri, rels, select_aliases, inside_fn, out)
+        }
+        Expression::Function { args, .. } => args
+            .iter()
+            .all(|a| collect_rel_cols_in_expr(a, target_ri, rels, select_aliases, true, out)),
+        Expression::Case {
+            operand,
+            when_clauses,
+            else_clause,
+        } => {
+            operand.as_deref().is_none_or(|o| {
+                collect_rel_cols_in_expr(o, target_ri, rels, select_aliases, inside_fn, out)
+            }) && when_clauses.iter().all(|(w, t)| {
+                collect_rel_cols_in_expr(w, target_ri, rels, select_aliases, inside_fn, out)
+                    && collect_rel_cols_in_expr(t, target_ri, rels, select_aliases, inside_fn, out)
+            }) && else_clause.as_deref().is_none_or(|el| {
+                collect_rel_cols_in_expr(el, target_ri, rels, select_aliases, inside_fn, out)
+            })
+        }
+        Expression::In { expr: x, list, .. } => {
+            collect_rel_cols_in_expr(x, target_ri, rels, select_aliases, inside_fn, out)
+                && list.iter().all(|i| {
+                    collect_rel_cols_in_expr(i, target_ri, rels, select_aliases, inside_fn, out)
+                })
+        }
+        Expression::Between {
+            expr: x, low, high, ..
+        } => {
+            collect_rel_cols_in_expr(x, target_ri, rels, select_aliases, inside_fn, out)
+                && collect_rel_cols_in_expr(low, target_ri, rels, select_aliases, inside_fn, out)
+                && collect_rel_cols_in_expr(high, target_ri, rels, select_aliases, inside_fn, out)
+        }
+        _ => false,
+    }
+}
+
 /// Fuse two correlated `EXISTS` / `NOT EXISTS` subqueries over the same inner table and same
 /// `(eq_col, ne_col)` correlation pair (`Q21`: `EXISTS l2` + `NOT EXISTS l3` over 60M-row `lineitem`!)
 /// into a single outer domain precomputation + single parallel `.jcol` scan!
+#[allow(clippy::too_many_arguments)]
 fn try_decorrelate_fused_neq_exists_pair(
     conj_a: &Expression,
     conj_b: &Expression,
-    outer_rels: &[RelEntry],
+    outer_query: &SqlQuery,
+    resolved_having: Option<&Expression>,
+    residual_conjs: &[Expression],
+    only_two_subq: bool,
+    outer_rels: &mut [RelEntry],
     equi_edges: &[((usize, String), (usize, String))],
     local_filters: &mut [Vec<LocalFilter>],
     amorphic: &AmorphicTableStorage,
@@ -5501,8 +5926,7 @@ fn try_decorrelate_fused_neq_exists_pair(
     // table correlated on a boundary-stitched disjoint integer key (`lineitem.l_orderkey`) and
     // `outer_rels[pa.out_ri]` already carries selective local filters (`l_suppkey IN {4,000}` +
     // `l_receiptdate > l_commitdate`), fuse outer candidate discovery + both `NeqSummary` builds
-    // into ONE single `.jcol` pass using L2-cache flat arrays (`0` `try_compute_outer_domain_set`
-    // 60M-row pre-scan and `0` per-row `FxHashMap` probes)!
+    // + outer `PreFilteredSegs` compaction into ONE single `.jcol` pass using L2-cache flat arrays!
     const NEQ_SHARDS: usize = 64;
     if outer_rels[pa.out_ri]
         .table
@@ -5514,9 +5938,93 @@ fn try_decorrelate_fused_neq_exists_pair(
             b.is_none_or(|(lo, hi, _, _)| hi >= lo && (hi as i128 - lo as i128) <= 4_194_304)
         })
     {
+        let keep_out_cols_opt: Option<Vec<String>> = if only_two_subq
+            && outer_rels.len() >= 2
+            && matches!(outer_rels[pa.out_ri].rel, ColRel::Disk(_))
+        {
+            let select_aliases: Vec<Option<String>> =
+                outer_query.columns.iter().map(|c| c.alias.clone()).collect();
+            let mut out_set = HashSet::new();
+            out_set.insert(rk.clone());
+            out_set.insert(rn.clone());
+            for ((ra, ca), (rb, cb)) in equi_edges {
+                if *ra == pa.out_ri
+                    && let Some(rc) = outer_rels[pa.out_ri].rel.resolve_col_name(ca)
+                {
+                    out_set.insert(rc);
+                }
+                if *rb == pa.out_ri
+                    && let Some(rc) = outer_rels[pa.out_ri].rel.resolve_col_name(cb)
+                {
+                    out_set.insert(rc);
+                }
+            }
+            let ok = outer_query.columns.iter().all(|sc| {
+                collect_rel_cols_in_expr(
+                    &sc.expr,
+                    pa.out_ri,
+                    outer_rels,
+                    &select_aliases,
+                    false,
+                    &mut out_set,
+                )
+            }) && outer_query.group_by.iter().all(|ge| {
+                collect_rel_cols_in_expr(
+                    ge,
+                    pa.out_ri,
+                    outer_rels,
+                    &select_aliases,
+                    false,
+                    &mut out_set,
+                )
+            }) && resolved_having.is_none_or(|he| {
+                collect_rel_cols_in_expr(
+                    he,
+                    pa.out_ri,
+                    outer_rels,
+                    &select_aliases,
+                    false,
+                    &mut out_set,
+                )
+            }) && outer_query.order_by.iter().all(|ob| {
+                matches!(&ob.expr, Expression::Literal(AstValue::Int(_)))
+                    || collect_rel_cols_in_expr(
+                        &ob.expr,
+                        pa.out_ri,
+                        outer_rels,
+                        &select_aliases,
+                        false,
+                        &mut out_set,
+                    )
+            }) && residual_conjs.iter().all(|rc| {
+                collect_rel_cols_in_expr(
+                    rc,
+                    pa.out_ri,
+                    outer_rels,
+                    &select_aliases,
+                    false,
+                    &mut out_set,
+                )
+            });
+            if ok {
+                let mut v: Vec<String> = out_set.into_iter().collect();
+                v.sort();
+                Some(v)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut needed = HashSet::new();
         needed.insert(rk.clone());
         needed.insert(rn.clone());
+        if let Some(ref kcols) = keep_out_cols_opt {
+            for kc in kcols {
+                needed.insert(kc.clone());
+            }
+        }
         for f in &local_filters[pa.out_ri] {
             f.collect_cols(inner_rel, &mut needed);
         }
@@ -5531,18 +6039,23 @@ fn try_decorrelate_fused_neq_exists_pair(
         let empty_base: [LocalFilter; 0] = [];
         let outer_lfs = &local_filters[pa.out_ri];
 
-        type WorkerPair = (Vec<FxMap<i64, NeqSummary>>, Vec<FxMap<i64, NeqSummary>>);
+        type WorkerTriple = (
+            Vec<FxMap<i64, NeqSummary>>,
+            Vec<FxMap<i64, NeqSummary>>,
+            Vec<TableColumns>,
+        );
         let any_err = std::sync::atomic::AtomicBool::new(false);
-        let mut worker_pairs: Vec<WorkerPair> = (0..inner_rel.num_segments())
+        let mut worker_triples: Vec<WorkerTriple> = (0..inner_rel.num_segments())
             .into_par_iter()
             .fold(
                 || {
                     (
                         (0..NEQ_SHARDS).map(|_| FxMap::default()).collect(),
                         (0..NEQ_SHARDS).map(|_| FxMap::default()).collect(),
+                        Vec::new(),
                     )
                 },
-                |mut pair: WorkerPair, si| {
+                |mut pair: WorkerTriple, si| {
                     if any_err.load(std::sync::atomic::Ordering::Relaxed) {
                         return pair;
                     }
@@ -5566,6 +6079,16 @@ fn try_decorrelate_fused_neq_exists_pair(
                         any_err.store(true, std::sync::atomic::Ordering::Relaxed);
                         return pair;
                     };
+                    if !sel_out.is_empty()
+                        && let Some(ref kcols) = keep_out_cols_opt
+                    {
+                        if let Some(comp_tc) = compact_table_columns_selected(tc, &sel_out, kcols) {
+                            pair.2.push(comp_tc);
+                        } else {
+                            any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return pair;
+                        }
+                    }
                     let has_left_boundary = inner_lo > lo;
                     let has_right_boundary = inner_hi < hi;
                     if sel_out.is_empty() && !has_left_boundary && !has_right_boundary {
@@ -5757,32 +6280,119 @@ fn try_decorrelate_fused_neq_exists_pair(
                         .collect()
                 };
             let mut by_sh_a: Vec<Vec<FxMap<i64, NeqSummary>>> = (0..NEQ_SHARDS)
-                .map(|_| Vec::with_capacity(worker_pairs.len()))
+                .map(|_| Vec::with_capacity(worker_triples.len()))
                 .collect();
             let mut by_sh_b: Vec<Vec<FxMap<i64, NeqSummary>>> = (0..NEQ_SHARDS)
-                .map(|_| Vec::with_capacity(worker_pairs.len()))
+                .map(|_| Vec::with_capacity(worker_triples.len()))
                 .collect();
-            for (wa, wb) in &mut worker_pairs {
+            let mut compact_out_segs: Vec<TableColumns> = Vec::new();
+            for (wa, wb, wsegs) in &mut worker_triples {
                 for (sh, m) in wa.iter_mut().enumerate() {
                     by_sh_a[sh].push(std::mem::take(m));
                 }
                 for (sh, m) in wb.iter_mut().enumerate() {
                     by_sh_b[sh].push(std::mem::take(m));
                 }
+                compact_out_segs.append(wsegs);
             }
-            drop(worker_pairs);
-            let merged_a = merge_shard_vec(by_sh_a);
-            let merged_b = merge_shard_vec(by_sh_b);
+            drop(worker_triples);
+            let merged_a = Arc::new(merge_shard_vec(by_sh_a));
+            let merged_b = Arc::new(merge_shard_vec(by_sh_b));
+
+            if let Some(keep_out_vec) = keep_out_cols_opt {
+                let neq_lfs = [
+                    LocalFilter::NeqExists {
+                        key_col: pa.out_eq_col.clone(),
+                        neq_col: pa.out_ne_col.clone(),
+                        shards: merged_a.clone(),
+                        negated: pa.is_not,
+                    },
+                    LocalFilter::NeqExists {
+                        key_col: pb.out_eq_col.clone(),
+                        neq_col: pb.out_ne_col.clone(),
+                        shards: merged_b.clone(),
+                        negated: pb.is_not,
+                    },
+                ];
+                let filtered_parts: Option<Vec<Option<(TableColumns, Vec<i64>)>>> =
+                    compact_out_segs
+                        .into_par_iter()
+                        .map(|seg_tc| {
+                            let sel2 = filter_segment_rows(&seg_tc, &neq_lfs)?;
+                            if sel2.is_empty() {
+                                return Some(None);
+                            }
+                            let final_tc =
+                                compact_table_columns_selected(&seg_tc, &sel2, &keep_out_vec)?;
+                            let mut seg_keys = Vec::with_capacity(final_tc.len);
+                            if let Some(kc) = final_tc.cols.get(&rk) {
+                                for r in 0..final_tc.len {
+                                    if let BVal::Int(k) = read_col_bval(kc, r) {
+                                        seg_keys.push(k);
+                                    }
+                                }
+                            }
+                            Some(Some((final_tc, seg_keys)))
+                        })
+                        .collect();
+                if let Some(parts) = filtered_parts {
+                    let mut final_segs = Vec::with_capacity(parts.len());
+                    let mut total_surviving = 0usize;
+                    let mut all_keys: Vec<i64> = Vec::new();
+                    for (ftc, sk) in parts.into_iter().flatten() {
+                        total_surviving += ftc.len;
+                        all_keys.extend(sk);
+                        final_segs.push(ftc);
+                    }
+                    let fk_set = IntKeySet::from_vec(all_keys);
+                    for ((ra, ca), (rb, cb)) in equi_edges {
+                        if *ra == pa.out_ri && ca.eq_ignore_ascii_case(&pa.out_eq_col) {
+                            let peer_tot = outer_rels[*rb].rel.total_rows().max(1);
+                            if fk_set.estimated_len().saturating_mul(2) <= peer_tot {
+                                local_filters[*rb].push(LocalFilter::KeyIn {
+                                    col: cb.clone(),
+                                    set: fk_set.clone(),
+                                    negated: false,
+                                });
+                            }
+                        } else if *rb == pa.out_ri && cb.eq_ignore_ascii_case(&pa.out_eq_col) {
+                            let peer_tot = outer_rels[*ra].rel.total_rows().max(1);
+                            if fk_set.estimated_len().saturating_mul(2) <= peer_tot {
+                                local_filters[*ra].push(LocalFilter::KeyIn {
+                                    col: ca.clone(),
+                                    set: fk_set.clone(),
+                                    negated: false,
+                                });
+                            }
+                        }
+                    }
+                    let mut int_cols = HashSet::new();
+                    for c in &keep_out_vec {
+                        if outer_rels[pa.out_ri].rel.col_is_int(c) {
+                            int_cols.insert(c.clone());
+                        }
+                    }
+                    outer_rels[pa.out_ri].rel = ColRel::PreFilteredSegs(Arc::new(PreFilteredRel {
+                        total_rows: total_surviving,
+                        col_order: keep_out_vec,
+                        int_cols,
+                        segs: final_segs,
+                    }));
+                    local_filters[pa.out_ri].clear();
+                    return Some(());
+                }
+            }
+
             local_filters[pa.out_ri].push(LocalFilter::NeqExists {
                 key_col: pa.out_eq_col,
                 neq_col: pa.out_ne_col,
-                shards: Arc::new(merged_a),
+                shards: merged_a,
                 negated: pa.is_not,
             });
             local_filters[pb.out_ri].push(LocalFilter::NeqExists {
                 key_col: pb.out_eq_col,
                 neq_col: pb.out_ne_col,
-                shards: Arc::new(merged_b),
+                shards: merged_b,
                 negated: pb.is_not,
             });
             return Some(());
@@ -6689,6 +7299,8 @@ fn propagate_initial_key_sets(
     rels: &[RelEntry],
     equi_edges: &[((usize, String), (usize, String))],
     local_filters: &mut [Vec<LocalFilter>],
+    scanned: &mut HashSet<(usize, String, usize)>,
+    pushed_edges: &mut HashSet<(usize, String, usize, String)>,
 ) -> Option<()> {
     // Multi-hop transitive semi-join pushdown across full equi-join equivalence classes!
     // Handles 3..5-hop cyclic/snowflake chains such as `TPC-H Q05` (`region ('ASIA') -> nation (5)
@@ -6750,8 +7362,6 @@ fn propagate_initial_key_sets(
         *slot = kcs;
     }
     let max_rel_rows = rels.iter().map(|r| r.rel.total_rows()).max().unwrap_or(0);
-    let mut scanned: HashSet<(usize, String)> = HashSet::new();
-    let mut pushed_edges: HashSet<(usize, String, usize, String)> = HashSet::new();
 
     for _round in 0..6 {
         let mut seeds: Vec<(usize, String, IntKeySet)> = Vec::new();
@@ -6775,11 +7385,12 @@ fn propagate_initial_key_sets(
                 if tot >= 500_000 && tot == max_rel_rows {
                     return false;
                 }
-                !local_filters[oi].is_empty()
+                let flen = local_filters[oi].len();
+                flen > 0
                     && tot <= limit_rows
                     && rel_key_cols[oi]
                         .iter()
-                        .any(|kc| !scanned.contains(&(oi, kc.to_ascii_lowercase())))
+                        .any(|kc| !scanned.contains(&(oi, kc.to_ascii_lowercase(), flen)))
             })
         };
         let tier_max_rows = if has_unscanned_tier(5_000_000) {
@@ -6792,24 +7403,32 @@ fn propagate_initial_key_sets(
 
         for (ri, r) in rels.iter().enumerate() {
             let r_tot = r.rel.total_rows();
-            if local_filters[ri].is_empty() || r_tot > tier_max_rows {
+            let flen = local_filters[ri].len();
+            if flen == 0 || r_tot > tier_max_rows {
                 continue;
             }
             // Never pre-scan the largest probe fact table (`lineitem` 6M on SF=1, 60M on SF=10)
-            // in `propagate_initial_key_sets` UNLESS it already carries an ultra-selective `KeyIn`
-            // (`<= 10%` cardinality, e.g. `Q21` Saudi suppliers `4K / 100K = 4%`) — selective root-filtered
-            // probes (`Q12`, `Q14`) are materialized ONCE in `exec_bushy_plan` (`PreFilteredSegs`)!
+            // in `propagate_initial_key_sets` UNLESS it carries an ultra-selective `KeyIn` relative
+            // to that key column's actual domain span (`<= 3%` of domain, NOT `r_tot`!).
             if r_tot > 20_000_000 || (rels.len() >= 2 && r_tot >= 500_000 && r_tot == max_rel_rows)
             {
                 let has_ultra_selective_key_in = local_filters[ri].iter().any(|f| {
-                    matches!(
-                        f,
-                        LocalFilter::KeyIn {
-                            set,
-                            negated: false,
-                            ..
-                        } if set.estimated_len().saturating_mul(10) <= r_tot.max(1)
-                    )
+                    if let LocalFilter::KeyIn {
+                        col,
+                        set,
+                        negated: false,
+                    } = f
+                    {
+                        let col_domain = r
+                            .rel
+                            .col_nonnull_int_bounds(col)
+                            .map(|(lo, hi)| (hi as i128 - lo as i128 + 1).max(1) as usize)
+                            .unwrap_or(r_tot.max(1))
+                            .min(r_tot.max(1));
+                        set.estimated_len().saturating_mul(32) <= col_domain.max(1)
+                    } else {
+                        false
+                    }
                 });
                 if !has_ultra_selective_key_in {
                     continue;
@@ -6818,14 +7437,21 @@ fn propagate_initial_key_sets(
 
             let mut kcs_needed: Vec<String> = Vec::new();
             for kc in &rel_key_cols[ri] {
-                let key_id = (ri, kc.to_ascii_lowercase());
-                if scanned.contains(&key_id) {
+                let key_low = kc.to_ascii_lowercase();
+                let scan_id = (ri, key_low.clone(), flen);
+                if scanned.contains(&scan_id) {
                     continue;
                 }
+                let key_id = (ri, key_low);
                 let needs_push = equiv_peers.get(&key_id).is_some_and(|peers| {
                     peers.iter().any(|(dst_ri, dst_col)| {
                         let dst_tot = rels[*dst_ri].rel.total_rows();
                         if r_tot >= 500_000 && dst_tot <= 512 {
+                            return false;
+                        }
+                        if matches!(rels[*dst_ri].rel, ColRel::PreFilteredSegs(_))
+                            && r_tot >= dst_tot
+                        {
                             return false;
                         }
                         !local_filters[*dst_ri].iter().any(|f| {
@@ -6841,7 +7467,7 @@ fn propagate_initial_key_sets(
                         })
                     })
                 });
-                scanned.insert(key_id);
+                scanned.insert(scan_id);
                 if needs_push {
                     kcs_needed.push(kc.clone());
                 }
@@ -8996,11 +9622,21 @@ fn build_snowflake_branch(
 
         let n_segs = rels[node].rel.num_segments();
 
-        // Parallel 32-way leaf branch materializer (`15M`-row `orders` in `Q09` / `2M` `part` / `1.5M` `customer`):
-        // Loads + compacts all segments in parallel, builds global `Col::Text` dictionary LUTs once per segment,
-        // and scatters column slices across all Rayon workers with `0` `Vec` reallocations!
-        if built_children.is_empty() && n_segs >= 8 {
-            let seg_cols_opt: Option<Vec<Option<(usize, Vec<Col>)>>> = (0..n_segs)
+        // Parallel 32-way leaf AND unique-child interior Snowflake materializer (`orders ⋈ customer ⋈ nation`
+        // in `Q03, Q05, Q07, Q08, Q10` and `partsupp ⋈ {part, supplier}` in `Q09, Q02, Q20`):
+        // Loads + filters + probes unique children + compacts all segments in parallel across all Rayon threads,
+        // and scatters both node columns and pre-indexed child columns with `0` `Vec` reallocations!
+        let all_children_unique_1 = built_children.iter().all(|(_, cb)| {
+            matches!(
+                cb.lookup,
+                BranchLookup::DenseUnique1 { .. }
+                    | BranchLookup::PackedU32Unique1 { .. }
+                    | BranchLookup::HashUnique1(_)
+            )
+        });
+        if n_segs >= 4 && all_children_unique_1 {
+            type SegMatEntry = (usize, Vec<Col>, Vec<Vec<u32>>);
+            let seg_cols_opt: Option<Vec<Option<SegMatEntry>>> = (0..n_segs)
                 .into_par_iter()
                 .map(|si| {
                     let Some((seg, sel)) = rels[node].rel.load_filtered_segment(
@@ -9015,29 +9651,88 @@ fn build_snowflake_branch(
                         return Some(None);
                     }
                     let tc = seg.tc();
+                    if built_children.is_empty() {
+                        let mut out_c = Vec::with_capacity(keep_node_cols.len());
+                        for kc in &keep_node_cols {
+                            let src_col = tc.cols.get(kc)?;
+                            out_c.push(compact_single_col_selected(src_col, &sel)?);
+                        }
+                        return Some(Some((sel.len(), out_c, Vec::new())));
+                    }
+
+                    let mut fk_int_cols: Vec<(&Ints, &[bool])> =
+                        Vec::with_capacity(resolved_child_fks.len());
+                    for fk in &resolved_child_fks {
+                        let Col::Int(ref ints, ref nls) = *tc.cols.get(fk)? else {
+                            return None;
+                        };
+                        fk_int_cols.push((ints, nls.as_slice()));
+                    }
+                    let mut matched_sel: Vec<u32> = Vec::with_capacity(sel.len());
+                    let mut child_rows_per_branch: Vec<Vec<u32>> = (0..built_children.len())
+                        .map(|_| Vec::with_capacity(sel.len()))
+                        .collect();
+                    let mut cur_crows = [0u32; 8];
+                    let use_stack = built_children.len() <= 8;
+                    let mut heap_crows = if use_stack {
+                        Vec::new()
+                    } else {
+                        vec![0u32; built_children.len()]
+                    };
+                    'row_loop: for &r_u32 in &sel {
+                        let r = r_u32 as usize;
+                        for (chi, ((ints, nls), (_, cb))) in
+                            fk_int_cols.iter().zip(built_children.iter()).enumerate()
+                        {
+                            if nl(nls, r) {
+                                continue 'row_loop;
+                            }
+                            let Some(crow) = cb.probe_single_1(ints.at(r)) else {
+                                continue 'row_loop;
+                            };
+                            if use_stack {
+                                cur_crows[chi] = crow;
+                            } else {
+                                heap_crows[chi] = crow;
+                            }
+                        }
+                        matched_sel.push(r_u32);
+                        for (chi, slot) in child_rows_per_branch.iter_mut().enumerate() {
+                            slot.push(if use_stack {
+                                cur_crows[chi]
+                            } else {
+                                heap_crows[chi]
+                            });
+                        }
+                    }
+                    if matched_sel.is_empty() {
+                        return Some(None);
+                    }
                     let mut out_c = Vec::with_capacity(keep_node_cols.len());
                     for kc in &keep_node_cols {
                         let src_col = tc.cols.get(kc)?;
-                        out_c.push(compact_single_col_selected(src_col, &sel)?);
+                        out_c.push(compact_single_col_selected(src_col, &matched_sel)?);
                     }
-                    Some(Some((sel.len(), out_c)))
+                    Some(Some((matched_sel.len(), out_c, child_rows_per_branch)))
                 })
                 .collect();
-            let seg_entries: Vec<(usize, Vec<Col>)> = seg_cols_opt?.into_iter().flatten().collect();
+            let seg_entries: Vec<SegMatEntry> = seg_cols_opt?.into_iter().flatten().collect();
             if !seg_entries.is_empty() {
                 let mut offsets = Vec::with_capacity(seg_entries.len());
                 let mut total_rows = 0usize;
-                for (slen, _) in &seg_entries {
+                for (slen, _, _) in &seg_entries {
                     offsets.push(total_rows);
                     total_rows += *slen;
                 }
-                let mut final_cols = Vec::with_capacity(keep_node_cols.len());
+                let child_col_count: usize =
+                    built_children.iter().map(|(_, cb)| cb.cols.len()).sum();
+                let mut final_cols = Vec::with_capacity(keep_node_cols.len() + child_col_count);
                 for (ci, kc) in keep_node_cols.iter().enumerate() {
                     let merged = match &seg_entries[0].1[ci] {
                         Col::Int(..) => {
-                            let any_null = seg_entries
-                                .iter()
-                                .any(|(_, cols)| matches!(&cols[ci], Col::Int(_, nl) if !nl.is_empty()));
+                            let any_null = seg_entries.iter().any(|(_, cols, _)| {
+                                matches!(&cols[ci], Col::Int(_, nl) if !nl.is_empty())
+                            });
                             let atomic_vals: Vec<std::sync::atomic::AtomicI64> = (0..total_rows)
                                 .into_par_iter()
                                 .map(|_| std::sync::atomic::AtomicI64::new(0))
@@ -9051,7 +9746,7 @@ fn build_snowflake_branch(
                                 Vec::new()
                             };
                             seg_entries.par_iter().zip(offsets.par_iter()).for_each(
-                                |((slen, cols), &off)| {
+                                |((slen, cols, _), &off)| {
                                     if let Col::Int(ints, nls) = &cols[ci] {
                                         for r in 0..*slen {
                                             atomic_vals[off + r].store(
@@ -9079,7 +9774,7 @@ fn build_snowflake_branch(
                             Col::Int(Ints::I64(vals), nulls)
                         }
                         Col::Float(..) => {
-                            let any_null = seg_entries.iter().any(|(_, cols)| {
+                            let any_null = seg_entries.iter().any(|(_, cols, _)| {
                                 matches!(&cols[ci], Col::Float(_, nl) if !nl.is_empty())
                             });
                             let atomic_bits: Vec<std::sync::atomic::AtomicU64> = (0..total_rows)
@@ -9095,7 +9790,7 @@ fn build_snowflake_branch(
                                 Vec::new()
                             };
                             seg_entries.par_iter().zip(offsets.par_iter()).for_each(
-                                |((slen, cols), &off)| {
+                                |((slen, cols, _), &off)| {
                                     if let Col::Float(fvals, nls) = &cols[ci] {
                                         for r in 0..*slen {
                                             atomic_bits[off + r].store(
@@ -9126,7 +9821,7 @@ fn build_snowflake_branch(
                             let mut global_dict: Vec<Arc<str>> = Vec::new();
                             let mut global_map: FxMap<Arc<str>, u32> = FxMap::default();
                             let mut seg_luts: Vec<Vec<u32>> = Vec::with_capacity(seg_entries.len());
-                            for (_, cols) in &seg_entries {
+                            for (_, cols, _) in &seg_entries {
                                 let Col::Text(_, sdict) = &cols[ci] else {
                                     return None;
                                 };
@@ -9151,7 +9846,7 @@ fn build_snowflake_branch(
                                 .par_iter()
                                 .zip(offsets.par_iter())
                                 .zip(seg_luts.par_iter())
-                                .for_each(|(((slen, cols), &off), lut)| {
+                                .for_each(|(((slen, cols, _), &off), lut)| {
                                     if let Col::Text(scodes, _) = &cols[ci] {
                                         for r in 0..*slen {
                                             let sc = scodes[r];
@@ -9180,7 +9875,150 @@ fn build_snowflake_branch(
                         data: merged,
                     });
                 }
+
+                // Scatter pre-indexed unique child columns in parallel across `offsets` (`0` dictionary rebuild!)
+                for (chi, (_, cb)) in built_children.iter().enumerate() {
+                    for cc in &cb.cols {
+                        let merged_child = match &cc.data {
+                            Col::Int(c_ints, c_nls) => {
+                                let has_nl = !c_nls.is_empty();
+                                let atomic_vals: Vec<std::sync::atomic::AtomicI64> = (0
+                                    ..total_rows)
+                                    .into_par_iter()
+                                    .map(|_| std::sync::atomic::AtomicI64::new(0))
+                                    .collect();
+                                let atomic_nulls: Vec<std::sync::atomic::AtomicBool> = if has_nl {
+                                    (0..total_rows)
+                                        .into_par_iter()
+                                        .map(|_| std::sync::atomic::AtomicBool::new(false))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                seg_entries.par_iter().zip(offsets.par_iter()).for_each(
+                                    |((slen, _, crows_vec), &off)| {
+                                        let crows = &crows_vec[chi];
+                                        for r in 0..*slen {
+                                            let cr = crows[r] as usize;
+                                            atomic_vals[off + r].store(
+                                                c_ints.at(cr),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            if has_nl && c_nls[cr] {
+                                                atomic_nulls[off + r].store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                                let vals: Vec<i64> = atomic_vals
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicI64::into_inner)
+                                    .collect();
+                                let nulls: Vec<bool> = atomic_nulls
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicBool::into_inner)
+                                    .collect();
+                                Col::Int(Ints::I64(vals), nulls)
+                            }
+                            Col::Float(c_fvals, c_nls) => {
+                                let has_nl = !c_nls.is_empty();
+                                let atomic_bits: Vec<std::sync::atomic::AtomicU64> = (0
+                                    ..total_rows)
+                                    .into_par_iter()
+                                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                                    .collect();
+                                let atomic_nulls: Vec<std::sync::atomic::AtomicBool> = if has_nl {
+                                    (0..total_rows)
+                                        .into_par_iter()
+                                        .map(|_| std::sync::atomic::AtomicBool::new(false))
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                seg_entries.par_iter().zip(offsets.par_iter()).for_each(
+                                    |((slen, _, crows_vec), &off)| {
+                                        let crows = &crows_vec[chi];
+                                        for r in 0..*slen {
+                                            let cr = crows[r] as usize;
+                                            atomic_bits[off + r].store(
+                                                c_fvals[cr].to_bits(),
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                            if has_nl && c_nls[cr] {
+                                                atomic_nulls[off + r].store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                                let vals: Vec<f64> = atomic_bits
+                                    .into_iter()
+                                    .map(|a| f64::from_bits(a.into_inner()))
+                                    .collect();
+                                let nulls: Vec<bool> = atomic_nulls
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicBool::into_inner)
+                                    .collect();
+                                Col::Float(vals, nulls)
+                            }
+                            Col::Text(c_codes, c_dict) => {
+                                let atomic_codes: Vec<std::sync::atomic::AtomicU32> = (0
+                                    ..total_rows)
+                                    .into_par_iter()
+                                    .map(|_| std::sync::atomic::AtomicU32::new(NULL_TEXT_CODE))
+                                    .collect();
+                                seg_entries.par_iter().zip(offsets.par_iter()).for_each(
+                                    |((slen, _, crows_vec), &off)| {
+                                        let crows = &crows_vec[chi];
+                                        for r in 0..*slen {
+                                            atomic_codes[off + r].store(
+                                                c_codes[crows[r] as usize],
+                                                std::sync::atomic::Ordering::Relaxed,
+                                            );
+                                        }
+                                    },
+                                );
+                                let codes: Vec<u32> = atomic_codes
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicU32::into_inner)
+                                    .collect();
+                                Col::Text(codes, c_dict.clone())
+                            }
+                            Col::Other => return None,
+                        };
+                        final_cols.push(CompactCol {
+                            id: cc.id.clone(),
+                            data: merged_child,
+                        });
+                    }
+                }
                 return Some(final_cols);
+            } else if n_segs > 0 {
+                // Zero surviving rows across all segments: return empty typed columns without re-scanning!
+                let seg0 = rels[node].rel.load_segment(0, &keep_refs)?;
+                let tc0 = seg0.tc();
+                let mut empty_cols = Vec::new();
+                for kc in &keep_node_cols {
+                    let c = tc0.cols.get(kc)?;
+                    empty_cols.push(CompactCol {
+                        id: (node, kc.clone()),
+                        data: ColBuilder::new_for_sample(c)?.finish(),
+                    });
+                }
+                for (_, cb) in &built_children {
+                    for cc in &cb.cols {
+                        empty_cols.push(CompactCol {
+                            id: cc.id.clone(),
+                            data: ColBuilder::new_for_sample(&cc.data)?.finish(),
+                        });
+                    }
+                }
+                return Some(empty_cols);
             }
         }
 
@@ -9495,13 +10333,25 @@ fn exec_bushy_plan(
         || having_opt.is_some()
         || query.columns.iter().any(|c| expr_has_any_agg(&c.expr));
 
-    // 2. Choose `probe_ri`: the largest effective relation!
+    // 2. Choose `probe_ri`: the largest effective relation (capping unique-PK `KeyIn` relations by `set.estimated_len()`)!
     let probe_ri = (0..k).max_by_key(|&ri| {
         let base = rels[ri].rel.total_rows();
+        let eff = local_filters[ri]
+            .iter()
+            .filter_map(|f| match f {
+                LocalFilter::KeyIn {
+                    col,
+                    set,
+                    negated: false,
+                } if rels[ri].rel.col_is_unique_nonnull_int(col) => Some(set.estimated_len()),
+                _ => None,
+            })
+            .min()
+            .map_or(base, |cap| base.min(cap));
         if local_filters[ri].is_empty() {
-            base.saturating_mul(2)
+            eff.saturating_mul(2)
         } else {
-            base
+            eff
         }
     })?;
 

@@ -632,6 +632,169 @@ impl MvccTransaction {
         Ok(())
     }
 
+    /// Hendler et al. (*SPAA 2010*) Flat-Combining Wave Commit:
+    /// Validates `1..W` concurrent transactions sequentially under **1 single `MvccStore::commit_lock`**,
+    /// enforcing exact First-Committer-Wins Snapshot Isolation and SSI rw-antidependency conflict
+    /// detection both against already-committed history and intra-wave predecessors, invokes
+    /// `persist_wave_fn` **once** for all accepted transactions, and publishes monotonic `commit_ts`s.
+    pub fn commit_wave_with_hook<P, R, F>(
+        entries: Vec<(MvccTransaction, P)>,
+        persist_wave_fn: F,
+    ) -> Vec<Result<R, TransactionError>>
+    where
+        F: FnOnce(Vec<P>) -> Result<Vec<R>, String>,
+    {
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let store = entries[0].0.store.clone();
+        let n = entries.len();
+        let mut results: Vec<Option<Result<R, TransactionError>>> =
+            (0..n).map(|_| None).collect();
+
+        let commit_guard = match store.commit_lock.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return entries
+                    .into_iter()
+                    .map(|_| {
+                        Err(TransactionError::SerializationFailure {
+                            reason: "commit_lock poisoned".to_string(),
+                        })
+                    })
+                    .collect();
+            }
+        };
+
+        let mut wave_written_keys: HashSet<Vec<u8>> = HashSet::new();
+        let mut accepted_txs: Vec<(usize, MvccTransaction)> = Vec::with_capacity(n);
+        let mut accepted_payloads: Vec<P> = Vec::with_capacity(n);
+        let mut unregister_after_unlock: Vec<TxId> = Vec::with_capacity(n);
+
+        let abort_in_wave = |tx: &mut MvccTransaction, unreg: &mut Vec<TxId>| {
+            tx.state = TxState::Aborted;
+            unreg.push(tx.id);
+            let keys: Vec<Vec<u8>> = tx.write_set.keys().cloned().collect();
+            let _ = tx.store.abort_transaction_keys(tx.id, &keys);
+        };
+
+        for (idx, (mut tx, payload)) in entries.into_iter().enumerate() {
+            if tx.state != TxState::Active {
+                results[idx] = Some(Err(TransactionError::AlreadyCommitted { tx_id: tx.id }));
+                continue;
+            }
+
+            let intra_conflict: Option<&'static str> = if wave_written_keys.is_empty() {
+                None
+            } else if tx.write_set.keys().any(|k| wave_written_keys.contains(k)) {
+                Some("write-write conflict detected")
+            } else if tx.isolation == IsolationLevel::Serializable && !tx.write_set.is_empty() {
+                if tx.read_set.keys().any(|k| wave_written_keys.contains(k)) {
+                    Some("SSI rw-antidependency (write-skew) conflict on read key")
+                } else if !tx.scanned_prefixes.is_empty()
+                    && tx.scanned_prefixes.iter().any(|pfx| {
+                        wave_written_keys
+                            .iter()
+                            .any(|wk| wk.starts_with(pfx.as_slice()))
+                    })
+                {
+                    Some("SSI predicate-range phantom conflict detected")
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            match tx.validate() {
+                Err(e) => {
+                    abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                    results[idx] = Some(Err(e));
+                    continue;
+                }
+                Ok(Some(reason)) => {
+                    abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                    results[idx] = Some(Err(TransactionError::SerializationFailure {
+                        reason: reason.to_string(),
+                    }));
+                    continue;
+                }
+                Ok(None) => {
+                    if let Some(reason) = intra_conflict {
+                        abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                        results[idx] = Some(Err(TransactionError::SerializationFailure {
+                            reason: reason.to_string(),
+                        }));
+                        continue;
+                    }
+                }
+            }
+
+            if n > 1 {
+                for k in tx.write_set.keys() {
+                    wave_written_keys.insert(k.clone());
+                }
+            }
+            accepted_txs.push((idx, tx));
+            accepted_payloads.push(payload);
+        }
+
+        if !accepted_txs.is_empty() {
+            match persist_wave_fn(accepted_payloads) {
+                Ok(out_vals) if out_vals.len() == accepted_txs.len() => {
+                    for ((idx, mut tx), r_val) in accepted_txs.into_iter().zip(out_vals) {
+                        let commit_ts = next_timestamp();
+                        tx.commit_ts = Some(commit_ts);
+                        let keys: Vec<Vec<u8>> = tx.write_set.keys().cloned().collect();
+                        match store.commit_transaction_with_ts_keys(tx.id, commit_ts, &keys) {
+                            Ok(()) => {
+                                tx.state = TxState::Committed;
+                                unregister_after_unlock.push(tx.id);
+                                results[idx] = Some(Ok(r_val));
+                            }
+                            Err(e) => {
+                                abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                                results[idx] = Some(Err(e));
+                            }
+                        }
+                    }
+                }
+                Ok(_) => {
+                    for (idx, mut tx) in accepted_txs {
+                        abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                        results[idx] = Some(Err(TransactionError::SerializationFailure {
+                            reason: "persist_wave_fn result count mismatch".to_string(),
+                        }));
+                    }
+                }
+                Err(reason) => {
+                    for (idx, mut tx) in accepted_txs {
+                        abort_in_wave(&mut tx, &mut unregister_after_unlock);
+                        results[idx] = Some(Err(TransactionError::SerializationFailure {
+                            reason: reason.clone(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        drop(commit_guard);
+        for tid in unregister_after_unlock {
+            store.unregister_active(tid);
+        }
+
+        results
+            .into_iter()
+            .map(|opt| {
+                opt.unwrap_or_else(|| {
+                    Err(TransactionError::SerializationFailure {
+                        reason: "missing wave commit result".to_string(),
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Rollback the transaction
     pub fn rollback(mut self) -> Result<(), TransactionError> {
         if self.state == TxState::Committed {

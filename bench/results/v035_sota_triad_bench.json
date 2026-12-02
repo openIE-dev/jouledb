@@ -1,0 +1,55 @@
+{
+  "benchmark": "jouledb_v035_27format_cas_free_join_colt_palimpzest_pareto",
+  "version": "0.35.0",
+  "timestamp_utc": "2026-12-02T00:00:50Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_universal_27_format_binary_cas": {
+    "new_v035_formats_verified": [
+      "numpy_npy",
+      "fits_astro",
+      "nifti1_neuro",
+      "dicom_medical",
+      "gdsii_vlsi",
+      "jpeg_exif",
+      "tar_posix"
+    ],
+    "total_supported_binary_formats": 27,
+    "files_indexed": 7,
+    "spans_extracted": 16,
+    "index_wall_ms": 3.593,
+    "index_reported_j": 0.34825,
+    "sparse_header_inspect_trio_us": 1328.37,
+    "webdav_http206_tar_npy_zero_extract_seek_pair_us": 839.42
+  },
+  "experiment_2_sigmod2023_free_join_colt": {
+    "edges_total": 2600,
+    "cold_hub_wedges_avoided": 1562500,
+    "closed_4_cycle_matches": 100,
+    "runs": 40,
+    "auto_sql_cyclic_p50_ms": 3.54,
+    "auto_sql_cyclic_p99_ms": 9.836,
+    "free_join_tvf_p50_ms": 5.258,
+    "free_join_tvf_p99_ms": 112.809,
+    "mean_mj_per_query_pair": 902.0741
+  },
+  "experiment_3_cidr2025_palimpzest_pareto_planner": {
+    "corpus_documents": 6000,
+    "queries": 40,
+    "policy": "min_energy_at_quality",
+    "min_quality": 0.85,
+    "mean_pareto_frontier_plans": 20.2,
+    "mean_energy_saved_vs_naive_pct": 95.65,
+    "recall_on_conjunction_targets": 0.94,
+    "p50_ms": 7.25,
+    "p99_ms": 37.051,
+    "mean_mj_per_query": 601.1282
+  }
+}
