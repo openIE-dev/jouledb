@@ -59,7 +59,15 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":35}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":43}`))
+		case "/api/v1/sql/reg-vm/eval":
+			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
+		case "/api/v1/dbsp/join-delta/init":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"max_abs_error_vs_full_join":0.0}}`))
+		case "/api/v1/dbsp/join-delta/apply":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"work_saved_ratio_est":24.5}}`))
+		case "/api/v1/semantic/abacus/calibrate":
+			_, _ = w.Write([]byte(`{"ok":true,"recommendation":{"selected_arm_id":"rabitq_int8"}}`))
 		case "/api/v1/semantic/cascade":
 			_, _ = w.Write([]byte(`{"ok":true,"oracle_calls_saved_pct":75.0}`))
 		case "/api/v1/query/free_join":
@@ -82,8 +90,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.36.0" {
-		t.Fatalf("expected Version 0.36.0, got %s", Version)
+	if Version != "0.37.0" {
+		t.Fatalf("expected Version 0.37.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -176,6 +184,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	pd, err := c.PprIncrementalDelta(ctx, "s1", [][2]uint64{{3, 1}}, nil, 5)
 	if err != nil || pd["ok"] != true {
 		t.Fatalf("ppr incremental delta error: %v", err)
+	}
+	rvm, err := c.RegVmEval(ctx, "disc=price*(1-discount)", "", "", map[string][]float64{"price": {100.0}, "discount": {0.1}})
+	if err != nil || rvm["ok"] != true {
+		t.Fatalf("reg vm eval error: %v", err)
+	}
+	dji, err := c.DbspJoinDeltaInit(ctx, "j1", "product", []map[string]any{{"join_key": 1, "group_key": 10, "val": 5.0, "weight": 1}}, []map[string]any{{"join_key": 1, "group_key": 10, "val": 2.0, "weight": 1}}, true)
+	if err != nil || dji["ok"] != true {
+		t.Fatalf("dbsp join delta init error: %v", err)
+	}
+	dja, err := c.DbspJoinDeltaApply(ctx, "j1", []map[string]any{{"join_key": 1, "group_key": 10, "val": 3.0, "weight": 1}}, nil, true)
+	if err != nil || dja["ok"] != true {
+		t.Fatalf("dbsp join delta apply error: %v", err)
+	}
+	abc, err := c.AbacusCalibrate(ctx, "ab1", []map[string]any{{"arm_id": "rabitq_int8", "prior_quality": 0.92, "prior_joules": 0.002, "prior_cost_usd": 1e-6}}, nil, 0.85)
+	if err != nil || abc["ok"] != true {
+		t.Fatalf("abacus calibrate error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

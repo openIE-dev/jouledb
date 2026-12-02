@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.36.0"
+version = "0.37.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.36.0 pre-1.0 preview) — 35-Format Universal Binary CAS (.macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, Sub-2.0x TPC-H Analytics, Free Join COLT, Palimpzest SEM_PLAN, LOTUS SEM_CASCADE, 116-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, Flat-Combining 64-Shard OLTP, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.37.0 pre-1.0 preview) — 43-Format Universal Binary CAS (.mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap/.pcapng, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), 512-Lane RegExprVM, Bilinear DBSP Join IVM, Abacus Bandit Optimizer, Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, 120-Tool Responsive MCP Studio, Durable Scholar × JouleDB JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit WASI Sandbox, and NVMe Double-Entry Ledger. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.36.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.37.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.36.0"
+#define JOULEDB_SDK_VERSION "0.37.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -295,7 +295,7 @@ static inline int jouledb_world_stat_dir_tree_local(
     return jouledb_http_get_local(port, route, out_buf, out_cap);
 }
 
-/* Lists all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
+/* Lists all 43 zero-tag binary software formats natively indexed by BinaryMediaCAS on 127.0.0.1:`port`. */
 static inline int jouledb_world_list_binary_formats_local(
     unsigned short port,
     char *out_buf,
@@ -424,6 +424,81 @@ static inline int jouledb_ppr_incremental_delta_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/graphrag/ppr-incremental/delta", body, out_buf, out_cap);
+}
+
+/* Evaluates arithmetic projections in the 512-lane L1 SSA Register VM on 127.0.0.1:`port`. */
+static inline int jouledb_reg_vm_eval_local(
+    unsigned short port,
+    const char *expressions,
+    const char *columns_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!expressions) return -1;
+    if (!columns_json) columns_json = "{}";
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"expressions\":\"%s\",\"columns\":%s}",
+        expressions,
+        columns_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/sql/reg-vm/eval", body, out_buf, out_cap);
+}
+
+/* Applies signed Z-set tuple deltas via exact bilinear DBSP join identity on 127.0.0.1:`port`. */
+static inline int jouledb_dbsp_join_delta_apply_local(
+    unsigned short port,
+    const char *session,
+    const char *delta_left_json,
+    const char *delta_right_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!session) return -1;
+    if (!delta_left_json) delta_left_json = "[]";
+    if (!delta_right_json) delta_right_json = "[]";
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"session\":\"%s\",\"delta_left\":%s,\"delta_right\":%s,\"verify_exact\":true}",
+        session,
+        delta_left_json,
+        delta_right_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/dbsp/join-delta/apply", body, out_buf, out_cap);
+}
+
+/* Calibrates & queries the Abacus UCB1-Tuned online multi-armed bandit router on 127.0.0.1:`port`. */
+static inline int jouledb_abacus_calibrate_local(
+    unsigned short port,
+    const char *session,
+    const char *arms_json,
+    const char *observations_json,
+    double min_quality,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!session) return -1;
+    if (!arms_json) arms_json = "[]";
+    if (!observations_json) observations_json = "[]";
+    if (min_quality <= 0.0) min_quality = 0.85;
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"session\":\"%s\",\"arms\":%s,\"observations\":%s,\"min_quality\":%.4f}",
+        session,
+        arms_json,
+        observations_json,
+        min_quality
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/semantic/abacus/calibrate", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

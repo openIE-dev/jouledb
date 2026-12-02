@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.36.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.37.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.36.0";
+    public static final String VERSION = "0.37.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -210,6 +210,37 @@ public final class JouleDbClient {
         String removed = (removedEdgesJsonArray == null || removedEdgesJsonArray.isEmpty()) ? "[]" : removedEdgesJsonArray;
         String body = "{\"session\":\"" + escapeJson(session) + "\",\"added_edges\":" + added + ",\"removed_edges\":" + removed + ",\"top_k\":" + k + "}";
         return postJson("/api/v1/graphrag/ppr-incremental/delta", body);
+    }
+
+    public String regVmEvalRawJson(String expressions, String filters, String columnsJsonObject, String table) throws IOException, InterruptedException {
+        String cols = (columnsJsonObject == null || columnsJsonObject.isEmpty()) ? "{}" : columnsJsonObject;
+        String flt = (filters == null || filters.isEmpty()) ? "null" : ("\"" + escapeJson(filters) + "\"");
+        String tbl = (table == null || table.isEmpty()) ? "null" : ("\"" + escapeJson(table) + "\"");
+        String body = "{\"expressions\":\"" + escapeJson(expressions) + "\",\"filters\":" + flt + ",\"columns\":" + cols + ",\"table\":" + tbl + "}";
+        return postJson("/api/v1/sql/reg-vm/eval", body);
+    }
+
+    public String dbspJoinDeltaInitRawJson(String session, String measureOp, String initialLeftJsonArray, String initialRightJsonArray, boolean verifyExact) throws IOException, InterruptedException {
+        String mop = (measureOp == null || measureOp.isEmpty()) ? "product" : measureOp;
+        String left = (initialLeftJsonArray == null || initialLeftJsonArray.isEmpty()) ? "[]" : initialLeftJsonArray;
+        String right = (initialRightJsonArray == null || initialRightJsonArray.isEmpty()) ? "[]" : initialRightJsonArray;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"measure_op\":\"" + escapeJson(mop) + "\",\"initial_left\":" + left + ",\"initial_right\":" + right + ",\"verify_exact\":" + verifyExact + "}";
+        return postJson("/api/v1/dbsp/join-delta/init", body);
+    }
+
+    public String dbspJoinDeltaApplyRawJson(String session, String deltaLeftJsonArray, String deltaRightJsonArray, boolean verifyExact) throws IOException, InterruptedException {
+        String left = (deltaLeftJsonArray == null || deltaLeftJsonArray.isEmpty()) ? "[]" : deltaLeftJsonArray;
+        String right = (deltaRightJsonArray == null || deltaRightJsonArray.isEmpty()) ? "[]" : deltaRightJsonArray;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"delta_left\":" + left + ",\"delta_right\":" + right + ",\"verify_exact\":" + verifyExact + "}";
+        return postJson("/api/v1/dbsp/join-delta/apply", body);
+    }
+
+    public String abacusCalibrateRawJson(String session, String armsJsonArray, String observationsJsonArray, double minQuality) throws IOException, InterruptedException {
+        String arms = (armsJsonArray == null || armsJsonArray.isEmpty()) ? "[]" : armsJsonArray;
+        String obs = (observationsJsonArray == null || observationsJsonArray.isEmpty()) ? "[]" : observationsJsonArray;
+        double mq = minQuality <= 0.0 ? 0.85 : minQuality;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"arms\":" + arms + ",\"observations\":" + obs + ",\"min_quality\":" + mq + "}";
+        return postJson("/api/v1/semantic/abacus/calibrate", body);
     }
 
     private static String escapeJson(String s) {

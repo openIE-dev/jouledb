@@ -6881,6 +6881,61 @@ struct IncrementalPprDeltaHttpReq {
     verify_exact: Option<bool>,
 }
 
+#[derive(Debug, Deserialize)]
+struct RegVmEvalHttpReq {
+    #[serde(default)]
+    expressions: String,
+    #[serde(default)]
+    filters: Option<String>,
+    #[serde(default)]
+    columns: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    table: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DbspJoinInitHttpReq {
+    session: String,
+    #[serde(default)]
+    measure_op: Option<String>,
+    #[serde(default)]
+    use_right_group_key: Option<bool>,
+    #[serde(default)]
+    initial_left: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+    #[serde(default)]
+    initial_right: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+    #[serde(default)]
+    verify_exact: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DbspJoinApplyHttpReq {
+    session: String,
+    #[serde(default)]
+    delta_left: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+    #[serde(default)]
+    delta_right: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple>,
+    #[serde(default)]
+    verify_exact: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AbacusCalibrateHttpReq {
+    session: String,
+    #[serde(default)]
+    exploration_c: Option<f64>,
+    #[serde(default)]
+    arms: Vec<joule_db_query::abacus_bandit::AbacusArmSpec>,
+    #[serde(default)]
+    observations: Vec<joule_db_query::abacus_bandit::AbacusObservation>,
+    #[serde(default)]
+    min_quality: Option<f64>,
+    #[serde(default)]
+    max_joules: Option<f64>,
+    #[serde(default)]
+    max_cost_usd: Option<f64>,
+}
+
 fn default_webhook_kind() -> String {
     "webhook".to_string()
 }
@@ -8017,6 +8072,196 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                             "session": req.session,
                             "l1_error_vs_exact_power_iter": l1_err,
                             "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/sql/reg-vm/eval",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<RegVmEvalHttpReq>| async move {
+                    let outputs = match joule_db_query::reg_expr_vm::RegExprAst::parse_named_outputs(
+                        &req.expressions,
+                    ) {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return lore_err_resp(QueryErrorResponse::execution_error(&e));
+                        }
+                    };
+                    let flts = match req
+                        .filters
+                        .as_deref()
+                        .map(joule_db_query::reg_expr_vm::RegExprAst::parse_filter_specs)
+                        .transpose()
+                    {
+                        Ok(f) => f.unwrap_or_default(),
+                        Err(e) => {
+                            return lore_err_resp(QueryErrorResponse::execution_error(&e));
+                        }
+                    };
+                    let prog = match joule_db_query::reg_expr_vm::CompiledRegProgram::compile(
+                        &outputs, &flts,
+                    ) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return lore_err_resp(QueryErrorResponse::execution_error(&e));
+                        }
+                    };
+                    let mut cols_map: BTreeMap<String, Vec<f64>> = req
+                        .columns
+                        .into_iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+                        .collect();
+                    if cols_map.is_empty()
+                        && let Some(ref tbl) = req.table
+                    {
+                        let safe_tbl: String = tbl
+                            .chars()
+                            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                            .collect();
+                        let col_list = prog.column_names.join(", ");
+                        match st.executor.execute(&crate::query::QueryRequest {
+                            sql: format!("SELECT {col_list} FROM {safe_tbl}"),
+                            ..Default::default()
+                        }) {
+                            Ok(scan) => {
+                                for (ci, cn) in prog.column_names.iter().enumerate() {
+                                    let mut vec_col = Vec::with_capacity(scan.rows.len());
+                                    for r in &scan.rows {
+                                        let v = r
+                                            .get(ci)
+                                            .and_then(|x| {
+                                                x.as_f64().or_else(|| x.as_i64().map(|k| k as f64))
+                                            })
+                                            .unwrap_or(0.0);
+                                        vec_col.push(v);
+                                    }
+                                    cols_map.insert(cn.clone(), vec_col);
+                                }
+                            }
+                            Err(err) => return lore_err_resp(err),
+                        }
+                    }
+                    match prog.eval_aggregate_sum(&cols_map) {
+                        Ok(summary) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "summary": summary,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(QueryErrorResponse::execution_error(&e)),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/join-delta/init",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<DbspJoinInitHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let mop = req
+                        .measure_op
+                        .as_deref()
+                        .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+                        .unwrap_or_default();
+                    let use_r = req.use_right_group_key.unwrap_or(true);
+                    let mut sess =
+                        joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r);
+                    let verify = req.verify_exact.unwrap_or(true);
+                    let receipt =
+                        sess.apply_deltas(&req.initial_left, &req.initial_right, verify);
+                    let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+                    wreg.insert(req.session.clone(), sess);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/join-delta/apply",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<DbspJoinApplyHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let verify = req.verify_exact.unwrap_or(true);
+                    let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+                    let Some(sess) = wreg.get_mut(&req.session) else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "DBSP join session '{}' not found",
+                            req.session
+                        )));
+                    };
+                    let receipt = sess.apply_deltas(&req.delta_left, &req.delta_right, verify);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/semantic/abacus/calibrate",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<AbacusCalibrateHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let min_q = req.min_quality.unwrap_or(0.85).clamp(0.0, 1.0);
+                    let exp_c = req.exploration_c.unwrap_or(0.8);
+                    let mut wreg = rt.abacus_bandit.write().unwrap_or_else(|p| p.into_inner());
+                    let sess = wreg.entry(req.session.clone()).or_insert_with(|| {
+                        joule_db_query::abacus_bandit::AbacusBanditSession::new(exp_c)
+                    });
+                    if let Some(c) = req.exploration_c {
+                        sess.exploration_c = c.clamp(0.05, 4.0);
+                    }
+                    if !req.arms.is_empty() {
+                        sess.upsert_arms(&req.arms);
+                    }
+                    let accepted = if !req.observations.is_empty() {
+                        sess.observe_batch(&req.observations)
+                    } else {
+                        0
+                    };
+                    let Some(recommendation) =
+                        sess.recommend(min_q, req.max_joules, req.max_cost_usd)
+                    else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "Abacus bandit session has zero registered operator arms",
+                        ));
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "session": req.session,
+                            "observations_accepted": accepted,
+                            "recommendation": recommendation,
                         })),
                     )
                         .into_response()

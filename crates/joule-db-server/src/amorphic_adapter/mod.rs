@@ -33,10 +33,12 @@ use joule_db_query::planner::{
 use joule_db_query::sql::SqlColumnDef;
 
 // Re-export public items that external code references
-pub(crate) use conversions::extract_conjunct_eq_predicate;
+pub(crate) use conversions::{
+    extract_conjunct_eq_predicate, extract_conjunct_eq_predicate_with_params,
+};
 pub use conversions::{ast_to_amorphic_value, ast_to_json, expression_to_sql};
 pub use crud::{AtomicBatchOp, DeferredBatchSync, PendingEqShardBatch, PreparedAtomicBatch};
-pub(crate) use expressions::evaluate_mvcc_predicate;
+pub(crate) use expressions::{evaluate_mvcc_predicate, evaluate_mvcc_predicate_with_params};
 
 /// Reserved field name that identifies which SQL table a record belongs to
 pub(super) const TABLE_FIELD: &str = "__table__";

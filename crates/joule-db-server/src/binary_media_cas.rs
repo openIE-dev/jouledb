@@ -177,12 +177,20 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".epub",
         ".docx",
         ".tar",
+        ".mcap",
+        ".las",
+        ".ply",
+        ".ktx2",
+        ".usdc",
+        ".bam",
+        ".bcf",
+        ".vcd",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `35` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `43` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
@@ -194,11 +202,17 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "jpeg_exif", "extensions": [".jpg", ".jpeg"], "domain": "image_photographic_exif", "magic": "\\xff\\xd8\\xff" },
         { "format": "tiff_geotiff", "extensions": [".tif", ".tiff"], "domain": "geospatial_scientific_raster", "magic": "II*\\x00 | MM\\x00*" },
         { "format": "openexr_hdr", "extensions": [".exr"], "domain": "vfx_cinema_hdr_frame", "magic": "v/1\\x01 (0x762f3101)" },
+        { "format": "ktx2_gpu_tex", "extensions": [".ktx2"], "domain": "gpu_webgpu_xr_mipmap_texture", "magic": "\\xabKTX 20\\xbb\\r\\n\\x1a\\n" },
         { "format": "glb_gltf2", "extensions": [".glb"], "domain": "3d_spatial_scene", "magic": "glTF" },
+        { "format": "usdc_openusd", "extensions": [".usdc"], "domain": "openusd_crate_3d_scene_graph", "magic": "PXR-USDC" },
+        { "format": "ply_3dgs", "extensions": [".ply"], "domain": "3d_gaussian_splatting_point_mesh", "magic": "ply\\n" },
+        { "format": "las_lidar", "extensions": [".las"], "domain": "lidar_3d_point_cloud_asprs", "magic": "LASF" },
         { "format": "obj_mesh", "extensions": [".obj"], "domain": "3d_mesh", "magic": "v / f" },
         { "format": "stl_cad", "extensions": [".stl"], "domain": "cad_manufacturing", "magic": "80B header + u32 tris | solid" },
         { "format": "step_iso10303", "extensions": [".step", ".stp"], "domain": "cad_bim_brep", "magic": "ISO-10303-21;" },
         { "format": "gdsii_vlsi", "extensions": [".gds", ".gds2"], "domain": "semiconductor_vlsi_eda", "magic": "\\x00\\x06\\x00\\x02" },
+        { "format": "vcd_waveform", "extensions": [".vcd"], "domain": "rtl_fpga_simulation_waveform", "magic": "$timescale / $var / $enddefinitions" },
+        { "format": "mcap_robotics", "extensions": [".mcap"], "domain": "ros2_foxglove_robotics_av_recording", "magic": "\\x89MCAP0\\r\\n" },
         { "format": "mp4_isobmff", "extensions": [".mp4", ".m4a", ".mov"], "domain": "video_container", "magic": "....ftyp" },
         { "format": "pdf", "extensions": [".pdf"], "domain": "document_literature", "magic": "%PDF-" },
         { "format": "safetensors", "extensions": [".safetensors"], "domain": "ml_weights", "magic": "u64_le json_len + JSON" },
@@ -209,6 +223,8 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "fits_astro", "extensions": [".fits", ".fit", ".fts"], "domain": "astrophysics_observational_hdu", "magic": "SIMPLE  =" },
         { "format": "nifti1_neuro", "extensions": [".nii"], "domain": "neuroimaging_mri_volume", "magic": "sizeof_hdr=348 + n+1\\x00|ni1\\x00" },
         { "format": "dicom_medical", "extensions": [".dcm", ".dicom"], "domain": "clinical_radiology_imaging", "magic": "128B preamble + DICM" },
+        { "format": "bam_genomics", "extensions": [".bam"], "domain": "genomics_dna_rna_alignment_bgzf", "magic": "BAM\\x01 | BGZF(1f8b0804..BC)" },
+        { "format": "bcf2_variants", "extensions": [".bcf"], "domain": "genomics_binary_variant_calls", "magic": "BCF\\x02\\x02 | BGZF(1f8b0804..BC)" },
         { "format": "parquet", "extensions": [".parquet"], "domain": "columnar_lakehouse", "magic": "PAR1...PAR1" },
         { "format": "arrow_ipc", "extensions": [".arrow", ".feather", ".ipc"], "domain": "columnar_ipc", "magic": "ARROW1\\x00\\x00" },
         { "format": "avro_container", "extensions": [".avro"], "domain": "streaming_row_container", "magic": "Obj\\x01" },
@@ -223,7 +239,7 @@ pub fn list_supported_binary_formats() -> JsonValue {
     ]);
     serde_json::json!({
         "ok": true,
-        "format_count": 35,
+        "format_count": 43,
         "formats": formats,
     })
 }
@@ -528,6 +544,15 @@ fn extract_spans_for_world_file(
     if low.ends_with(".dcm") || low.ends_with(".dicom") {
         return extract_dicom_medical_sparse(world_rt, world, path);
     }
+    if low.ends_with(".usdc") {
+        return extract_usdc_openusd_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".ktx2") {
+        return extract_ktx2_gpu_tex_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".las") {
+        return extract_las_lidar_sparse(world_rt, world, path);
+    }
 
     // Read up to 64 MiB for acoustic/image/CAD/EDA/PDF/Wasm/ELF inspection via sparse range read:
     let Some((bytes, logical_size)) =
@@ -617,6 +642,53 @@ fn extract_spans_for_world_file(
         Ok(extract_avro_container_spans(&bytes, logical_size, path, max_spans))
     } else if low.ends_with(".mid") || low.ends_with(".midi") || bytes.starts_with(b"MThd") {
         Ok(extract_midi_smf_spans(&bytes, logical_size, path, max_spans))
+    } else if low.ends_with(".mcap") || bytes.starts_with(b"\x89MCAP0\r\n") {
+        Ok(extract_mcap_robotics_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".ply") || bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n")
+    {
+        Ok(extract_ply_3dgs_spans(&bytes, logical_size, path))
+    } else if low.ends_with(".bam") || bytes.starts_with(b"BAM\x01") {
+        Ok(extract_bam_genomics_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".bcf")
+        || bytes.starts_with(b"BCF\x02\x02")
+        || bytes.starts_with(b"BCF\x02\x01")
+    {
+        Ok(extract_bcf2_variants_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".vcd") || is_vcd_waveform_magic(&bytes) {
+        Ok(extract_vcd_waveform_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if bytes.starts_with(b"PXR-USDC") {
+        extract_usdc_openusd_sparse(world_rt, world, path, max_spans)
+    } else if bytes.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
+        extract_ktx2_gpu_tex_sparse(world_rt, world, path, max_spans)
+    } else if bytes.starts_with(b"LASF") {
+        extract_las_lidar_sparse(world_rt, world, path)
+    } else if is_bgzf_magic(&bytes) {
+        Ok(extract_bam_genomics_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
     } else if bytes.starts_with(b"\x93NUMPY") {
         extract_numpy_npy_sparse(world_rt, world, path)
     } else if bytes.starts_with(b"SIMPLE  =") {
@@ -705,6 +777,28 @@ pub fn inspect_world_binary_header(
             "avro_container"
         } else if magic_buf.starts_with(b"MThd") {
             "midi_smf"
+        } else if magic_buf.starts_with(b"\x89MCAP0\r\n") {
+            "mcap_robotics"
+        } else if magic_buf.starts_with(b"LASF") {
+            "las_lidar"
+        } else if magic_buf.starts_with(b"ply\n") || magic_buf.starts_with(b"ply\r\n") {
+            "ply_3dgs"
+        } else if magic_buf.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
+            "ktx2_gpu_tex"
+        } else if magic_buf.starts_with(b"PXR-USDC") {
+            "usdc_openusd"
+        } else if magic_buf.starts_with(b"BAM\x01") {
+            "bam_genomics"
+        } else if magic_buf.starts_with(b"BCF\x02") {
+            "bcf2_variants"
+        } else if is_bgzf_magic(&magic_buf) {
+            if path.to_ascii_lowercase().ends_with(".bcf") {
+                "bcf2_variants"
+            } else {
+                "bam_genomics"
+            }
+        } else if is_vcd_waveform_magic(&magic_buf) {
+            "vcd_waveform"
         } else if magic_buf.starts_with(b"PK\x03\x04") || magic_buf.starts_with(b"PK\x05\x06") {
             "zip_archive"
         } else if magic_buf.starts_with(b"fLaC") {
@@ -5661,6 +5755,1196 @@ fn extract_midi_smf_spans(
             });
         }
         pos += 8 + clen;
+    }
+    out
+}
+
+// ── 36. ROS 2 / Foxglove MCAP Robotics & AV Container (`.mcap`) ───────────────
+
+fn extract_mcap_robotics_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 8 || !bytes.starts_with(b"\x89MCAP0\r\n") {
+        return Vec::new();
+    }
+    let mut pos = 8usize;
+    let mut profile = String::from("ros2");
+    let mut library = String::from("mcap");
+    let mut channels: BTreeMap<u16, String> = BTreeMap::new();
+    let mut schemas: usize = 0;
+    let mut base_ns: Option<u64> = None;
+    let mut out = Vec::new();
+
+    let rd_mcap_str = |buf: &[u8], p: &mut usize| -> Option<String> {
+        if *p + 4 > buf.len() {
+            return None;
+        }
+        let slen = u32::from_le_bytes([buf[*p], buf[*p + 1], buf[*p + 2], buf[*p + 3]]) as usize;
+        *p += 4;
+        if *p + slen > buf.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&buf[*p..*p + slen]).into_owned();
+        *p += slen;
+        Some(s)
+    };
+
+    let mut msg_idx = 0usize;
+    let mut chunk_idx = 0usize;
+    while pos + 9 <= bytes.len() && out.len() < max_spans {
+        let op = bytes[pos];
+        let mut rlen_arr = [0u8; 8];
+        rlen_arr.copy_from_slice(&bytes[pos + 1..pos + 9]);
+        let rlen_u64 = u64::from_le_bytes(rlen_arr);
+        let Ok(rlen) = usize::try_from(rlen_u64) else {
+            break;
+        };
+        if rlen > 64 * 1024 * 1024 || pos + 9 + rlen > bytes.len() {
+            break;
+        }
+        let rec_start = pos as u64;
+        let body = &bytes[pos + 9..pos + 9 + rlen];
+        let rec_end = (pos + 9 + rlen) as u64;
+
+        match op {
+            0x01 => {
+                // Header: profile + library
+                let mut bp = 0usize;
+                if let Some(pr) = rd_mcap_str(body, &mut bp)
+                    && !pr.is_empty()
+                {
+                    profile = pr;
+                }
+                if let Some(lb) = rd_mcap_str(body, &mut bp)
+                    && !lb.is_empty()
+                {
+                    library = lb;
+                }
+                out.push(RawExtractedSpan {
+                    format: "mcap_robotics",
+                    modality: MorphicModality::PhysicalSensor,
+                    modality_label: "robotics_telemetry",
+                    label: format!("mcap:header:{profile}"),
+                    summary_text: format!(
+                        "MCAP v0 robotics container header (profile={profile}, library={library}) in {path}"
+                    ),
+                    byte_start: 0,
+                    byte_end: rec_end.min(logical_size),
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: Vec::new(),
+                    sensor: vec![rec_end as f32],
+                    spatial_xyz: None,
+                    matter_tags: vec![
+                        "medium:mcap_robotics".to_string(),
+                        format!("profile:{profile}"),
+                    ],
+                });
+            }
+            0x03 => {
+                schemas += 1;
+            }
+            0x04 => {
+                // Channel: id (u16), schema_id (u16), topic (str), message_encoding (str)
+                if body.len() >= 8 {
+                    let cid = u16::from_le_bytes([body[0], body[1]]);
+                    let mut bp = 4usize;
+                    if let Some(topic) = rd_mcap_str(body, &mut bp) {
+                        channels.insert(cid, topic);
+                    }
+                }
+            }
+            0x05 => {
+                // Message: channel_id (u16), sequence (u32), log_time (u64), publish_time (u64), data
+                if body.len() >= 22 {
+                    let cid = u16::from_le_bytes([body[0], body[1]]);
+                    let seq = u32::from_le_bytes([body[2], body[3], body[4], body[5]]);
+                    let mut lt_arr = [0u8; 8];
+                    lt_arr.copy_from_slice(&body[6..14]);
+                    let log_ns = u64::from_le_bytes(lt_arr);
+                    let t0 = *base_ns.get_or_insert(log_ns);
+                    let rel_ms = log_ns.saturating_sub(t0) / 1_000_000;
+                    let topic = channels
+                        .get(&cid)
+                        .cloned()
+                        .unwrap_or_else(|| format!("ch_{cid}"));
+                    msg_idx += 1;
+                    out.push(RawExtractedSpan {
+                        format: "mcap_robotics",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "robotics_telemetry",
+                        label: format!("mcap:msg:{msg_idx}:{topic}"),
+                        summary_text: format!(
+                            "MCAP message #{seq} on topic '{topic}' ({} B payload, t={rel_ms} ms) in {path}",
+                            body.len() - 22
+                        ),
+                        byte_start: rec_start,
+                        byte_end: rec_end.min(logical_size),
+                        t_start_ms: rel_ms,
+                        t_end_ms: rel_ms.saturating_add(1),
+                        media_duration_ms: rel_ms.saturating_add(1),
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![(body.len() - 22) as f32, seq as f32, schemas as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec![
+                            "medium:mcap_robotics".to_string(),
+                            format!("topic:{topic}"),
+                        ],
+                    });
+                }
+            }
+            0x06 => {
+                // Chunk: message_start_time (u64), message_end_time (u64), uncompressed_size (u64), uncompressed_crc (u32), compression (str), records_len (u64)
+                if body.len() >= 32 {
+                    let mut st_arr = [0u8; 8];
+                    let mut et_arr = [0u8; 8];
+                    let mut usz_arr = [0u8; 8];
+                    st_arr.copy_from_slice(&body[0..8]);
+                    et_arr.copy_from_slice(&body[8..16]);
+                    usz_arr.copy_from_slice(&body[16..24]);
+                    let st_ns = u64::from_le_bytes(st_arr);
+                    let et_ns = u64::from_le_bytes(et_arr);
+                    let uncomp_sz = u64::from_le_bytes(usz_arr);
+                    let t0 = *base_ns.get_or_insert(st_ns);
+                    let t_start = st_ns.saturating_sub(t0) / 1_000_000;
+                    let t_end = (et_ns.saturating_sub(t0) / 1_000_000).max(t_start + 1);
+                    let mut bp = 28usize;
+                    let comp = rd_mcap_str(body, &mut bp).unwrap_or_else(|| "none".to_string());
+                    chunk_idx += 1;
+                    out.push(RawExtractedSpan {
+                        format: "mcap_robotics",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "robotics_telemetry",
+                        label: format!("mcap:chunk:{chunk_idx}:{comp}"),
+                        summary_text: format!(
+                            "MCAP sensor chunk #{chunk_idx} (compression={comp}, uncompressed={uncomp_sz} B, t={t_start}..{t_end} ms) in {path}"
+                        ),
+                        byte_start: rec_start,
+                        byte_end: rec_end.min(logical_size),
+                        t_start_ms: t_start,
+                        t_end_ms: t_end,
+                        media_duration_ms: t_end,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![(uncomp_sz as f32).ln_1p(), channels.len() as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec![
+                            "medium:mcap_robotics".to_string(),
+                            format!("compression:{comp}"),
+                        ],
+                    });
+                }
+            }
+            0x02 => break, // Footer
+            _ => {}
+        }
+        pos += 9 + rlen;
+    }
+
+    if out.is_empty() {
+        out.push(RawExtractedSpan {
+            format: "mcap_robotics",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "robotics_telemetry",
+            label: "mcap:container".to_string(),
+            summary_text: format!("MCAP v0 robotics recording ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: logical_size.max(8),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:mcap_robotics".to_string()],
+        });
+    }
+    out
+}
+
+// ── 37. ASPRS LAS 1.2–1.4 3D LiDAR Point Cloud (`.las`) ───────────────────────
+
+fn extract_las_lidar_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, logical_size)) = world_rt.read_effective_range(world, path, 0, 384)? else {
+        return Ok(Vec::new());
+    };
+    if hdr.len() < 227 || &hdr[0..4] != b"LASF" {
+        return Ok(Vec::new());
+    }
+    let ver_maj = hdr[24];
+    let ver_min = hdr[25];
+    let hdr_size = u16::from_le_bytes([hdr[94], hdr[95]]) as u64;
+    let pt_offset = u32::from_le_bytes([hdr[96], hdr[97], hdr[98], hdr[99]]) as u64;
+    let num_vlrs = u32::from_le_bytes([hdr[100], hdr[101], hdr[102], hdr[103]]);
+    let pt_fmt = hdr[104] & 0x3F;
+    let pt_rec_len = u16::from_le_bytes([hdr[105], hdr[106]]);
+    let legacy_pts = u64::from(u32::from_le_bytes([hdr[107], hdr[108], hdr[109], hdr[110]]));
+    let num_pts = if ver_maj == 1 && ver_min >= 4 && hdr.len() >= 255 {
+        let mut p8 = [0u8; 8];
+        p8.copy_from_slice(&hdr[247..255]);
+        let ext_pts = u64::from_le_bytes(p8);
+        if ext_pts > 0 { ext_pts } else { legacy_pts }
+    } else {
+        legacy_pts
+    };
+
+    let rd_f64 = |off: usize| -> f64 {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&hdr[off..off + 8]);
+        let v = f64::from_le_bytes(a);
+        if v.is_finite() { v } else { 0.0 }
+    };
+    let max_x = rd_f64(179);
+    let min_x = rd_f64(187);
+    let max_y = rd_f64(195);
+    let min_y = rd_f64(203);
+    let max_z = rd_f64(211);
+    let min_z = rd_f64(219);
+    let centroid = [
+        (0.5 * (min_x + max_x)) as f32,
+        (0.5 * (min_y + max_y)) as f32,
+        (0.5 * (min_z + max_z)) as f32,
+    ];
+    let dx = (max_x - min_x).abs() as f32;
+    let dy = (max_y - min_y).abs() as f32;
+    let dz = (max_z - min_z).abs() as f32;
+    let hdr_end = pt_offset.max(hdr_size).max(227).min(logical_size);
+
+    let mut out = vec![RawExtractedSpan {
+        format: "las_lidar",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "spatial_3d",
+        label: format!("las:header:v{ver_maj}.{ver_min}:fmt{pt_fmt}"),
+        summary_text: format!(
+            "ASPRS LAS {ver_maj}.{ver_min} LiDAR header (points={num_pts}, format={pt_fmt}, rec_len={pt_rec_len} B, vlrs={num_vlrs}, bbox=[{dx:.2},{dy:.2},{dz:.2}]) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![dx, dy, dz, (num_pts as f32).ln_1p()],
+        spatial_xyz: Some(centroid),
+        matter_tags: vec![
+            "medium:las_lidar".to_string(),
+            format!("las_version:{ver_maj}.{ver_min}"),
+            format!("point_format:{pt_fmt}"),
+        ],
+    }];
+
+    if logical_size > hdr_end {
+        out.push(RawExtractedSpan {
+            format: "las_lidar",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "spatial_3d",
+            label: format!("las:points:{num_pts}"),
+            summary_text: format!(
+                "LAS 3D LiDAR point records ({num_pts} points, {} B payload, centroid=({:.2},{:.2},{:.2})) in {path}",
+                logical_size - hdr_end,
+                centroid[0],
+                centroid[1],
+                centroid[2]
+            ),
+            byte_start: hdr_end,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![dx, dy, dz, (num_pts as f32).ln_1p()],
+            spatial_xyz: Some(centroid),
+            matter_tags: vec![
+                "medium:las_lidar".to_string(),
+                format!("points:{num_pts}"),
+            ],
+        });
+    }
+    Ok(out)
+}
+
+// ── 38. Stanford PLY & 3D Gaussian Splatting (`3DGS`) Scene (`.ply`) ──────────
+
+fn extract_ply_3dgs_spans(bytes: &[u8], logical_size: u64, path: &str) -> Vec<RawExtractedSpan> {
+    if !(bytes.starts_with(b"ply\n") || bytes.starts_with(b"ply\r\n")) {
+        return Vec::new();
+    }
+    let scan_limit = bytes.len().min(65_536);
+    let hdr_end_opt = bytes[..scan_limit]
+        .windows(11)
+        .position(|w| w == b"end_header\n")
+        .map(|p| p + 11)
+        .or_else(|| {
+            bytes[..scan_limit]
+                .windows(12)
+                .position(|w| w == b"end_header\r\n")
+                .map(|p| p + 12)
+        });
+    let Some(hdr_end) = hdr_end_opt else {
+        return Vec::new();
+    };
+    let hdr_str = String::from_utf8_lossy(&bytes[..hdr_end]);
+    let mut fmt_kind = "ascii";
+    let mut vertex_count: u64 = 0;
+    let mut face_count: u64 = 0;
+    let mut vertex_props: Vec<(String, usize)> = Vec::new();
+    let mut in_vertex_elem = false;
+    let mut is_gaussian_splat = false;
+
+    for line in hdr_str.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        match toks.as_slice() {
+            ["format", fk, ..] => {
+                fmt_kind = *fk;
+            }
+            ["element", "vertex", n_str] => {
+                vertex_count = n_str.parse::<u64>().unwrap_or(0);
+                in_vertex_elem = true;
+            }
+            ["element", "face", m_str] => {
+                face_count = m_str.parse::<u64>().unwrap_or(0);
+                in_vertex_elem = false;
+            }
+            ["element", ..] => {
+                in_vertex_elem = false;
+            }
+            ["property", ptype, pname] if in_vertex_elem => {
+                let sz = match *ptype {
+                    "char" | "int8" | "uchar" | "uint8" => 1,
+                    "short" | "int16" | "ushort" | "uint16" => 2,
+                    "int" | "int32" | "uint" | "uint32" | "float" | "float32" => 4,
+                    "double" | "float64" => 8,
+                    _ => 4,
+                };
+                if matches!(
+                    *pname,
+                    "f_dc_0" | "opacity" | "scale_0" | "rot_0" | "f_rest_0"
+                ) {
+                    is_gaussian_splat = true;
+                }
+                vertex_props.push(((*pname).to_string(), sz));
+            }
+            _ => {}
+        }
+    }
+
+    let vertex_stride: usize = vertex_props.iter().map(|(_, s)| *s).sum();
+    let mut centroid: Option<[f32; 3]> = None;
+
+    // Sample up to 256 vertices/splats to compute real 3D bounding-box centroid!
+    if vertex_count > 0 {
+        let mut mn = [f32::INFINITY; 3];
+        let mut mx = [f32::NEG_INFINITY; 3];
+        let mut sampled = 0usize;
+        if fmt_kind == "binary_little_endian"
+            && vertex_stride >= 12
+            && vertex_props.len() >= 3
+            && vertex_props[0].1 == 4
+            && vertex_props[1].1 == 4
+            && vertex_props[2].1 == 4
+        {
+            let max_sample = (vertex_count as usize).min(256);
+            for i in 0..max_sample {
+                let off = hdr_end + i * vertex_stride;
+                if off + 12 > bytes.len() {
+                    break;
+                }
+                let x = f32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]);
+                let y = f32::from_le_bytes([
+                    bytes[off + 4],
+                    bytes[off + 5],
+                    bytes[off + 6],
+                    bytes[off + 7],
+                ]);
+                let z = f32::from_le_bytes([
+                    bytes[off + 8],
+                    bytes[off + 9],
+                    bytes[off + 10],
+                    bytes[off + 11],
+                ]);
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    mn[0] = mn[0].min(x);
+                    mn[1] = mn[1].min(y);
+                    mn[2] = mn[2].min(z);
+                    mx[0] = mx[0].max(x);
+                    mx[1] = mx[1].max(y);
+                    mx[2] = mx[2].max(z);
+                    sampled += 1;
+                }
+            }
+        } else if fmt_kind == "ascii"
+            && let Ok(body_txt) = std::str::from_utf8(&bytes[hdr_end..bytes.len().min(hdr_end + 65_536)])
+        {
+            for line in body_txt.lines().take((vertex_count as usize).min(256)) {
+                let mut it = line.split_whitespace();
+                if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next())
+                    && let (Ok(x), Ok(y), Ok(z)) =
+                        (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+                    && x.is_finite()
+                    && y.is_finite()
+                    && z.is_finite()
+                {
+                    mn[0] = mn[0].min(x);
+                    mn[1] = mn[1].min(y);
+                    mn[2] = mn[2].min(z);
+                    mx[0] = mx[0].max(x);
+                    mx[1] = mx[1].max(y);
+                    mx[2] = mx[2].max(z);
+                    sampled += 1;
+                }
+            }
+        }
+        if sampled > 0 {
+            centroid = Some([
+                0.5 * (mn[0] + mx[0]),
+                0.5 * (mn[1] + mx[1]),
+                0.5 * (mn[2] + mx[2]),
+            ]);
+        }
+    }
+
+    let scene_tag = if is_gaussian_splat { "3dgs_splats" } else { "mesh" };
+    let mut out = vec![RawExtractedSpan {
+        format: "ply_3dgs",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "spatial_3d",
+        label: format!("ply:header:{scene_tag}:{vertex_count}v"),
+        summary_text: format!(
+            "PLY {scene_tag} header (format={fmt_kind}, vertices={vertex_count}, faces={face_count}, props={}) in {path}",
+            vertex_props.len()
+        ),
+        byte_start: 0,
+        byte_end: hdr_end as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![
+            (vertex_count as f32).ln_1p(),
+            (face_count as f32).ln_1p(),
+            vertex_props.len() as f32,
+        ],
+        spatial_xyz: centroid,
+        matter_tags: vec![
+            "medium:ply_3dgs".to_string(),
+            format!("ply_kind:{scene_tag}"),
+            format!("ply_encoding:{fmt_kind}"),
+        ],
+    }];
+
+    if logical_size > hdr_end as u64 {
+        out.push(RawExtractedSpan {
+            format: "ply_3dgs",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "spatial_3d",
+            label: format!("ply:{scene_tag}:{vertex_count}"),
+            summary_text: format!(
+                "PLY {scene_tag} payload ({vertex_count} primitives, {} B) in {path}",
+                logical_size - (hdr_end as u64)
+            ),
+            byte_start: hdr_end as u64,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(vertex_count as f32).ln_1p(), vertex_stride as f32],
+            spatial_xyz: centroid,
+            matter_tags: vec![
+                "medium:ply_3dgs".to_string(),
+                format!("ply_kind:{scene_tag}"),
+            ],
+        });
+    }
+    out
+}
+
+// ── 39. Khronos KTX 2.0 WebGPU / Vulkan / XR Mipmap Texture (`.ktx2`) ─────────
+
+fn extract_ktx2_gpu_tex_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, logical_size)) = world_rt.read_effective_range(world, path, 0, 4096)? else {
+        return Ok(Vec::new());
+    };
+    if hdr.len() < 80 || !hdr.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
+        return Ok(Vec::new());
+    }
+    let rd32 = |off: usize| -> u32 {
+        u32::from_le_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]])
+    };
+    let rd64 = |off: usize| -> u64 {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&hdr[off..off + 8]);
+        u64::from_le_bytes(a)
+    };
+    let vk_format = rd32(12);
+    let width = rd32(20);
+    let height = rd32(24).max(1);
+    let depth = rd32(28).max(1);
+    let layers = rd32(32).max(1);
+    let faces = rd32(36).max(1);
+    let levels = rd32(40).max(1) as usize;
+    let supercomp = rd32(44);
+    let supercomp_name = match supercomp {
+        0 => "none",
+        1 => "basislz",
+        2 => "zstd",
+        3 => "zlib",
+        _ => "custom",
+    };
+
+    let idx_end = (80 + levels.saturating_mul(24)).min(hdr.len());
+    let mut out = vec![RawExtractedSpan {
+        format: "ktx2_gpu_tex",
+        modality: MorphicModality::Image,
+        modality_label: "image_frame",
+        label: format!("ktx2:header:{width}x{height}:mips{levels}"),
+        summary_text: format!(
+            "Khronos KTX2 GPU texture ({width}x{height}x{depth}, vkFormat={vk_format}, levels={levels}, faces={faces}, layers={layers}, supercomp={supercomp_name}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: idx_end as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![width as f32, height as f32, levels as f32, vk_format as f32],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:ktx2_gpu_tex".to_string(),
+            format!("supercomp:{supercomp_name}"),
+            format!("vk_format:{vk_format}"),
+        ],
+    }];
+
+    for lvl in 0..levels.min(max_spans.saturating_sub(1)) {
+        let base = 80 + lvl * 24;
+        if base + 24 > hdr.len() {
+            break;
+        }
+        let b_off = rd64(base);
+        let b_len = rd64(base + 8);
+        let uncomp_len = rd64(base + 16);
+        let b_end = b_off.saturating_add(b_len).min(logical_size);
+        if b_off < logical_size && b_end > b_off {
+            let lw = (width >> lvl.min(31)).max(1);
+            let lh = (height >> lvl.min(31)).max(1);
+            out.push(RawExtractedSpan {
+                format: "ktx2_gpu_tex",
+                modality: MorphicModality::Image,
+                modality_label: "image_frame",
+                label: format!("ktx2:mip{lvl}:{lw}x{lh}"),
+                summary_text: format!(
+                    "KTX2 mipmap LOD {lvl} ({lw}x{lh}, {b_len} B compressed, {uncomp_len} B GPU upload) in {path}"
+                ),
+                byte_start: b_off,
+                byte_end: b_end,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: vec![lw as f32, lh as f32, (b_len as f32).ln_1p()],
+                sensor: Vec::new(),
+                spatial_xyz: None,
+                matter_tags: vec![
+                    "medium:ktx2_gpu_tex".to_string(),
+                    format!("mip_level:{lvl}"),
+                ],
+            });
+        }
+    }
+    Ok(out)
+}
+
+// ── 40. Pixar OpenUSD Binary Crate 3D Scene Graph (`.usdc`) ───────────────────
+
+fn extract_usdc_openusd_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, logical_size)) = world_rt.read_effective_range(world, path, 0, 88)? else {
+        return Ok(Vec::new());
+    };
+    if hdr.len() < 24 || &hdr[0..8] != b"PXR-USDC" {
+        return Ok(Vec::new());
+    }
+    let vmaj = hdr[8];
+    let vmin = hdr[9];
+    let vpat = hdr[10];
+    let mut toc_arr = [0u8; 8];
+    toc_arr.copy_from_slice(&hdr[16..24]);
+    let toc_off = u64::from_le_bytes(toc_arr);
+
+    let mut out = vec![RawExtractedSpan {
+        format: "usdc_openusd",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "spatial_3d",
+        label: format!("usdc:bootstrap:v{vmaj}.{vmin}.{vpat}"),
+        summary_text: format!(
+            "Pixar OpenUSD Crate bootstrap header (v{vmaj}.{vmin}.{vpat}, toc_offset={toc_off}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr.len().min(88) as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![vmaj as f32, vmin as f32, (logical_size as f32).ln_1p()],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:usdc_openusd".to_string(),
+            format!("crate_version:{vmaj}.{vmin}.{vpat}"),
+        ],
+    }];
+
+    if toc_off >= 24
+        && toc_off + 8 <= logical_size
+        && let Ok(Some((toc_buf, _))) = world_rt.read_effective_range(world, path, toc_off, 4096)
+        && toc_buf.len() >= 8
+    {
+        let mut sc_arr = [0u8; 8];
+        sc_arr.copy_from_slice(&toc_buf[0..8]);
+        let sec_cnt = (u64::from_le_bytes(sc_arr) as usize).min(64);
+        for si in 0..sec_cnt {
+            if out.len() >= max_spans {
+                break;
+            }
+            let base = 8 + si * 32;
+            if base + 32 > toc_buf.len() {
+                break;
+            }
+            let raw_name = &toc_buf[base..base + 16];
+            let nul_pos = raw_name.iter().position(|&b| b == 0).unwrap_or(16);
+            let sname = String::from_utf8_lossy(&raw_name[..nul_pos]).to_string();
+            let mut st_a = [0u8; 8];
+            let mut sz_a = [0u8; 8];
+            st_a.copy_from_slice(&toc_buf[base + 16..base + 24]);
+            sz_a.copy_from_slice(&toc_buf[base + 24..base + 32]);
+            let s_start = u64::from_le_bytes(st_a);
+            let s_size = u64::from_le_bytes(sz_a);
+            let s_end = s_start.saturating_add(s_size).min(logical_size);
+            if !sname.is_empty() && s_start < logical_size && s_end > s_start {
+                out.push(RawExtractedSpan {
+                    format: "usdc_openusd",
+                    modality: MorphicModality::PhysicalSensor,
+                    modality_label: "spatial_3d",
+                    label: format!("usdc:section:{sname}"),
+                    summary_text: format!(
+                        "OpenUSD Crate section '{sname}' ({s_size} B at offset {s_start}) in {path}"
+                    ),
+                    byte_start: s_start,
+                    byte_end: s_end,
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: Vec::new(),
+                    sensor: vec![(s_size as f32).ln_1p(), si as f32],
+                    spatial_xyz: None,
+                    matter_tags: vec![
+                        "medium:usdc_openusd".to_string(),
+                        format!("usd_section:{sname}"),
+                    ],
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ── 41 & 42. Genomics BAM (`.bam`) & BCF2 Variants (`.bcf`) + BGZF Blocks ─────
+
+fn is_bgzf_magic(b: &[u8]) -> bool {
+    b.len() >= 18
+        && b[0..4] == [0x1F, 0x8B, 0x08, 0x04]
+        && b[12..16] == [b'B', b'C', 0x02, 0x00]
+}
+
+fn extract_bgzf_block_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    fmt: &'static str,
+    prefix: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut blk_no = 0usize;
+    while pos + 18 <= bytes.len() && out.len() < max_spans {
+        if bytes[pos..pos + 4] != [0x1F, 0x8B, 0x08, 0x04] {
+            break;
+        }
+        let xlen = u16::from_le_bytes([bytes[pos + 10], bytes[pos + 11]]) as usize;
+        if pos + 12 + xlen + 8 > bytes.len() {
+            break;
+        }
+        let mut bsize_opt: Option<usize> = None;
+        let mut xp = pos + 12;
+        let xend = pos + 12 + xlen;
+        while xp + 4 <= xend {
+            let si1 = bytes[xp];
+            let si2 = bytes[xp + 1];
+            let slen = u16::from_le_bytes([bytes[xp + 2], bytes[xp + 3]]) as usize;
+            if si1 == b'B' && si2 == b'C' && slen == 2 && xp + 6 <= xend {
+                let bsize_m1 = u16::from_le_bytes([bytes[xp + 4], bytes[xp + 5]]) as usize;
+                bsize_opt = Some(bsize_m1 + 1);
+                break;
+            }
+            xp += 4 + slen;
+        }
+        let Some(bsize) = bsize_opt else {
+            break;
+        };
+        if bsize < 20 || pos + bsize > bytes.len() {
+            break;
+        }
+        let isize_off = pos + bsize - 4;
+        let uncomp_isize = u32::from_le_bytes([
+            bytes[isize_off],
+            bytes[isize_off + 1],
+            bytes[isize_off + 2],
+            bytes[isize_off + 3],
+        ]);
+        blk_no += 1;
+        out.push(RawExtractedSpan {
+            format: fmt,
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "genomic_alignment",
+            label: format!("{prefix}:bgzf_block:{blk_no}"),
+            summary_text: format!(
+                "{prefix} BGZF block #{blk_no} (compressed={bsize} B, uncompressed={uncomp_isize} B) in {path}"
+            ),
+            byte_start: pos as u64,
+            byte_end: ((pos + bsize) as u64).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![bsize as f32, uncomp_isize as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                format!("medium:{fmt}"),
+                format!("bgzf_block:{blk_no}"),
+            ],
+        });
+        pos += bsize;
+    }
+    out
+}
+
+fn extract_bam_genomics_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if is_bgzf_magic(bytes) {
+        return extract_bgzf_block_spans(bytes, logical_size, path, "bam_genomics", "bam", max_spans);
+    }
+    if bytes.len() < 12 || !bytes.starts_with(b"BAM\x01") {
+        return Vec::new();
+    }
+    let l_text = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    if 8 + l_text + 4 > bytes.len() {
+        return Vec::new();
+    }
+    let mut pos = 8 + l_text;
+    let n_ref = u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+        as usize;
+    pos += 4;
+    let mut ref_names: Vec<String> = Vec::new();
+    for _ in 0..n_ref.min(256) {
+        if pos + 4 > bytes.len() {
+            break;
+        }
+        let l_name =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        pos += 4;
+        if l_name == 0 || pos + l_name + 4 > bytes.len() {
+            break;
+        }
+        let rname = String::from_utf8_lossy(&bytes[pos..pos + l_name - 1]).to_string();
+        ref_names.push(rname);
+        pos += l_name + 4;
+    }
+
+    let hdr_end = pos as u64;
+    let mut out = vec![RawExtractedSpan {
+        format: "bam_genomics",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "genomic_alignment",
+        label: format!("bam:header:{n_ref}refs"),
+        summary_text: format!(
+            "BAM v1 genomics alignment header (references={n_ref}, sam_header_bytes={l_text}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![n_ref as f32, l_text as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:bam_genomics".to_string(),
+            format!("n_ref:{n_ref}"),
+        ],
+    }];
+
+    let mut rec_no = 0usize;
+    while pos + 36 <= bytes.len() && out.len() < max_spans {
+        let blk_sz =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        if blk_sz < 32 || pos + 4 + blk_sz > bytes.len() {
+            break;
+        }
+        let ref_id = i32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]);
+        let g_pos = i32::from_le_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
+        let mapq = bytes[pos + 13];
+        let chrom = if ref_id >= 0 {
+            ref_names
+                .get(ref_id as usize)
+                .cloned()
+                .unwrap_or_else(|| format!("ref{ref_id}"))
+        } else {
+            "unmapped".to_string()
+        };
+        rec_no += 1;
+        out.push(RawExtractedSpan {
+            format: "bam_genomics",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "genomic_alignment",
+            label: format!("bam:aln:{rec_no}:{chrom}:{g_pos}"),
+            summary_text: format!(
+                "BAM alignment #{rec_no} at {chrom}:{} (MAPQ={mapq}, {blk_sz} B) in {path}",
+                g_pos + 1
+            ),
+            byte_start: pos as u64,
+            byte_end: ((pos + 4 + blk_sz) as u64).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![g_pos as f32, f32::from(mapq), blk_sz as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:bam_genomics".to_string(),
+                format!("chrom:{chrom}"),
+            ],
+        });
+        pos += 4 + blk_sz;
+    }
+    out
+}
+
+fn extract_bcf2_variants_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if is_bgzf_magic(bytes) {
+        return extract_bgzf_block_spans(
+            bytes,
+            logical_size,
+            path,
+            "bcf2_variants",
+            "bcf2",
+            max_spans,
+        );
+    }
+    if bytes.len() < 9 || !(bytes.starts_with(b"BCF\x02\x02") || bytes.starts_with(b"BCF\x02\x01"))
+    {
+        return Vec::new();
+    }
+    let vmaj = bytes[3];
+    let vmin = bytes[4];
+    let l_text = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+    if 9 + l_text > bytes.len() {
+        return Vec::new();
+    }
+    let mut pos = 9 + l_text;
+    let mut out = vec![RawExtractedSpan {
+        format: "bcf2_variants",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "genomic_variant",
+        label: format!("bcf:header:v{vmaj}.{vmin}"),
+        summary_text: format!(
+            "BCF v{vmaj}.{vmin} binary variant header (vcf_header_bytes={l_text}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: pos as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![l_text as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:bcf2_variants".to_string(),
+            format!("bcf_version:{vmaj}.{vmin}"),
+        ],
+    }];
+
+    let mut var_idx = 0usize;
+    while pos + 32 <= bytes.len() && out.len() < max_spans {
+        let l_shared =
+            u32::from_le_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]])
+                as usize;
+        let l_indiv =
+            u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]])
+                as usize;
+        let rec_len = 8usize.saturating_add(l_shared).saturating_add(l_indiv);
+        if l_shared < 24 || pos + rec_len > bytes.len() {
+            break;
+        }
+        let chrom_id = i32::from_le_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+        ]);
+        let g_pos = i32::from_le_bytes([
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ]);
+        let rlen = i32::from_le_bytes([
+            bytes[pos + 16],
+            bytes[pos + 17],
+            bytes[pos + 18],
+            bytes[pos + 19],
+        ]);
+        let qual_raw = f32::from_le_bytes([
+            bytes[pos + 20],
+            bytes[pos + 21],
+            bytes[pos + 22],
+            bytes[pos + 23],
+        ]);
+        let qual = if qual_raw.is_finite() { qual_raw } else { 0.0 };
+        var_idx += 1;
+        out.push(RawExtractedSpan {
+            format: "bcf2_variants",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "genomic_variant",
+            label: format!("bcf:var:{var_idx}:chr{chrom_id}:{}", g_pos + 1),
+            summary_text: format!(
+                "BCF2 variant #{var_idx} at contig={chrom_id} pos={} rlen={rlen} QUAL={qual:.1} ({rec_len} B) in {path}",
+                g_pos + 1
+            ),
+            byte_start: pos as u64,
+            byte_end: ((pos + rec_len) as u64).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![g_pos as f32, rlen as f32, qual],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:bcf2_variants".to_string(),
+                format!("contig:{chrom_id}"),
+            ],
+        });
+        pos += rec_len;
+    }
+    out
+}
+
+// ── 43. IEEE 1364 VCD RTL / Verilog / FPGA Simulation Waveform (`.vcd`) ───────
+
+fn is_vcd_waveform_magic(b: &[u8]) -> bool {
+    let head = &b[..b.len().min(1024)];
+    let Ok(s) = std::str::from_utf8(head) else {
+        return false;
+    };
+    (s.contains("$timescale") || s.contains("$date") || s.contains("$version"))
+        && (s.contains("$var") || s.contains("$scope") || s.contains("$enddefinitions"))
+}
+
+fn extract_vcd_waveform_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    if !text.contains("$enddefinitions") && !text.contains("$var") {
+        return Vec::new();
+    }
+    let mut var_count = 0usize;
+    let mut timescale_label = "1ns".to_string();
+    let mut hdr_end_byte = bytes.len();
+
+    if let Some(ed_pos) = text.find("$enddefinitions") {
+        let after = &text[ed_pos..];
+        let end_rel = after.find("$end").map(|p| p + 4).unwrap_or(15);
+        hdr_end_byte = (ed_pos + end_rel).min(bytes.len());
+        while hdr_end_byte < bytes.len()
+            && matches!(bytes[hdr_end_byte], b'\r' | b'\n' | b' ' | b'\t')
+        {
+            hdr_end_byte += 1;
+        }
+    }
+    let hdr_txt = &text[..hdr_end_byte];
+    let toks: Vec<&str> = hdr_txt.split_whitespace().collect();
+    let mut ti = 0usize;
+    while ti < toks.len() {
+        if toks[ti] == "$timescale" && ti + 1 < toks.len() && toks[ti + 1] != "$end" {
+            timescale_label = if ti + 2 < toks.len() && toks[ti + 2] != "$end" {
+                format!("{}{}", toks[ti + 1], toks[ti + 2])
+            } else {
+                toks[ti + 1].to_string()
+            };
+        } else if toks[ti] == "$var" {
+            var_count += 1;
+        }
+        ti += 1;
+    }
+
+    let mut out = vec![RawExtractedSpan {
+        format: "vcd_waveform",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "rtl_waveform",
+        label: format!("vcd:header:{var_count}signals:{timescale_label}"),
+        summary_text: format!(
+            "IEEE 1364 VCD RTL simulation header (signals={var_count}, timescale={timescale_label}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_end_byte.max(1) as u64,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![var_count as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:vcd_waveform".to_string(),
+            format!("timescale:{timescale_label}"),
+        ],
+    }];
+
+    // Slice value-change body at `#<sim_tick>` timestamp markers
+    if hdr_end_byte < bytes.len() && out.len() < max_spans {
+        let mut cur_off = hdr_end_byte;
+        let mut win_start_off: Option<usize> = None;
+        let mut win_start_tick: u64 = 0;
+        let mut last_tick: u64 = 0;
+        let mut transitions: usize = 0;
+        let mut win_idx = 0usize;
+
+        for raw_line in text[hdr_end_byte..].split_inclusive('\n') {
+            let trimmed = raw_line.trim();
+            if let Some(tick_str) = trimmed.strip_prefix('#')
+                && let Ok(tick) = tick_str.parse::<u64>()
+            {
+                if let Some(ws) = win_start_off
+                    && cur_off > ws
+                    && transitions >= 4
+                    && out.len() < max_spans
+                {
+                    win_idx += 1;
+                    out.push(RawExtractedSpan {
+                        format: "vcd_waveform",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "rtl_waveform",
+                        label: format!("vcd:window:{win_idx}:t{win_start_tick}_{tick}"),
+                        summary_text: format!(
+                            "VCD waveform window #{win_idx} (#{win_start_tick}..#{tick}, {transitions} signal transitions) in {path}"
+                        ),
+                        byte_start: ws as u64,
+                        byte_end: (cur_off as u64).min(logical_size),
+                        t_start_ms: win_start_tick,
+                        t_end_ms: tick.max(win_start_tick + 1),
+                        media_duration_ms: tick.max(win_start_tick + 1),
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![transitions as f32, (tick - win_start_tick) as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec!["medium:vcd_waveform".to_string()],
+                    });
+                    win_start_off = Some(cur_off);
+                    win_start_tick = tick;
+                    transitions = 0;
+                } else if win_start_off.is_none() {
+                    win_start_off = Some(cur_off);
+                    win_start_tick = tick;
+                }
+                last_tick = tick;
+            } else if !trimmed.is_empty() && !trimmed.starts_with('$') {
+                transitions += 1;
+            }
+            cur_off += raw_line.len();
+        }
+
+        let final_ws = win_start_off.unwrap_or(hdr_end_byte);
+        if bytes.len() > final_ws && out.len() < max_spans {
+            win_idx += 1;
+            let end_t = last_tick.max(win_start_tick + 1);
+            out.push(RawExtractedSpan {
+                format: "vcd_waveform",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "rtl_waveform",
+                label: format!("vcd:window:{win_idx}:t{win_start_tick}_{end_t}"),
+                summary_text: format!(
+                    "VCD waveform window #{win_idx} (#{win_start_tick}..#{end_t}, {transitions} signal transitions) in {path}"
+                ),
+                byte_start: final_ws as u64,
+                byte_end: logical_size,
+                t_start_ms: win_start_tick,
+                t_end_ms: end_t,
+                media_duration_ms: end_t,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![transitions as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:vcd_waveform".to_string()],
+            });
+        }
     }
     out
 }

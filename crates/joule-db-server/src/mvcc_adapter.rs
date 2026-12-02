@@ -723,42 +723,57 @@ impl MvccTableStorage {
         }
 
         // Wave Leader loop: drain up to 64 concurrent followers per wave!
+        // Uncontended `c=1` fast path: `q.waiters` was empty on entry, so execute Wave 1
+        // immediately without re-acquiring `combiner_queue` beforehand!
         let mut my_result: Option<QueryResult<(DeferredBatchSync, PendingEqShardBatch)>> = None;
-        loop {
-            let drained: Vec<CombinerWaiter> = {
-                let mut q = crate::lock_util::mutex_lock(&self.combiner_queue);
-                if leader_self.is_none() && q.waiters.is_empty() {
-                    q.leader_active = false;
-                    break;
-                }
+        let mut initial_drained: Vec<CombinerWaiter> = Vec::new();
+        {
+            let mut q = crate::lock_util::mutex_lock(&self.combiner_queue);
+            if !q.waiters.is_empty() {
                 let take_n = q.waiters.len().min(63);
-                q.waiters.drain(..take_n).collect()
-            };
-
+                initial_drained = q.waiters.drain(..take_n).collect();
+            }
+        }
+        let mut cur_drained = initial_drained;
+        loop {
             let has_self = leader_self.is_some();
-            let mut wave_entries: Vec<(MvccTransaction, CombinerPayload)> =
-                Vec::with_capacity(usize::from(has_self) + drained.len());
-            let mut follower_slots: Vec<Arc<CombinerSlot>> = Vec::with_capacity(drained.len());
-            if let Some(me) = leader_self.take() {
-                wave_entries.push(me);
-            }
-            for w in drained {
-                wave_entries.push((w.tx, w.payload));
-                follower_slots.push(w.slot);
+            if cur_drained.is_empty() && has_self {
+                if let Some(me) = leader_self.take() {
+                    my_result = self.execute_flat_wave(vec![me]).into_iter().next();
+                }
+            } else {
+                let mut wave_entries: Vec<(MvccTransaction, CombinerPayload)> =
+                    Vec::with_capacity(usize::from(has_self) + cur_drained.len());
+                let mut follower_slots: Vec<Arc<CombinerSlot>> =
+                    Vec::with_capacity(cur_drained.len());
+                if let Some(me) = leader_self.take() {
+                    wave_entries.push(me);
+                }
+                for w in cur_drained {
+                    wave_entries.push((w.tx, w.payload));
+                    follower_slots.push(w.slot);
+                }
+                let mut wave_results = self.execute_flat_wave(wave_entries).into_iter();
+                if has_self {
+                    my_result = wave_results.next();
+                }
+                for (slot, res) in follower_slots.into_iter().zip(wave_results) {
+                    {
+                        let mut g = crate::lock_util::mutex_lock(&slot.res);
+                        *g = Some(res);
+                    }
+                    slot.ready.store(true, Ordering::Release);
+                    slot.cvar.notify_one();
+                }
             }
 
-            let mut wave_results = self.execute_flat_wave(wave_entries).into_iter();
-            if has_self {
-                my_result = wave_results.next();
+            let mut q = crate::lock_util::mutex_lock(&self.combiner_queue);
+            if q.waiters.is_empty() {
+                q.leader_active = false;
+                break;
             }
-            for (slot, res) in follower_slots.into_iter().zip(wave_results) {
-                {
-                    let mut g = crate::lock_util::mutex_lock(&slot.res);
-                    *g = Some(res);
-                }
-                slot.ready.store(true, Ordering::Release);
-                slot.cvar.notify_one();
-            }
+            let take_n = q.waiters.len().min(64);
+            cur_drained = q.waiters.drain(..take_n).collect();
         }
 
         my_result.unwrap_or_else(|| {
@@ -928,9 +943,19 @@ impl MvccTableStorage {
         table: &str,
         predicate: Option<&Expression>,
     ) -> QueryResult<Vec<(Vec<u8>, MvccRecord)>> {
+        self.resolve_session_candidates_with_params(session_id, table, predicate, &[])
+    }
+
+    fn resolve_session_candidates_with_params(
+        &self,
+        session_id: &str,
+        table: &str,
+        predicate: Option<&Expression>,
+        params: &[serde_json::Value],
+    ) -> QueryResult<Vec<(Vec<u8>, MvccRecord)>> {
         if let Some(pred) = predicate {
             if let Some((eq_col, eq_val)) =
-                crate::amorphic_adapter::extract_conjunct_eq_predicate(pred)
+                crate::amorphic_adapter::extract_conjunct_eq_predicate_with_params(pred, params)
             {
                 if let Some(indexed_rows) = self
                     .amorphic
@@ -1502,12 +1527,17 @@ impl MvccTableStorage {
     ) -> QueryResult<usize> {
         match session_id {
             Some(sid) => {
-                let candidates = self.resolve_session_candidates(sid, table, predicate)?;
+                let candidates =
+                    self.resolve_session_candidates_with_params(sid, table, predicate, params)?;
                 let mut updated = 0;
                 for (key, record) in candidates {
                     let row = record.to_row_data();
                     let matches = predicate
-                        .map(|p| evaluate_mvcc_predicate(&row, p))
+                        .map(|p| {
+                            crate::amorphic_adapter::evaluate_mvcc_predicate_with_params(
+                                &row, p, params,
+                            )
+                        })
                         .unwrap_or(true);
 
                     if matches {

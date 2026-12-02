@@ -3621,7 +3621,7 @@ dependencies = [
 
 [[package]]
 name = "inv-auth"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "inv-crypto"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "aws-lc-rs",
  "base32",
@@ -3677,7 +3677,7 @@ dependencies = [
 
 [[package]]
 name = "inv-energy"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "chrono",
@@ -3703,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "inv-energy-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "thiserror 2.0.21",
@@ -3711,11 +3711,11 @@ dependencies = [
 
 [[package]]
 name = "inv-hdc-core"
-version = "0.36.0"
+version = "0.37.0"
 
 [[package]]
 name = "inv-identity"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "ed25519-dalek",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "inv-mcp-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "async-trait",
  "serde",
@@ -3739,7 +3739,7 @@ dependencies = [
 
 [[package]]
 name = "inv-pqcrypto"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ed25519-dalek",
  "fips204",
@@ -3756,7 +3756,7 @@ dependencies = [
 
 [[package]]
 name = "inv-telemetry"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "dashmap",
@@ -3769,7 +3769,7 @@ dependencies = [
 
 [[package]]
 name = "inv-vm-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "base32",
  "bytes",
@@ -3927,7 +3927,7 @@ dependencies = [
 
 [[package]]
 name = "joule-ane-rt"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "block2",
  "half",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-amorphic"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "bytemuck",
@@ -3966,7 +3966,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-branch"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "flate2",
@@ -3981,7 +3981,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-browser"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -4011,7 +4011,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-c"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "joule-db-core",
  "joule-db-local",
@@ -4021,7 +4021,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-client"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4031,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "aes-gcm",
  "dashmap",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-crdt"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4056,7 +4056,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-domains"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "bincode",
  "criterion",
@@ -4069,7 +4069,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-edge"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "ahash 0.8.15",
  "aligned",
@@ -4082,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-energy"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "core-foundation 0.10.1",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-features"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "joule-db-core",
  "serde",
@@ -4110,7 +4110,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-gpu"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "bytemuck",
  "joule-db-core",
@@ -4124,7 +4124,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-hdc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "bytemuck",
  "criterion",
@@ -4142,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-langgraph"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "joule-db-amorphic",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-ledger"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "axum",
  "blake3",
@@ -4176,7 +4176,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-local"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "crc32fast",
  "fs2",
@@ -4197,7 +4197,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-odbc"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "crc32fast",
  "serde",
@@ -4206,7 +4206,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-query"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "arrow",
  "base64 0.23.1",
@@ -4230,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-server"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "arrow",
@@ -4325,14 +4325,14 @@ dependencies = [
 
 [[package]]
 name = "joule-db-ternary"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "joule-db-viz"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -4342,7 +4342,7 @@ dependencies = [
 
 [[package]]
 name = "joule-db-weights"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "joule-db-core",
  "memmap2",
@@ -4355,7 +4355,7 @@ dependencies = [
 
 [[package]]
 name = "joule-energy"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "joule-db-energy",
@@ -4368,7 +4368,7 @@ dependencies = [
 
 [[package]]
 name = "joule-energy-rt"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "core-foundation 0.10.1",
  "core-foundation-sys",
@@ -4379,7 +4379,7 @@ dependencies = [
 
 [[package]]
 name = "joule-metal-rt"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "metal",
  "thiserror 2.0.21",
@@ -4387,7 +4387,7 @@ dependencies = [
 
 [[package]]
 name = "joule-runtime"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "jouledb-cli"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4435,7 +4435,7 @@ dependencies = [
 
 [[package]]
 name = "jpb-core"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "chrono",
  "ciborium",
@@ -4481,7 +4481,7 @@ dependencies = [
 
 [[package]]
 name = "jwp"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -7035,7 +7035,7 @@ dependencies = [
 
 [[package]]
 name = "sigql"
-version = "0.36.0"
+version = "0.37.0"
 dependencies = [
  "approx",
  "arrow",

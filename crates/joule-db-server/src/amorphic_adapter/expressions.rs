@@ -9,32 +9,55 @@ pub(super) struct AmorphicExprEval;
 
 /// Evaluate a SQL WHERE predicate against a `RowData` (shared with `MvccTableStorage`).
 pub(crate) fn evaluate_mvcc_predicate(row: &RowData, predicate: &Expression) -> bool {
-    AmorphicExprEval::evaluate_predicate(row, predicate)
+    AmorphicExprEval::evaluate_predicate_with_params(row, predicate, &[])
+}
+
+/// Evaluate a parameterized SQL WHERE predicate against a `RowData` (`$1`, `$2`, ...).
+pub(crate) fn evaluate_mvcc_predicate_with_params(
+    row: &RowData,
+    predicate: &Expression,
+    params: &[serde_json::Value],
+) -> bool {
+    AmorphicExprEval::evaluate_predicate_with_params(row, predicate, params)
 }
 
 impl AmorphicExprEval {
     /// Evaluate a simple WHERE predicate against row data.
     pub(super) fn evaluate_predicate(row: &RowData, predicate: &Expression) -> bool {
+        Self::evaluate_predicate_with_params(row, predicate, &[])
+    }
+
+    /// Evaluate a WHERE predicate against row data with optional `$1..$n` parameters.
+    pub(super) fn evaluate_predicate_with_params(
+        row: &RowData,
+        predicate: &Expression,
+        params: &[serde_json::Value],
+    ) -> bool {
         match predicate {
             Expression::Binary { left, op, right } => match op {
                 Operator::And => {
-                    Self::evaluate_predicate(row, left) && Self::evaluate_predicate(row, right)
+                    Self::evaluate_predicate_with_params(row, left, params)
+                        && Self::evaluate_predicate_with_params(row, right, params)
                 }
                 Operator::Or => {
-                    Self::evaluate_predicate(row, left) || Self::evaluate_predicate(row, right)
+                    Self::evaluate_predicate_with_params(row, left, params)
+                        || Self::evaluate_predicate_with_params(row, right, params)
                 }
                 _ => {
-                    let left_val = Self::eval_expr(row, left);
-                    let right_val = Self::eval_expr(row, right);
+                    let left_val = Self::eval_expr_with_params(row, left, params);
+                    let right_val = Self::eval_expr_with_params(row, right, params);
                     compare_values(&left_val, &right_val, op)
                 }
             },
             Expression::Unary {
                 op: UnaryOperator::Not,
                 expr,
-            } => !Self::evaluate_predicate(row, expr),
+            } => !Self::evaluate_predicate_with_params(row, expr, params),
             Expression::IsNull { expr, negated } => {
-                let is_null = matches!(Self::eval_expr(row, expr), AstValue::Null);
+                let is_null = matches!(
+                    Self::eval_expr_with_params(row, expr, params),
+                    AstValue::Null
+                );
                 if *negated { !is_null } else { is_null }
             }
             Expression::In {
@@ -42,9 +65,9 @@ impl AmorphicExprEval {
                 list,
                 negated,
             } => {
-                let val = Self::eval_expr(row, expr);
+                let val = Self::eval_expr_with_params(row, expr, params);
                 let found = list.iter().any(|item| {
-                    let item_val = Self::eval_expr(row, item);
+                    let item_val = Self::eval_expr_with_params(row, item, params);
                     compare_values(&val, &item_val, &Operator::Eq)
                 });
                 if *negated { !found } else { found }
@@ -55,9 +78,9 @@ impl AmorphicExprEval {
                 high,
                 negated,
             } => {
-                let val = Self::eval_expr(row, expr);
-                let low_val = Self::eval_expr(row, low);
-                let high_val = Self::eval_expr(row, high);
+                let val = Self::eval_expr_with_params(row, expr, params);
+                let low_val = Self::eval_expr_with_params(row, low, params);
+                let high_val = Self::eval_expr_with_params(row, high, params);
                 let in_range = compare_values(&val, &low_val, &Operator::Ge)
                     && compare_values(&val, &high_val, &Operator::Le);
                 if *negated { !in_range } else { in_range }
@@ -68,7 +91,7 @@ impl AmorphicExprEval {
                 negated,
                 case_insensitive,
             } => {
-                let val = Self::eval_expr(row, expr);
+                let val = Self::eval_expr_with_params(row, expr, params);
                 let val_str = match &val {
                     AstValue::String(s) => s.clone(),
                     AstValue::Null => return if *negated { true } else { false },
@@ -87,32 +110,41 @@ impl AmorphicExprEval {
                 let matched = like_match(&text, &pat);
                 if *negated { !matched } else { matched }
             }
-            _ => {
-                // Try evaluating the expression -- if it returns a Bool, use it
-                match Self::eval_expr(row, predicate) {
-                    AstValue::Bool(b) => b,
-                    AstValue::Null => false,
-                    _ => true, // Non-boolean non-null values pass through
-                }
-            }
+            _ => match Self::eval_expr_with_params(row, predicate, params) {
+                AstValue::Bool(b) => b,
+                AstValue::Null => false,
+                _ => true,
+            },
         }
     }
 
     /// Evaluate an expression to a value, given a row context
     pub(super) fn eval_expr(row: &RowData, expr: &Expression) -> AstValue {
+        Self::eval_expr_with_params(row, expr, &[])
+    }
+
+    pub(super) fn eval_expr_with_params(
+        row: &RowData,
+        expr: &Expression,
+        params: &[serde_json::Value],
+    ) -> AstValue {
         match expr {
             Expression::Column(name) => row.get(name).cloned().unwrap_or(AstValue::Null),
             Expression::QualifiedColumn { column, .. } => {
                 row.get(column).cloned().unwrap_or(AstValue::Null)
             }
             Expression::Literal(v) => v.clone(),
+            Expression::Parameter(idx) => idx
+                .checked_sub(1)
+                .and_then(|i| params.get(i))
+                .map_or(AstValue::Null, crate::json_ops::json_to_ast_value),
             Expression::Binary { left, op, right } => {
-                let l = Self::eval_expr(row, left);
-                let r = Self::eval_expr(row, right);
+                let l = Self::eval_expr_with_params(row, left, params);
+                let r = Self::eval_expr_with_params(row, right, params);
                 Self::eval_arithmetic(&l, &r, op)
             }
             Expression::Unary { op, expr } => {
-                let val = Self::eval_expr(row, expr);
+                let val = Self::eval_expr_with_params(row, expr, params);
                 match op {
                     UnaryOperator::Neg => match val {
                         AstValue::Int(n) => AstValue::Int(-n),

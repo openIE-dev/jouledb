@@ -50,12 +50,14 @@ pub mod gremlin;
 #[cfg(feature = "timeseries")]
 pub mod timeseries;
 
+pub mod abacus_bandit;
 pub mod acorn_rabitq;
 pub mod adaptive;
 pub mod analytic_benchmarks;
 pub mod columnar;
 pub mod conformance_oracle;
 pub mod dbsp;
+pub mod dbsp_join_ivm;
 pub mod execution;
 pub mod executor;
 pub mod free_join;
@@ -68,6 +70,7 @@ pub mod morsel_spill;
 pub mod palimpzest;
 pub mod planner;
 pub mod prepared;
+pub mod reg_expr_vm;
 pub mod rel_rfm;
 pub mod secdb_napa;
 pub mod semantic_cascade;

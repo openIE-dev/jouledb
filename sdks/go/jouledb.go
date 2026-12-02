@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.36.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.37.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.36.0"
+const Version = "0.37.0"
 
-// Client connects to a JouleDB v0.36.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.37.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -328,7 +328,7 @@ func (c *Client) StatWorldDirectoryTree(ctx context.Context, world, prefix strin
 	return out, err
 }
 
-// ListWorldBinaryFormats lists all 35 zero-tag binary software formats natively indexed by BinaryMediaCAS.
+// ListWorldBinaryFormats lists all 43 zero-tag binary software formats natively indexed by BinaryMediaCAS.
 func (c *Client) ListWorldBinaryFormats(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/worlds/formats", nil, &out)
@@ -452,6 +452,66 @@ func (c *Client) PprIncrementalDelta(ctx context.Context, session string, addedE
 		"added_edges":   addedEdges,
 		"removed_edges": removedEdges,
 		"top_k":         topK,
+	}, &out)
+	return out, err
+}
+
+// RegVmEval compiles & evaluates arithmetic projections in the 512-lane L1 SSA Register VM with CSE & peephole fusion.
+func (c *Client) RegVmEval(ctx context.Context, expressions, filters, table string, columns map[string][]float64) (map[string]any, error) {
+	body := map[string]any{
+		"expressions": expressions,
+		"columns":     columns,
+	}
+	if filters != "" {
+		body["filters"] = filters
+	}
+	if table != "" {
+		body["table"] = table
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/sql/reg-vm/eval", body, &out)
+	return out, err
+}
+
+// DbspJoinDeltaInit initializes a stateful Bilinear DBSP Z-set incremental join-aggregate IVM session.
+func (c *Client) DbspJoinDeltaInit(ctx context.Context, session, measureOp string, initialLeft, initialRight []map[string]any, verifyExact bool) (map[string]any, error) {
+	if measureOp == "" {
+		measureOp = "product"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/join-delta/init", map[string]any{
+		"session":       session,
+		"measure_op":    measureOp,
+		"initial_left":  initialLeft,
+		"initial_right": initialRight,
+		"verify_exact":  verifyExact,
+	}, &out)
+	return out, err
+}
+
+// DbspJoinDeltaApply applies signed Z-set tuple deltas via exact bilinear DBSP join identity.
+func (c *Client) DbspJoinDeltaApply(ctx context.Context, session string, deltaLeft, deltaRight []map[string]any, verifyExact bool) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/join-delta/apply", map[string]any{
+		"session":      session,
+		"delta_left":   deltaLeft,
+		"delta_right":  deltaRight,
+		"verify_exact": verifyExact,
+	}, &out)
+	return out, err
+}
+
+// AbacusCalibrate calibrates & queries the Abacus UCB1-Tuned online multi-armed bandit semantic operator router.
+func (c *Client) AbacusCalibrate(ctx context.Context, session string, arms, observations []map[string]any, minQuality float64) (map[string]any, error) {
+	if minQuality <= 0 {
+		minQuality = 0.85
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/semantic/abacus/calibrate", map[string]any{
+		"session":      session,
+		"arms":         arms,
+		"observations": observations,
+		"min_quality":  minQuality,
 	}, &out)
 	return out, err
 }

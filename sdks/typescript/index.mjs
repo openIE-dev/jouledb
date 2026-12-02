@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.36.0
+ * @openie/jouledb v0.37.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.36.0";
+export const VERSION = "0.37.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -600,6 +600,51 @@ export class JouleDBClient {
       added_edges: options.addedEdges ?? options.added_edges ?? [],
       removed_edges: options.removedEdges ?? options.removed_edges ?? [],
       top_k: options.topK ?? options.top_k ?? 10,
+    });
+  }
+
+  /** Compile & evaluate arithmetic projections in 512-lane L1 SSA Register VM with CSE & peephole fusion. */
+  async regVmEval(expressions, options = {}) {
+    return this._request("POST", "/api/v1/sql/reg-vm/eval", {
+      expressions,
+      filters: options.filters ?? null,
+      columns: options.columns ?? {},
+      table: options.table ?? null,
+    });
+  }
+
+  /** Initialize a stateful Bilinear DBSP Z-set incremental join-aggregate IVM session. */
+  async dbspJoinDeltaInit(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/join-delta/init", {
+      session,
+      measure_op: options.measureOp ?? options.measure_op ?? "product",
+      use_right_group_key: options.useRightGroupKey ?? options.use_right_group_key ?? true,
+      initial_left: options.initialLeft ?? options.initial_left ?? [],
+      initial_right: options.initialRight ?? options.initial_right ?? [],
+      verify_exact: options.verifyExact ?? options.verify_exact ?? true,
+    });
+  }
+
+  /** Apply signed Z-set tuple deltas via exact bilinear DBSP join identity. */
+  async dbspJoinDeltaApply(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/join-delta/apply", {
+      session,
+      delta_left: options.deltaLeft ?? options.delta_left ?? [],
+      delta_right: options.deltaRight ?? options.delta_right ?? [],
+      verify_exact: options.verifyExact ?? options.verify_exact ?? true,
+    });
+  }
+
+  /** Calibrate & query the Abacus UCB1-Tuned online multi-armed bandit semantic operator router. */
+  async abacusCalibrate(session, options = {}) {
+    return this._request("POST", "/api/v1/semantic/abacus/calibrate", {
+      session,
+      exploration_c: options.explorationC ?? options.exploration_c ?? null,
+      arms: options.arms ?? [],
+      observations: options.observations ?? [],
+      min_quality: options.minQuality ?? options.min_quality ?? 0.85,
+      max_joules: options.maxJoules ?? options.max_joules ?? null,
+      max_cost_usd: options.maxCostUsd ?? options.max_cost_usd ?? null,
     });
   }
 }

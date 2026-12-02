@@ -412,9 +412,12 @@ pub(super) fn extract_eq_predicate(expr: &Expression) -> Option<(String, AstValu
     extract_eq_predicate_with_params(expr, &[])
 }
 
-/// Extract a `field = literal` condition from either a direct equality or an `AND` conjunction.
-pub(crate) fn extract_conjunct_eq_predicate(expr: &Expression) -> Option<(String, AstValue)> {
-    if let Some(eq) = extract_eq_predicate(expr) {
+/// Extract a `field = literal_or_param` condition from either a direct equality or an `AND` conjunction.
+pub(crate) fn extract_conjunct_eq_predicate_with_params(
+    expr: &Expression,
+    params: &[serde_json::Value],
+) -> Option<(String, AstValue)> {
+    if let Some(eq) = extract_eq_predicate_with_params(expr, params) {
         return Some(eq);
     }
     if let Expression::Binary {
@@ -423,10 +426,15 @@ pub(crate) fn extract_conjunct_eq_predicate(expr: &Expression) -> Option<(String
         right,
     } = expr
     {
-        return extract_conjunct_eq_predicate(left)
-            .or_else(|| extract_conjunct_eq_predicate(right));
+        return extract_conjunct_eq_predicate_with_params(left, params)
+            .or_else(|| extract_conjunct_eq_predicate_with_params(right, params));
     }
     None
+}
+
+/// Extract a `field = literal` condition from either a direct equality or an `AND` conjunction.
+pub(crate) fn extract_conjunct_eq_predicate(expr: &Expression) -> Option<(String, AstValue)> {
+    extract_conjunct_eq_predicate_with_params(expr, &[])
 }
 
 fn extract_scalar_literal(expr: &Expression) -> Option<AstValue> {

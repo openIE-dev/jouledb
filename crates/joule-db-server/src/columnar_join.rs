@@ -144,38 +144,109 @@ impl ColRel {
         if !self.col_is_int(&rc) {
             return false;
         }
+        let total = self.total_rows();
+        if total == 0 {
+            return true;
+        }
         if let ColRel::Disk(dt) = self
             && let Some(&ci) = dt.col_index.get(&rc)
         {
+            if let Some(cached) = dt.cached_col_unique_int(ci) {
+                return cached;
+            }
             let mut ranges: Vec<(i64, i64)> = Vec::with_capacity(dt.segments.len());
             let mut zm_dense_ok = true;
+            let mut global_lo = i64::MAX;
+            let mut global_hi = i64::MIN;
+            let mut zm_bounds_ok = true;
             for seg in &dt.segments {
                 if seg.len == 0 {
                     continue;
                 }
                 let cm = &seg.cols[ci];
                 if cm.null_count != 0 {
+                    dt.set_cached_col_unique_int(ci, false);
                     return false;
                 }
-                if let (Some(lo), Some(hi)) = (cm.min_int(seg.len), cm.max_int(seg.len))
-                    && (hi as i128) - (lo as i128) + 1 == (seg.len as i128)
-                {
-                    ranges.push((lo, hi));
+                if let (Some(lo), Some(hi)) = (cm.min_int(seg.len), cm.max_int(seg.len)) {
+                    let seg_span = (hi as i128) - (lo as i128) + 1;
+                    // Pigeonhole Principle: `seg.len` integers in `[lo..=hi]` cannot be unique if `seg_span < seg.len`!
+                    if seg_span < (seg.len as i128) {
+                        dt.set_cached_col_unique_int(ci, false);
+                        return false;
+                    }
+                    global_lo = global_lo.min(lo);
+                    global_hi = global_hi.max(hi);
+                    if seg_span == (seg.len as i128) {
+                        ranges.push((lo, hi));
+                    } else {
+                        zm_dense_ok = false;
+                    }
                 } else {
                     zm_dense_ok = false;
+                    zm_bounds_ok = false;
                     break;
                 }
+            }
+            if zm_bounds_ok
+                && global_lo <= global_hi
+                && ((global_hi as i128) - (global_lo as i128) + 1) < (total as i128)
+            {
+                dt.set_cached_col_unique_int(ci, false);
+                return false;
             }
             if zm_dense_ok {
                 ranges.sort_unstable_by_key(|r| r.0);
                 if ranges.windows(2).all(|w| w[0].1 < w[1].0) {
+                    dt.set_cached_col_unique_int(ci, true);
                     return true;
                 }
             }
-        }
-        let total = self.total_rows();
-        if total == 0 {
-            return true;
+            if total > 2_000_000 {
+                return false;
+            }
+            if zm_bounds_ok
+                && global_lo <= global_hi
+                && (0..=64_000_000).contains(&((global_hi as i128) - (global_lo as i128)))
+            {
+                let span = ((global_hi as i128) - (global_lo as i128)) as usize;
+                let nwords = (span + 64) / 64;
+                let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..nwords)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect();
+                let dup_or_err = std::sync::atomic::AtomicBool::new(false);
+                let col_refs = [rc.as_str()];
+                (0..dt.segments.len()).into_par_iter().for_each(|si| {
+                    if dup_or_err.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let Some(seg) = self.load_segment(si, &col_refs) else {
+                        dup_or_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    let Some(Col::Int(ints, nulls)) = seg.tc().cols.get(&rc) else {
+                        dup_or_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    if !nulls.is_empty() && nulls.iter().any(|&b| b) {
+                        dup_or_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    }
+                    for i in 0..ints.len() {
+                        let bit = (ints.at(i) - global_lo) as usize;
+                        let mask = 1u64 << (bit & 63);
+                        let prev = atomic_words[bit >> 6]
+                            .fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+                        if (prev & mask) != 0 {
+                            dup_or_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+                let is_uniq = !dup_or_err.load(std::sync::atomic::Ordering::Relaxed);
+                dt.set_cached_col_unique_int(ci, is_uniq);
+                return is_uniq;
+            }
         }
         if total > 2_000_000 {
             return false;
@@ -249,6 +320,55 @@ impl ColRel {
                 Some((lo, hi))
             }
             ColRel::PreFilteredSegs(_) => None,
+        }
+    }
+
+    fn col_int_bounds_any(&self, col_name: &str) -> Option<(i64, i64)> {
+        let rc = self.resolve_col_name(col_name)?;
+        match self {
+            ColRel::Disk(dt) => dt.global_int_bounds_any(&rc),
+            ColRel::Mem(tc) => {
+                if tc.len == 0 || tc.len > 2_000_000 {
+                    return None;
+                }
+                let Col::Int(ints, nulls) = tc.cols.get(&rc)? else {
+                    return None;
+                };
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                let mut any = false;
+                for i in 0..ints.len() {
+                    if !nl(nulls, i) {
+                        let v = ints.at(i);
+                        lo = lo.min(v);
+                        hi = hi.max(v);
+                        any = true;
+                    }
+                }
+                any.then_some((lo, hi))
+            }
+            ColRel::PreFilteredSegs(pf) => {
+                if pf.total_rows == 0 || pf.total_rows > 2_000_000 {
+                    return None;
+                }
+                let mut lo = i64::MAX;
+                let mut hi = i64::MIN;
+                let mut any = false;
+                for tc in &pf.segs {
+                    let Col::Int(ints, nulls) = tc.cols.get(&rc)? else {
+                        return None;
+                    };
+                    for i in 0..ints.len() {
+                        if !nl(nulls, i) {
+                            let v = ints.at(i);
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                            any = true;
+                        }
+                    }
+                }
+                any.then_some((lo, hi))
+            }
         }
     }
 
@@ -1205,6 +1325,40 @@ impl DenseKeyBits {
             popcnt,
             words,
         })
+    }
+
+    fn from_atomic_words(base_lo: i64, atomic_words: Vec<std::sync::atomic::AtomicU64>) -> Self {
+        let mut words: Vec<u64> = atomic_words
+            .into_iter()
+            .map(std::sync::atomic::AtomicU64::into_inner)
+            .collect();
+        let Some(first_w) = words.iter().position(|&w| w != 0) else {
+            return Self {
+                min_key: 1,
+                max_key: 0,
+                popcnt: 0,
+                words: Vec::new(),
+            };
+        };
+        let last_w = words.iter().rposition(|&w| w != 0).unwrap_or(first_w);
+        let popcnt: usize = words[first_w..=last_w]
+            .iter()
+            .map(|w| w.count_ones() as usize)
+            .sum();
+        let min_key = base_lo + (first_w as i64) * 64;
+        let max_key = base_lo
+            + (last_w as i64) * 64
+            + (63 - (words[last_w].leading_zeros() as i64));
+        words.truncate(last_w + 1);
+        if first_w > 0 {
+            words.drain(..first_w);
+        }
+        Self {
+            min_key,
+            max_key,
+            popcnt,
+            words,
+        }
     }
 
     #[inline]
@@ -5901,6 +6055,20 @@ fn try_compute_outer_domain_set(
     scan_distinct_int_keys(&outer_rels[ri].rel, &kcol, &local_filters[ri])
 }
 
+fn set_atomic_bit_ttas(
+    atomic_words: &[std::sync::atomic::AtomicU64],
+    base_lo: i64,
+    k: i64,
+) {
+    let bit = (k - base_lo) as usize;
+    let w_idx = bit >> 6;
+    let mask = 1u64 << (bit & 63);
+    let aw = &atomic_words[w_idx];
+    if (aw.load(std::sync::atomic::Ordering::Relaxed) & mask) == 0 {
+        aw.fetch_or(mask, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn scan_distinct_int_keys(
     rel: &ColRel,
     key_col: &str,
@@ -5909,6 +6077,97 @@ fn scan_distinct_int_keys(
     let resolved_k = rel.resolve_col_name(key_col)?;
     let col_refs: [&str; 1] = [resolved_k.as_str()];
     let n_segs = rel.num_segments();
+
+    if let Some((lo, hi)) = rel.col_int_bounds_any(&resolved_k) {
+        let span = (hi as i128) - (lo as i128);
+        if (0..=64_000_000).contains(&span) {
+            let nwords = ((span as usize) + 64) / 64;
+            let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..nwords)
+                .map(|_| std::sync::atomic::AtomicU64::new(0))
+                .collect();
+            let any_err = std::sync::atomic::AtomicBool::new(false);
+            (0..n_segs).into_par_iter().for_each(|si| {
+                if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                    return;
+                }
+                if filters.is_empty() {
+                    let Some(seg) = rel.load_segment(si, &col_refs) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    let tc = seg.tc();
+                    if tc.len == 0 {
+                        return;
+                    }
+                    let Some(Col::Int(ints, nulls)) = tc.cols.get(&resolved_k) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    if nulls.is_empty() {
+                        match ints {
+                            Ints::I32(sl) => {
+                                for &v in sl.iter().take(tc.len) {
+                                    set_atomic_bit_ttas(&atomic_words, lo, v as i64);
+                                }
+                            }
+                            Ints::I64(sl) => {
+                                for &v in sl.iter().take(tc.len) {
+                                    set_atomic_bit_ttas(&atomic_words, lo, v);
+                                }
+                            }
+                            Ints::I16(sl) => {
+                                for &v in sl.iter().take(tc.len) {
+                                    set_atomic_bit_ttas(&atomic_words, lo, v as i64);
+                                }
+                            }
+                            Ints::I8(sl) => {
+                                for &v in sl.iter().take(tc.len) {
+                                    set_atomic_bit_ttas(&atomic_words, lo, v as i64);
+                                }
+                            }
+                        }
+                    } else {
+                        for ri in 0..tc.len {
+                            if !nl(nulls, ri) {
+                                set_atomic_bit_ttas(&atomic_words, lo, ints.at(ri));
+                            }
+                        }
+                    }
+                } else {
+                    let Some(loaded) = rel.load_filtered_segment(si, &col_refs, filters) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    let Some((seg, sel)) = loaded else {
+                        return;
+                    };
+                    let Some(Col::Int(ints, nulls)) = seg.tc().cols.get(&resolved_k) else {
+                        any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    if nulls.is_empty() {
+                        for &r in &sel {
+                            set_atomic_bit_ttas(&atomic_words, lo, ints.at(r as usize));
+                        }
+                    } else {
+                        for &r in &sel {
+                            let ri = r as usize;
+                            if !nl(nulls, ri) {
+                                set_atomic_bit_ttas(&atomic_words, lo, ints.at(ri));
+                            }
+                        }
+                    }
+                }
+            });
+            if !any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return Some(IntKeySet::Dense(Arc::new(DenseKeyBits::from_atomic_words(
+                    lo,
+                    atomic_words,
+                ))));
+            }
+        }
+    }
+
     let parts: Option<Vec<Vec<i64>>> = (0..n_segs)
         .into_par_iter()
         .map(|si| {
@@ -5947,6 +6206,73 @@ fn scan_distinct_int_keys_multi(
     let col_refs: Vec<&str> = resolved.iter().map(String::as_str).collect();
     let m = resolved.len();
     let n_segs = rel.num_segments();
+
+    let all_bounds: Option<Vec<(i64, usize)>> = resolved
+        .iter()
+        .map(|rk| {
+            let (lo, hi) = rel.col_int_bounds_any(rk)?;
+            let span = (hi as i128) - (lo as i128);
+            (0..=64_000_000)
+                .contains(&span)
+                .then_some((lo, ((span as usize) + 64) / 64))
+        })
+        .collect();
+    if let Some(bounds) = all_bounds {
+        let multi_words: Vec<Vec<std::sync::atomic::AtomicU64>> = bounds
+            .iter()
+            .map(|&(_, nw)| {
+                (0..nw)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect()
+            })
+            .collect();
+        let any_err = std::sync::atomic::AtomicBool::new(false);
+        (0..n_segs).into_par_iter().for_each(|si| {
+            if any_err.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let Some(loaded) = rel.load_filtered_segment(si, &col_refs, filters) else {
+                any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                return;
+            };
+            let Some((seg, sel)) = loaded else {
+                return;
+            };
+            let tc = seg.tc();
+            for (ci, rk) in resolved.iter().enumerate() {
+                let Some(Col::Int(ints, nulls)) = tc.cols.get(rk) else {
+                    any_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return;
+                };
+                let lo = bounds[ci].0;
+                let aw_slice = &multi_words[ci];
+                if nulls.is_empty() {
+                    for &r in &sel {
+                        set_atomic_bit_ttas(aw_slice, lo, ints.at(r as usize));
+                    }
+                } else {
+                    for &r in &sel {
+                        let ri = r as usize;
+                        if !nl(nulls, ri) {
+                            set_atomic_bit_ttas(aw_slice, lo, ints.at(ri));
+                        }
+                    }
+                }
+            }
+        });
+        if !any_err.load(std::sync::atomic::Ordering::Relaxed) {
+            return Some(
+                bounds
+                    .into_iter()
+                    .zip(multi_words)
+                    .map(|((lo, _), aw)| {
+                        IntKeySet::Dense(Arc::new(DenseKeyBits::from_atomic_words(lo, aw)))
+                    })
+                    .collect(),
+            );
+        }
+    }
+
     let parts: Option<Vec<Vec<Vec<i64>>>> = (0..n_segs)
         .into_par_iter()
         .map(|si| {
@@ -8875,6 +9201,7 @@ enum FlatNumOp {
     Add,
     Sub,
     Mul,
+    ColMulOneMinus(usize, usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -8962,6 +9289,50 @@ impl FlatNumProg {
                 push(prog, FlatNumOp::Neg)
             }
             JoinExpr::Arith(l, op @ (Operator::Add | Operator::Sub | Operator::Mul), r) => {
+                let probe_f64_slice = |e: &JoinExpr| -> Option<&'a [f64]> {
+                    let JoinExpr::Slot(si) = e else { return None };
+                    let SlotSource::Probe(pci) = *slot_srcs.get(*si)? else {
+                        return None;
+                    };
+                    match *pcols.get(pci)? {
+                        Col::Float(vals, nulls) if nulls.is_empty() => Some(vals.as_slice()),
+                        _ => None,
+                    }
+                };
+                let is_lit_one = |e: &JoinExpr| -> bool {
+                    matches!(e, JoinExpr::LitInt(1))
+                        || matches!(e, JoinExpr::LitFloat(f) if (*f - 1.0).abs() == 0.0)
+                };
+                if *op == Operator::Mul {
+                    let one_minus = |e: &JoinExpr| -> Option<&'a [f64]> {
+                        match e {
+                            JoinExpr::Arith(ll, Operator::Sub, rr) if is_lit_one(ll) => {
+                                probe_f64_slice(rr)
+                            }
+                            _ => None,
+                        }
+                    };
+                    let pair = probe_f64_slice(l)
+                        .zip(one_minus(r))
+                        .or_else(|| one_minus(l).zip(probe_f64_slice(r)).map(|(b, a)| (a, b)));
+                    if let Some((sa, sb)) = pair {
+                        prog.has_float = true;
+                        let mut intern = |sl: &'a [f64]| -> usize {
+                            let ptr = sl.as_ptr();
+                            f64_cols
+                                .iter()
+                                .position(|s| s.as_ptr() == ptr)
+                                .unwrap_or_else(|| {
+                                    let p = f64_cols.len();
+                                    f64_cols.push(sl);
+                                    p
+                                })
+                        };
+                        let ca = intern(sa);
+                        let cb = intern(sb);
+                        return push(prog, FlatNumOp::ColMulOneMinus(ca, cb));
+                    }
+                }
                 Self::emit(l, slot_srcs, pcols, f64_cols, i64_cols, prog)?;
                 Self::emit(r, slot_srcs, pcols, f64_cols, i64_cols, prog)?;
                 push(
@@ -9010,6 +9381,10 @@ impl FlatNumProg {
                 FlatNumOp::Mul => {
                     sp -= 1;
                     stk[sp - 1] *= stk[sp];
+                }
+                FlatNumOp::ColMulOneMinus(ca, cb) => {
+                    stk[sp] = f64_cols[ca][r_idx] * (1.0 - f64_cols[cb][r_idx]);
+                    sp += 1;
                 }
             }
         }
@@ -9090,6 +9465,7 @@ enum JoinFlatNumOp {
     Mul,
     BranchSelectMask(usize),
     ProbeSelectMask(usize),
+    ProbeMulOneMinus(usize, usize),
 }
 
 type BranchDictMask<'a> = (u8, &'a [u32], Vec<u8>, u8);
@@ -9237,6 +9613,49 @@ impl JoinFlatNumProg {
             }
             JoinExpr::Arith(l, op @ (Operator::Add | Operator::Sub | Operator::Mul), r) => {
                 prog.int_exact_in_f64 = false;
+                let probe_f64_slice = |e: &JoinExpr| -> Option<&'a [f64]> {
+                    let JoinExpr::Slot(si) = e else { return None };
+                    let SlotSource::Probe(pci) = *slot_srcs.get(*si)? else {
+                        return None;
+                    };
+                    match *pcols.get(pci)? {
+                        Col::Float(vals, nulls) if nulls.is_empty() => Some(vals.as_slice()),
+                        _ => None,
+                    }
+                };
+                let is_lit_one = |e: &JoinExpr| -> bool {
+                    matches!(e, JoinExpr::LitInt(1))
+                        || matches!(e, JoinExpr::LitFloat(f) if (*f - 1.0).abs() == 0.0)
+                };
+                if *op == Operator::Mul {
+                    let one_minus = |e: &JoinExpr| -> Option<&'a [f64]> {
+                        match e {
+                            JoinExpr::Arith(ll, Operator::Sub, rr) if is_lit_one(ll) => {
+                                probe_f64_slice(rr)
+                            }
+                            _ => None,
+                        }
+                    };
+                    let pair = probe_f64_slice(l)
+                        .zip(one_minus(r))
+                        .or_else(|| one_minus(l).zip(probe_f64_slice(r)).map(|(b, a)| (a, b)));
+                    if let Some((sa, sb)) = pair {
+                        prog.has_float = true;
+                        let mut intern = |sl: &'a [f64]| -> usize {
+                            let ptr = sl.as_ptr();
+                            pf64.iter()
+                                .position(|s| s.as_ptr() == ptr)
+                                .unwrap_or_else(|| {
+                                    let p = pf64.len();
+                                    pf64.push(sl);
+                                    p
+                                })
+                        };
+                        let ca = intern(sa);
+                        let cb = intern(sb);
+                        return push(prog, JoinFlatNumOp::ProbeMulOneMinus(ca, cb));
+                    }
+                }
                 Self::emit(
                     l, slot_srcs, pcols, branches, pf64, pi64, bf64, bi64, bmasks, pmasks, prog,
                 )?;
@@ -9379,6 +9798,10 @@ impl CompiledJoinFlatAggPlan<'_> {
                 JoinFlatNumOp::Mul => {
                     sp -= 1;
                     stk[sp - 1] *= stk[sp];
+                }
+                JoinFlatNumOp::ProbeMulOneMinus(ca, cb) => {
+                    stk[sp] = pf64[ca][r_idx] * (1.0 - pf64[cb][r_idx]);
+                    sp += 1;
                 }
                 JoinFlatNumOp::BranchSelectMask(mi) => {
                     sp -= 1;
@@ -9759,6 +10182,69 @@ fn build_snowflake_branch(
         }
         let n_segs = rels[node].rel.num_segments();
         let fk_refs = [resolved_fk.as_str()];
+        if let Some((lo, hi)) = rels[node].rel.col_int_bounds_any(&resolved_fk) {
+            let span = (hi as i128) - (lo as i128);
+            if (0..=64_000_000).contains(&span) {
+                let nwords = ((span as usize) + 64) / 64;
+                let atomic_words: Vec<std::sync::atomic::AtomicU64> = (0..nwords)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect();
+                let total_fk = std::sync::atomic::AtomicUsize::new(0);
+                let abort = std::sync::atomic::AtomicBool::new(false);
+                let max_fk = 4_000_000usize.min(child_total_rows / 2);
+                (0..n_segs).into_par_iter().for_each(|si| {
+                    if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    let Some(loaded) = rels[node]
+                        .rel
+                        .load_filtered_segment(si, &fk_refs, filters)
+                    else {
+                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    let Some((seg, sel)) = loaded else {
+                        return;
+                    };
+                    let Some(Col::Int(ints, nulls)) = seg.tc().cols.get(&resolved_fk) else {
+                        abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return;
+                    };
+                    let mut seg_cnt = 0usize;
+                    if nulls.is_empty() {
+                        seg_cnt = sel.len();
+                        let prev_tot = total_fk.fetch_add(seg_cnt, std::sync::atomic::Ordering::Relaxed);
+                        if prev_tot + seg_cnt > max_fk {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                        for &r_u32 in &sel {
+                            set_atomic_bit_ttas(&atomic_words, lo, ints.at(r_u32 as usize));
+                        }
+                    } else {
+                        for &r_u32 in &sel {
+                            let ri = r_u32 as usize;
+                            if !nl(nulls, ri) {
+                                seg_cnt += 1;
+                                set_atomic_bit_ttas(&atomic_words, lo, ints.at(ri));
+                            }
+                        }
+                        let prev_tot = total_fk.fetch_add(seg_cnt, std::sync::atomic::Ordering::Relaxed);
+                        if prev_tot + seg_cnt > max_fk {
+                            abort.store(true, std::sync::atomic::Ordering::Relaxed);
+                            return;
+                        }
+                    }
+                });
+                if abort.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+                return Some(IntKeySet::Dense(Arc::new(DenseKeyBits::from_atomic_words(
+                    lo,
+                    atomic_words,
+                ))));
+            }
+        }
         let seg_keys: Vec<Vec<i64>> = (0..n_segs)
             .into_par_iter()
             .map(|si| {

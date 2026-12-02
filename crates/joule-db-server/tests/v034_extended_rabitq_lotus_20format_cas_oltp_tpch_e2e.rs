@@ -293,17 +293,20 @@ async fn test_v034_extended_rabitq_lotus_cascade_20_format_cas_named_pgwire_and_
         studio_html.contains("v0.34.0")
             || studio_html.contains("v0.35.0")
             || studio_html.contains("v0.36.0")
+            || studio_html.contains("v0.37.0")
     );
     assert!(
         studio_html.contains("108 Tools")
             || studio_html.contains("112 Tools")
             || studio_html.contains("116 Tools")
+            || studio_html.contains("120 Tools")
     );
     assert!(studio_html.contains("btn-world-bin-formats"));
     assert!(
         studio_html.contains("20 formats")
             || studio_html.contains("27 formats")
             || studio_html.contains("35 formats")
+            || studio_html.contains("43 formats")
     );
 
     let dir = tempfile::tempdir().expect("tempdir");

@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.36.0.
+/// Official async .NET client for JouleDB v0.37.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.36.0";
+    public const string SdkVersion = "0.37.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -122,6 +122,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> PprIncrementalDeltaAsync(string session, ulong[][]? addedEdges = null, ulong[][]? removedEdges = null, int topK = 10, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/graphrag/ppr-incremental/delta", new { session, added_edges = addedEdges ?? Array.Empty<ulong[]>(), removed_edges = removedEdges ?? Array.Empty<ulong[]>(), top_k = topK }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> RegVmEvalAsync(string expressions, Dictionary<string, double[]>? columns = null, string? filters = null, string? table = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/sql/reg-vm/eval", new { expressions, filters, columns = columns ?? new Dictionary<string, double[]>(), table }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspJoinDeltaInitAsync(string session, object? initialLeft = null, object? initialRight = null, string measureOp = "product", bool verifyExact = true, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/join-delta/init", new { session, measure_op = measureOp, initial_left = initialLeft ?? Array.Empty<object>(), initial_right = initialRight ?? Array.Empty<object>(), verify_exact = verifyExact }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspJoinDeltaApplyAsync(string session, object? deltaLeft = null, object? deltaRight = null, bool verifyExact = true, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/join-delta/apply", new { session, delta_left = deltaLeft ?? Array.Empty<object>(), delta_right = deltaRight ?? Array.Empty<object>(), verify_exact = verifyExact }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> AbacusCalibrateAsync(string session, object? arms = null, object? observations = null, double minQuality = 0.85, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/semantic/abacus/calibrate", new { session, arms = arms ?? Array.Empty<object>(), observations = observations ?? Array.Empty<object>(), min_quality = minQuality }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

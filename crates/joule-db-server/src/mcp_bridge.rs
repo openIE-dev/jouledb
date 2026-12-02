@@ -850,6 +850,10 @@ impl DatabaseToolHandler {
             "vector.acorn_rabitq_search" => self.handle_vector_acorn_rabitq_search(&request),
             "graph.ppr_incremental_init" => self.handle_graph_ppr_incremental_init(&request),
             "graph.ppr_incremental_delta" => self.handle_graph_ppr_incremental_delta(&request),
+            "sql.reg_vm_eval" => self.handle_sql_reg_vm_eval(&request),
+            "dbsp.join_delta_init" => self.handle_dbsp_join_delta_init(&request),
+            "dbsp.join_delta_apply" => self.handle_dbsp_join_delta_apply(&request),
+            "semantic.abacus_calibrate" => self.handle_semantic_abacus_calibrate(&request),
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -3617,6 +3621,229 @@ impl DatabaseToolHandler {
                 "receipt": receipt,
             }),
         )
+    }
+
+    fn handle_sql_reg_vm_eval(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(exprs) = request.arguments.get("expressions").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `expressions`");
+        };
+        let outputs = match joule_db_query::reg_expr_vm::RegExprAst::parse_named_outputs(exprs) {
+            Ok(o) => o,
+            Err(e) => return Self::missing(&request.id, &e),
+        };
+        let flts = match request
+            .arguments
+            .get("filters")
+            .and_then(|v| v.as_str())
+            .map(joule_db_query::reg_expr_vm::RegExprAst::parse_filter_specs)
+            .transpose()
+        {
+            Ok(f) => f.unwrap_or_default(),
+            Err(e) => return Self::missing(&request.id, &e),
+        };
+        let prog = match joule_db_query::reg_expr_vm::CompiledRegProgram::compile(&outputs, &flts) {
+            Ok(p) => p,
+            Err(e) => return Self::missing(&request.id, &e),
+        };
+        let mut cols_map: std::collections::BTreeMap<String, Vec<f64>> = request
+            .arguments
+            .get("columns")
+            .and_then(|v| serde_json::from_value::<std::collections::BTreeMap<String, Vec<f64>>>(v.clone()).ok())
+            .map(|m| m.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect())
+            .unwrap_or_default();
+
+        if cols_map.is_empty()
+            && let Some(tbl) = request.arguments.get("table").and_then(|v| v.as_str())
+        {
+            let safe_tbl: String = tbl
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            let col_list = prog.column_names.join(", ");
+            match self.query_executor.execute(&crate::query::QueryRequest {
+                sql: format!("SELECT {col_list} FROM {safe_tbl}"),
+                ..Default::default()
+            }) {
+                Ok(scan) => {
+                    for (ci, cn) in prog.column_names.iter().enumerate() {
+                        let mut vec_col = Vec::with_capacity(scan.rows.len());
+                        for r in &scan.rows {
+                            let v = r
+                                .get(ci)
+                                .and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|k| k as f64)))
+                                .unwrap_or(0.0);
+                            vec_col.push(v);
+                        }
+                        cols_map.insert(cn.clone(), vec_col);
+                    }
+                }
+                Err(e) => return Self::missing(&request.id, &e.message),
+            }
+        }
+        match prog.eval_aggregate_sum(&cols_map) {
+            Ok(summary) => ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::json!({
+                    "ok": true,
+                    "summary": summary,
+                }),
+            )
+            .with_energy(0.00012),
+            Err(e) => Self::missing(&request.id, &e),
+        }
+    }
+
+    fn handle_dbsp_join_delta_init(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session_name) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let mop = request
+            .arguments
+            .get("measure_op")
+            .and_then(|v| v.as_str())
+            .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+            .unwrap_or_default();
+        let use_r = request
+            .arguments
+            .get("use_right_group_key")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let init_l: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple> = request
+            .arguments
+            .get("initial_left")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let init_r: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple> = request
+            .arguments
+            .get("initial_right")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let verify = request
+            .arguments
+            .get("verify_exact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut sess = joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, use_r);
+        let receipt = sess.apply_deltas(&init_l, &init_r, verify);
+        let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+        wreg.insert(session_name.to_string(), sess);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.0001)
+    }
+
+    fn handle_dbsp_join_delta_apply(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session_name) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let dl: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple> = request
+            .arguments
+            .get("delta_left")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let dr: Vec<joule_db_query::dbsp_join_ivm::DbspZTuple> = request
+            .arguments
+            .get("delta_right")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let verify = request
+            .arguments
+            .get("verify_exact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let mut wreg = rt.dbsp_join_ivm.write().unwrap_or_else(|p| p.into_inner());
+        let Some(sess) = wreg.get_mut(session_name) else {
+            return Self::missing(
+                &request.id,
+                &format!("DBSP join session '{session_name}' not found"),
+            );
+        };
+        let receipt = sess.apply_deltas(&dl, &dr, verify);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.00009)
+    }
+
+    fn handle_semantic_abacus_calibrate(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session_name) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let exp_c = request
+            .arguments
+            .get("exploration_c")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.8);
+        let arms: Vec<joule_db_query::abacus_bandit::AbacusArmSpec> = request
+            .arguments
+            .get("arms")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let obs: Vec<joule_db_query::abacus_bandit::AbacusObservation> = request
+            .arguments
+            .get("observations")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let min_q = request
+            .arguments
+            .get("min_quality")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.85)
+            .clamp(0.0, 1.0);
+        let max_j = request.arguments.get("max_joules").and_then(|v| v.as_f64());
+        let max_c = request.arguments.get("max_cost_usd").and_then(|v| v.as_f64());
+
+        let mut wreg = rt.abacus_bandit.write().unwrap_or_else(|p| p.into_inner());
+        let sess = wreg
+            .entry(session_name.to_string())
+            .or_insert_with(|| joule_db_query::abacus_bandit::AbacusBanditSession::new(exp_c));
+        if let Some(c) = request.arguments.get("exploration_c").and_then(|v| v.as_f64()) {
+            sess.exploration_c = c.clamp(0.05, 4.0);
+        }
+        if !arms.is_empty() {
+            sess.upsert_arms(&arms);
+        }
+        let accepted = if !obs.is_empty() {
+            sess.observe_batch(&obs)
+        } else {
+            0
+        };
+        let Some(rec) = sess.recommend(min_q, max_j, max_c) else {
+            return Self::missing(
+                &request.id,
+                "Abacus bandit session has zero registered operator arms",
+            );
+        };
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "session": session_name,
+                "observations_accepted": accepted,
+                "recommendation": rec,
+            }),
+        )
+        .with_energy(0.00008)
     }
 
     fn handle_world_stat_directory_tree(&self, request: &ToolCallRequest) -> ToolCallResponse {

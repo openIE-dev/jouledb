@@ -1939,6 +1939,12 @@ enum FlatVColOp {
     Add,
     Sub,
     Mul,
+    /// Fused `fcols[a] * (1.0 - fcols[b])` (`TPC-H Q01` `disc_price`, `Q06`, `Q15`).
+    MulOneMinus(u8, u8),
+    /// Fused `top *= 1.0 - fcols[c]`.
+    MulOneMinusTop(u8),
+    /// Fused `top *= 1.0 + fcols[c]` (`TPC-H Q01` `charge`).
+    MulOnePlusTop(u8),
 }
 
 /// Non-recursive stack bytecode for non-null `VCol` float arithmetic (`Q01`, `Q06`, `Q15`),
@@ -1972,23 +1978,67 @@ impl<'a> FlatVColF64Prog<'a> {
         Some(())
     }
 
+    fn intern_fcol(&mut self, vals: &'a [f64]) -> Option<u8> {
+        let ptr = vals.as_ptr();
+        let pos = self
+            .fcols
+            .iter()
+            .position(|s| s.as_ptr() == ptr)
+            .unwrap_or_else(|| {
+                let p = self.fcols.len();
+                self.fcols.push(vals);
+                p
+            });
+        u8::try_from(pos).ok()
+    }
+
+    fn match_nonnull_fcol(vc: &'a VCol<'a>) -> Option<&'a [f64]> {
+        match vc {
+            VCol::Phys(Col::Float(vals, nulls)) if nulls.is_empty() => Some(vals.as_slice()),
+            _ => None,
+        }
+    }
+
+    fn is_const_one(vc: &VCol<'_>) -> bool {
+        matches!(vc, VCol::ConstInt(1))
+            || matches!(vc, VCol::ConstFloat(f) if (*f - 1.0).abs() == 0.0)
+    }
+
+    fn match_one_minus_fcol(vc: &'a VCol<'a>) -> Option<&'a [f64]> {
+        match vc {
+            VCol::FloatArith {
+                lhs,
+                op: FloatOp::Sub,
+                rhs,
+            } if Self::is_const_one(lhs) => Self::match_nonnull_fcol(rhs),
+            _ => None,
+        }
+    }
+
+    fn match_one_plus_fcol(vc: &'a VCol<'a>) -> Option<&'a [f64]> {
+        match vc {
+            VCol::FloatArith {
+                lhs,
+                op: FloatOp::Add,
+                rhs,
+            } => {
+                if Self::is_const_one(lhs) {
+                    Self::match_nonnull_fcol(rhs)
+                } else if Self::is_const_one(rhs) {
+                    Self::match_nonnull_fcol(lhs)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     fn emit(&mut self, vc: &'a VCol<'a>) -> Option<()> {
         match vc {
             VCol::Phys(Col::Float(vals, nulls)) if nulls.is_empty() => {
-                let ptr = vals.as_ptr();
-                let pos = self
-                    .fcols
-                    .iter()
-                    .position(|s| s.as_ptr() == ptr)
-                    .unwrap_or_else(|| {
-                        let p = self.fcols.len();
-                        self.fcols.push(vals.as_slice());
-                        p
-                    });
-                if pos > u8::MAX as usize {
-                    return None;
-                }
-                self.push(FlatVColOp::F64Col(pos as u8))
+                let pos = self.intern_fcol(vals.as_slice())?;
+                self.push(FlatVColOp::F64Col(pos))
             }
             VCol::Phys(Col::Int(ints, nulls)) if nulls.is_empty() => {
                 let ptr = ints as *const Ints;
@@ -2010,15 +2060,52 @@ impl<'a> FlatVColF64Prog<'a> {
             VCol::ConstInt(i) => self.push(FlatVColOp::ConstBits((*i as f64).to_bits())),
             VCol::FloatArith {
                 lhs,
-                op: op @ (FloatOp::Add | FloatOp::Sub | FloatOp::Mul),
+                op: FloatOp::Mul,
+                rhs,
+            } => {
+                if let (Some(va), Some(vb)) =
+                    (Self::match_nonnull_fcol(lhs), Self::match_one_minus_fcol(rhs))
+                {
+                    let ca = self.intern_fcol(va)?;
+                    let cb = self.intern_fcol(vb)?;
+                    return self.push(FlatVColOp::MulOneMinus(ca, cb));
+                }
+                if let (Some(vb), Some(va)) =
+                    (Self::match_one_minus_fcol(lhs), Self::match_nonnull_fcol(rhs))
+                {
+                    let ca = self.intern_fcol(va)?;
+                    let cb = self.intern_fcol(vb)?;
+                    return self.push(FlatVColOp::MulOneMinus(ca, cb));
+                }
+                if let Some(vc_sub) = Self::match_one_minus_fcol(rhs) {
+                    self.emit(lhs)?;
+                    let cc = self.intern_fcol(vc_sub)?;
+                    return self.push(FlatVColOp::MulOneMinusTop(cc));
+                }
+                if let Some(vc_add) = Self::match_one_plus_fcol(rhs) {
+                    self.emit(lhs)?;
+                    let cc = self.intern_fcol(vc_add)?;
+                    return self.push(FlatVColOp::MulOnePlusTop(cc));
+                }
+                if let Some(vc_add) = Self::match_one_plus_fcol(lhs) {
+                    self.emit(rhs)?;
+                    let cc = self.intern_fcol(vc_add)?;
+                    return self.push(FlatVColOp::MulOnePlusTop(cc));
+                }
+                self.emit(lhs)?;
+                self.emit(rhs)?;
+                self.push(FlatVColOp::Mul)
+            }
+            VCol::FloatArith {
+                lhs,
+                op: op @ (FloatOp::Add | FloatOp::Sub),
                 rhs,
             } => {
                 self.emit(lhs)?;
                 self.emit(rhs)?;
                 self.push(match op {
                     FloatOp::Add => FlatVColOp::Add,
-                    FloatOp::Sub => FlatVColOp::Sub,
-                    _ => FlatVColOp::Mul,
+                    _ => FlatVColOp::Sub,
                 })
             }
             _ => None,
@@ -2057,6 +2144,16 @@ impl<'a> FlatVColF64Prog<'a> {
                 FlatVColOp::Mul => {
                     sp -= 1;
                     stk[sp - 1] *= stk[sp];
+                }
+                FlatVColOp::MulOneMinus(ca, cb) => {
+                    stk[sp] = fcols[ca as usize][ri] * (1.0 - fcols[cb as usize][ri]);
+                    sp += 1;
+                }
+                FlatVColOp::MulOneMinusTop(cc) => {
+                    stk[sp - 1] *= 1.0 - fcols[cc as usize][ri];
+                }
+                FlatVColOp::MulOnePlusTop(cc) => {
+                    stk[sp - 1] *= 1.0 + fcols[cc as usize][ri];
                 }
             }
         }
@@ -2116,6 +2213,29 @@ impl<'a> FlatVColF64Prog<'a> {
                     let rhs = &hi[0][..n];
                     for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
                         *d *= r;
+                    }
+                }
+                FlatVColOp::MulOneMinus(ca, cb) => {
+                    let sa = &fcols[ca as usize][start_ri..start_ri + n];
+                    let sb = &fcols[cb as usize][start_ri..start_ri + n];
+                    let dst = &mut regs[sp][..n];
+                    for ((d, &a), &b) in dst.iter_mut().zip(sa.iter()).zip(sb.iter()) {
+                        *d = a * (1.0 - b);
+                    }
+                    sp += 1;
+                }
+                FlatVColOp::MulOneMinusTop(cc) => {
+                    let sc = &fcols[cc as usize][start_ri..start_ri + n];
+                    let dst = &mut regs[sp - 1][..n];
+                    for (d, &c) in dst.iter_mut().zip(sc.iter()) {
+                        *d *= 1.0 - c;
+                    }
+                }
+                FlatVColOp::MulOnePlusTop(cc) => {
+                    let sc = &fcols[cc as usize][start_ri..start_ri + n];
+                    let dst = &mut regs[sp - 1][..n];
+                    for (d, &c) in dst.iter_mut().zip(sc.iter()) {
+                        *d *= 1.0 + c;
                     }
                 }
             }
@@ -2178,6 +2298,30 @@ impl<'a> FlatVColF64Prog<'a> {
                     let rhs = &hi[0][..n];
                     for (d, &r) in dst.iter_mut().zip(rhs.iter()) {
                         *d *= r;
+                    }
+                }
+                FlatVColOp::MulOneMinus(ca, cb) => {
+                    let sa = fcols[ca as usize];
+                    let sb = fcols[cb as usize];
+                    let dst = &mut regs[sp][..n];
+                    for (slot, &r) in dst.iter_mut().zip(rows.iter()) {
+                        let ri = r as usize;
+                        *slot = sa[ri] * (1.0 - sb[ri]);
+                    }
+                    sp += 1;
+                }
+                FlatVColOp::MulOneMinusTop(cc) => {
+                    let sc = fcols[cc as usize];
+                    let dst = &mut regs[sp - 1][..n];
+                    for (slot, &r) in dst.iter_mut().zip(rows.iter()) {
+                        *slot *= 1.0 - sc[r as usize];
+                    }
+                }
+                FlatVColOp::MulOnePlusTop(cc) => {
+                    let sc = fcols[cc as usize];
+                    let dst = &mut regs[sp - 1][..n];
+                    for (slot, &r) in dst.iter_mut().zip(rows.iter()) {
+                        *slot *= 1.0 + sc[r as usize];
                     }
                 }
             }
@@ -6921,7 +7065,7 @@ pub fn execute_segmented(
                         Some(next)
                     }
                     None => {
-                        let mut next = Vec::new();
+                        let mut next = Vec::with_capacity(ts.seg_len);
                         for ri in 0..ts.seg_len {
                             if code_ok(ri) {
                                 next.push(ri as u32);
@@ -7217,18 +7361,29 @@ pub fn execute_segmented(
                         }
                         (AggKind::Sum | AggKind::Avg, Some(vc)) if !vc.is_int_like() => {
                             if let Some(prog) = FlatVColF64Prog::compile(vc) {
+                                let mut regs = [[0.0f64; 512]; 10];
                                 let mut fsum = 0.0f64;
                                 let mut fcomp = 0.0f64;
                                 let cnt = match &sel {
                                     None => {
-                                        for ri in 0..seg_tc.len {
-                                            neumaier(&mut fsum, &mut fcomp, prog.eval(ri));
+                                        let mut off = 0usize;
+                                        while off < seg_tc.len {
+                                            let blk = (seg_tc.len - off).min(512);
+                                            prog.eval_block_dense(off, blk, &mut regs);
+                                            let tile_sum: f64 = regs[0][..blk].iter().sum();
+                                            neumaier(&mut fsum, &mut fcomp, tile_sum);
+                                            off += blk;
                                         }
                                         seg_tc.len as u64
                                     }
                                     Some(rows) => {
-                                        for &r in rows {
-                                            neumaier(&mut fsum, &mut fcomp, prog.eval(r as usize));
+                                        let mut off = 0usize;
+                                        while off < rows.len() {
+                                            let blk = (rows.len() - off).min(512);
+                                            prog.eval_block_sel(&rows[off..off + blk], &mut regs);
+                                            let tile_sum: f64 = regs[0][..blk].iter().sum();
+                                            neumaier(&mut fsum, &mut fcomp, tile_sum);
+                                            off += blk;
                                         }
                                         rows.len() as u64
                                     }
@@ -7665,30 +7820,70 @@ pub fn execute_segmented(
                         match &sel {
                             None => {
                                 let mut off = 0usize;
-                                while off < seg_tc.len {
-                                    let blk = (seg_tc.len - off).min(512);
-                                    prog.eval_block_dense(off, blk, &mut regs);
-                                    let vals = &regs[0][..blk];
-                                    let gslice = &grp_ids[off..off + blk];
-                                    for (&g, &v) in gslice.iter().zip(vals.iter()) {
-                                        let s = g as usize;
-                                        neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                if nslots <= 16 {
+                                    while off < seg_tc.len {
+                                        let blk = (seg_tc.len - off).min(512);
+                                        prog.eval_block_dense(off, blk, &mut regs);
+                                        let vals = &regs[0][..blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        let mut tile_sums = [0.0f64; 16];
+                                        for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                            tile_sums[g as usize] += v;
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(&mut fsums[s], &mut fcomps[s], ts);
+                                            }
+                                        }
+                                        off += blk;
                                     }
-                                    off += blk;
+                                } else {
+                                    while off < seg_tc.len {
+                                        let blk = (seg_tc.len - off).min(512);
+                                        prog.eval_block_dense(off, blk, &mut regs);
+                                        let vals = &regs[0][..blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                            let s = g as usize;
+                                            neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                        }
+                                        off += blk;
+                                    }
                                 }
                             }
                             Some(rows) => {
                                 let mut off = 0usize;
-                                while off < rows.len() {
-                                    let blk = (rows.len() - off).min(512);
-                                    prog.eval_block_sel(&rows[off..off + blk], &mut regs);
-                                    let vals = &regs[0][..blk];
-                                    let gslice = &grp_ids[off..off + blk];
-                                    for (&g, &v) in gslice.iter().zip(vals.iter()) {
-                                        let s = g as usize;
-                                        neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                if nslots <= 16 {
+                                    while off < rows.len() {
+                                        let blk = (rows.len() - off).min(512);
+                                        prog.eval_block_sel(&rows[off..off + blk], &mut regs);
+                                        let vals = &regs[0][..blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        let mut tile_sums = [0.0f64; 16];
+                                        for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                            tile_sums[g as usize] += v;
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(&mut fsums[s], &mut fcomps[s], ts);
+                                            }
+                                        }
+                                        off += blk;
                                     }
-                                    off += blk;
+                                } else {
+                                    while off < rows.len() {
+                                        let blk = (rows.len() - off).min(512);
+                                        prog.eval_block_sel(&rows[off..off + blk], &mut regs);
+                                        let vals = &regs[0][..blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                            let s = g as usize;
+                                            neumaier(&mut fsums[s], &mut fcomps[s], v);
+                                        }
+                                        off += blk;
+                                    }
                                 }
                             }
                         }
@@ -9403,7 +9598,14 @@ pub fn execute_segmented_to_table_columns(
         return Some(tc);
     }
 
-    let max_workers = if span > 65_536 { 16 } else { 24 };
+    let is_compact_single_float_sum = nagg == 1 && matches!(agg_defs[0], (_, AggKind::Sum, 0, false));
+    let max_workers = if is_compact_single_float_sum && span <= 262_144 {
+        32
+    } else if span > 65_536 {
+        16
+    } else {
+        24
+    };
     let n_workers = rayon::current_num_threads()
         .min(max_workers)
         .min(active_segs.len())
@@ -9411,8 +9613,8 @@ pub fn execute_segmented_to_table_columns(
     let chunk_len = active_segs.len().div_ceil(n_workers).max(1);
 
     // Ultra-compact 24-byte slot fast path for single float `SUM(...)` views (e.g. `TPC-H Q15` `revenue0`
-    // over `100,000` `l_suppkey`s: `16 × 2.4 MB = 38.4 MB` total instead of `229 × 17.6 MB = 4.03 GB`!).
-    if nagg == 1 && matches!(agg_defs[0], (_, AggKind::Sum, 0, false)) {
+    // over `100,000` `l_suppkey`s: `32 × 2.4 MB = 76.8 MB` total instead of `229 × 17.6 MB = 4.03 GB`!).
+    if is_compact_single_float_sum {
         #[derive(Clone, Copy, Default)]
         struct SingleFloatSumSlot {
             sum: f64,
@@ -9548,7 +9750,7 @@ pub fn execute_segmented_to_table_columns(
                                     Some(next)
                                 }
                                 None => {
-                                    let mut next = Vec::new();
+                                    let mut next = Vec::with_capacity(ts.seg_len);
                                     for ri in 0..ts.seg_len {
                                         if code_ok(ri) {
                                             next.push(ri as u32);
@@ -9600,22 +9802,38 @@ pub fn execute_segmented_to_table_columns(
                     let flat_prog = FlatVColF64Prog::compile(&vc);
                     match (&sel, flat_prog) {
                         (None, Some(prog)) => {
-                            for ri in 0..seg_tc.len {
-                                let idx = (k_ints.at(ri) - lo_i) as usize;
-                                let entry = &mut slots[idx];
-                                entry.seen = true;
-                                entry.cnt += 1;
-                                neumaier(&mut entry.sum, &mut entry.comp, prog.eval(ri));
+                            let mut regs = [[0.0f64; 512]; 10];
+                            let mut off = 0usize;
+                            while off < seg_tc.len {
+                                let blk = (seg_tc.len - off).min(512);
+                                prog.eval_block_dense(off, blk, &mut regs);
+                                let vals = &regs[0][..blk];
+                                for (k, &v) in vals.iter().enumerate() {
+                                    let idx = (k_ints.at(off + k) - lo_i) as usize;
+                                    let entry = &mut slots[idx];
+                                    entry.seen = true;
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, v);
+                                }
+                                off += blk;
                             }
                         }
                         (Some(rows), Some(prog)) => {
-                            for &r in rows {
-                                let ri = r as usize;
-                                let idx = (k_ints.at(ri) - lo_i) as usize;
-                                let entry = &mut slots[idx];
-                                entry.seen = true;
-                                entry.cnt += 1;
-                                neumaier(&mut entry.sum, &mut entry.comp, prog.eval(ri));
+                            let mut regs = [[0.0f64; 512]; 10];
+                            let mut off = 0usize;
+                            while off < rows.len() {
+                                let blk = (rows.len() - off).min(512);
+                                let rslice = &rows[off..off + blk];
+                                prog.eval_block_sel(rslice, &mut regs);
+                                let vals = &regs[0][..blk];
+                                for (&r, &v) in rslice.iter().zip(vals.iter()) {
+                                    let idx = (k_ints.at(r as usize) - lo_i) as usize;
+                                    let entry = &mut slots[idx];
+                                    entry.seen = true;
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, v);
+                                }
+                                off += blk;
                             }
                         }
                         (None, None) => {
@@ -9648,25 +9866,48 @@ pub fn execute_segmented_to_table_columns(
             .collect();
 
         if !any_err.load(std::sync::atomic::Ordering::Relaxed) {
+            let non_empty: Vec<Vec<SingleFloatSumSlot>> = worker_vecs
+                .into_iter()
+                .filter(|ws| !ws.is_empty())
+                .collect();
             let mut merged: Vec<SingleFloatSumSlot> = Vec::new();
-            for ws in worker_vecs {
-                if ws.is_empty() {
-                    continue;
-                }
-                if merged.is_empty() {
-                    merged = ws;
-                    continue;
-                }
-                for (idx, src) in ws.into_iter().enumerate() {
-                    if !src.seen {
-                        continue;
-                    }
-                    let dst = &mut merged[idx];
-                    dst.seen = true;
-                    dst.cnt += src.cnt;
-                    if src.sum != 0.0 || src.comp != 0.0 {
-                        neumaier(&mut dst.sum, &mut dst.comp, src.sum);
-                        neumaier(&mut dst.sum, &mut dst.comp, src.comp);
+            if let Some((first, rest)) = non_empty.split_first() {
+                merged = first.clone();
+                if rest.len() >= 3 && span >= 16_384 {
+                    merged
+                        .par_chunks_mut(4096)
+                        .enumerate()
+                        .for_each(|(ci, dst_chunk)| {
+                            let base = ci * 4096;
+                            for ws in rest {
+                                let src_chunk = &ws[base..base + dst_chunk.len()];
+                                for (dst, src) in dst_chunk.iter_mut().zip(src_chunk.iter()) {
+                                    if !src.seen {
+                                        continue;
+                                    }
+                                    dst.seen = true;
+                                    dst.cnt += src.cnt;
+                                    if src.sum != 0.0 || src.comp != 0.0 {
+                                        neumaier(&mut dst.sum, &mut dst.comp, src.sum);
+                                        neumaier(&mut dst.sum, &mut dst.comp, src.comp);
+                                    }
+                                }
+                            }
+                        });
+                } else {
+                    for ws in rest {
+                        for (idx, src) in ws.iter().enumerate() {
+                            if !src.seen {
+                                continue;
+                            }
+                            let dst = &mut merged[idx];
+                            dst.seen = true;
+                            dst.cnt += src.cnt;
+                            if src.sum != 0.0 || src.comp != 0.0 {
+                                neumaier(&mut dst.sum, &mut dst.comp, src.sum);
+                                neumaier(&mut dst.sum, &mut dst.comp, src.comp);
+                            }
+                        }
                     }
                 }
             }

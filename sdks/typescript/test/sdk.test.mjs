@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.36.0 client query, Lore 35-format binary CAS, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.36.0");
+test("@openie/jouledb v0.37.0 client query, Lore 43-format binary CAS, RegExprVM, DBSP Join IVM, Abacus bandit, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.37.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -100,7 +100,15 @@ test("@openie/jouledb v0.36.0 client query, Lore 35-format binary CAS, ACORN-RaB
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else if (req.url === "/api/v1/worlds/formats") {
-      res.end(JSON.stringify({ ok: true, format_count: 35, formats: [{ format: "parquet" }] }));
+      res.end(JSON.stringify({ ok: true, format_count: 43, formats: [{ format: "parquet" }] }));
+    } else if (req.url === "/api/v1/sql/reg-vm/eval") {
+      res.end(JSON.stringify({ ok: true, summary: { cse_hits: 1, peephole_fusions: 2, sums: [110.0] } }));
+    } else if (req.url === "/api/v1/dbsp/join-delta/init") {
+      res.end(JSON.stringify({ ok: true, session: "j1", receipt: { max_abs_error_vs_full_join: 0.0 } }));
+    } else if (req.url === "/api/v1/dbsp/join-delta/apply") {
+      res.end(JSON.stringify({ ok: true, session: "j1", receipt: { work_saved_ratio_est: 24.5, max_abs_error_vs_full_join: 0.0 } }));
+    } else if (req.url === "/api/v1/semantic/abacus/calibrate") {
+      res.end(JSON.stringify({ ok: true, session: "ab1", recommendation: { selected_arm_id: "rabitq_int8", energy_savings_vs_max_arm_ratio: 36.2 } }));
     } else if (req.url === "/api/v1/semantic/cascade") {
       res.end(JSON.stringify({ ok: true, receipt: { oracle_calls_saved_pct: 75.0 } }));
     } else if (req.url === "/api/v1/query/free_join") {
@@ -192,7 +200,7 @@ test("@openie/jouledb v0.36.0 client query, Lore 35-format binary CAS, ACORN-RaB
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 35);
+    assert.equal(fmts.format_count, 43);
     const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
     assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
     const fj = await db.freeJoin("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", { relations: [{ name: "edges", rows: [[1, 2], [2, 3], [3, 4], [4, 1]] }] });
@@ -209,6 +217,14 @@ test("@openie/jouledb v0.36.0 client query, Lore 35-format binary CAS, ACORN-RaB
     assert.ok(pi.l1_error_vs_exact_power_iter < 1e-6);
     const pd = await db.pprIncrementalDelta("s1", { addedEdges: [[3, 1]] });
     assert.ok(pd.receipt.work_saved_ratio > 10.0);
+    const rvm = await db.regVmEval("disc=price*(1-discount); chg=price*(1-discount)*(1+tax)", { columns: { price: [100], discount: [0.1], tax: [0.2] } });
+    assert.equal(rvm.summary.cse_hits, 1);
+    const dji = await db.dbspJoinDeltaInit("j1", { initialLeft: [{ join_key: 1, group_key: 10, val: 5, weight: 1 }], initialRight: [{ join_key: 1, group_key: 10, val: 2, weight: 1 }] });
+    assert.equal(dji.receipt.max_abs_error_vs_full_join, 0.0);
+    const dja = await db.dbspJoinDeltaApply("j1", { deltaLeft: [{ join_key: 1, group_key: 10, val: 3, weight: 1 }] });
+    assert.ok(dja.receipt.work_saved_ratio_est > 10.0);
+    const abc = await db.abacusCalibrate("ab1", { arms: [{ arm_id: "rabitq_int8", prior_quality: 0.92, prior_joules: 0.002, prior_cost_usd: 1e-6 }] });
+    assert.equal(abc.recommendation.selected_arm_id, "rabitq_int8");
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

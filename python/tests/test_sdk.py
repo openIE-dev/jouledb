@@ -251,7 +251,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/worlds/formats":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 35, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 43, "formats": [{"format": "parquet"}]}).encode("utf-8")
                 )
             elif self.path == "/api/v1/oltp/combiner-stats":
                 self.wfile.write(
@@ -392,7 +392,15 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                     ).encode("utf-8")
                 )
             elif self.path == "/api/v1/worlds/formats":
-                self.wfile.write(_json.dumps({"ok": True, "format_count": 35}).encode("utf-8"))
+                self.wfile.write(_json.dumps({"ok": True, "format_count": 43}).encode("utf-8"))
+            elif self.path == "/api/v1/sql/reg-vm/eval":
+                self.wfile.write(_json.dumps({"ok": True, "summary": {"cse_hits": 1, "peephole_fusions": 2, "sums": [110.0]}}).encode("utf-8"))
+            elif self.path == "/api/v1/dbsp/join-delta/init":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "receipt": {"max_abs_error_vs_full_join": 0.0}}).encode("utf-8"))
+            elif self.path == "/api/v1/dbsp/join-delta/apply":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "receipt": {"work_saved_ratio_est": 24.5, "max_abs_error_vs_full_join": 0.0}}).encode("utf-8"))
+            elif self.path == "/api/v1/semantic/abacus/calibrate":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "recommendation": {"selected_arm_id": "rabitq_int8", "energy_savings_vs_max_arm_ratio": 36.2}}).encode("utf-8"))
             elif self.path == "/api/v1/vector/acorn-rabitq/upsert":
                 self.wfile.write(_json.dumps({"ok": True, "index": body["index"], "total_nodes": len(body["nodes"])}).encode("utf-8"))
             elif self.path == "/api/v1/vector/acorn-rabitq/search":
@@ -446,7 +454,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.36.0"
+        assert jouledb.__version__ == "0.37.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -484,7 +492,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
         fmts = conn.world_list_binary_formats()
-        assert fmts["format_count"] == 35
+        assert fmts["format_count"] == 43
         cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
         assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
         fj = conn.free_join("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", relations=[{"name": "edges", "rows": [[1, 2], [2, 3], [3, 4], [4, 1]]}])
@@ -501,6 +509,14 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         assert pi["l1_error_vs_exact_power_iter"] < 1e-6
         pd = conn.ppr_incremental_delta("s1", added_edges=[[3, 1]])
         assert pd["receipt"]["work_saved_ratio"] > 10.0
+        rvm = conn.reg_vm_eval("disc=price*(1-discount); chg=price*(1-discount)*(1+tax)", columns={"price": [100.0], "discount": [0.1], "tax": [0.2]})
+        assert rvm["summary"]["cse_hits"] >= 1
+        dji = conn.dbsp_join_delta_init("j1", initial_left=[{"join_key": 1, "group_key": 10, "val": 5.0, "weight": 1}], initial_right=[{"join_key": 1, "group_key": 10, "val": 2.0, "weight": 1}])
+        assert dji["receipt"]["max_abs_error_vs_full_join"] == 0.0
+        dja = conn.dbsp_join_delta_apply("j1", delta_left=[{"join_key": 1, "group_key": 10, "val": 3.0, "weight": 1}])
+        assert dja["receipt"]["work_saved_ratio_est"] > 10.0
+        abc = conn.abacus_calibrate("ab1", arms=[{"arm_id": "rabitq_int8", "prior_quality": 0.92, "prior_joules": 0.002, "prior_cost_usd": 1e-6}])
+        assert abc["recommendation"]["selected_arm_id"] == "rabitq_int8"
     finally:
         srv.shutdown()
         srv.server_close()

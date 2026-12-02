@@ -1,0 +1,69 @@
+{
+  "benchmark": "jouledb_v037_43format_cas_reg_vm_dbsp_join_abacus",
+  "version": "0.37.0",
+  "timestamp_utc": "2026-12-02T11:13:57Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j"
+  },
+  "experiment_1_universal_43_format_binary_cas": {
+    "new_v037_formats_verified": [
+      "mcap_robotics",
+      "las_lidar",
+      "ply_3dgs",
+      "ktx2_gpu_tex",
+      "usdc_openusd",
+      "bam_genomics",
+      "bcf2_variants",
+      "vcd_waveform"
+    ],
+    "total_supported_binary_formats": 43,
+    "files_indexed": 8,
+    "spans_extracted": 27,
+    "index_wall_ms": 20.451,
+    "index_reported_j": 1.45015,
+    "sparse_3d_header_inspect_trio_us": 1631.5,
+    "webdav_http206_ktx2_usdc_zero_reassembly_seek_pair_us": 1747.54
+  },
+  "experiment_2_umbra_velox_512lane_reg_expr_vm": {
+    "rows_per_pass": 100000,
+    "passes": 10,
+    "cse_hits": 3,
+    "fused_peepholes": 2,
+    "num_ssa_registers": 5,
+    "reg_vm_http_p50_ms": 46.175,
+    "python_interpreter_total_ms": 59.851,
+    "python_interpreter_reported_j": 6.7884,
+    "reg_vm_total_reported_j": 44.9878
+  },
+  "experiment_3_bilinear_dbsp_join_ivm": {
+    "left_lineitem_rows": 20000,
+    "right_orders_rows": 5000,
+    "incremental_ticks": 100,
+    "full_recompute_p50_ms": 1.504,
+    "dbsp_delta_http_p50_ms": 0.447,
+    "speedup_p50_vs_full_recompute_x": 3.37,
+    "full_recompute_reported_j": 13.3241,
+    "dbsp_delta_reported_j": 5.2764,
+    "final_max_abs_error_vs_full_join": 0.0
+  },
+  "experiment_4_abacus_ucb1_tuned_bandit": {
+    "total_routing_rounds": 200,
+    "target_min_quality": 0.9,
+    "converged_arm_id": "local_slm_8b_q4",
+    "adaptive_arm_pulls": {
+      "embed_proxy_1bit": 5,
+      "local_slm_8b_q4": 163
+    },
+    "calibrate_http_p50_ms": 0.435,
+    "calibrator_overhead_reported_j": 4.695,
+    "simulated_operator_cumulative_j": 30.761,
+    "naive_frontier_oracle_cumulative_j": 480.0,
+    "semantic_operator_energy_reduction_x": 15.6
+  }
+}

@@ -365,6 +365,43 @@ export declare class JouleDBClient {
       topK?: number;
     }
   ): Promise<Record<string, unknown>>;
+  regVmEval(
+    expressions: string,
+    options?: {
+      filters?: string | null;
+      columns?: Record<string, number[]>;
+      table?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  dbspJoinDeltaInit(
+    session: string,
+    options?: {
+      measureOp?: string;
+      useRightGroupKey?: boolean;
+      initialLeft?: Array<Record<string, unknown>>;
+      initialRight?: Array<Record<string, unknown>>;
+      verifyExact?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  dbspJoinDeltaApply(
+    session: string,
+    options?: {
+      deltaLeft?: Array<Record<string, unknown>>;
+      deltaRight?: Array<Record<string, unknown>>;
+      verifyExact?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
+  abacusCalibrate(
+    session: string,
+    options?: {
+      explorationC?: number | null;
+      arms?: Array<Record<string, unknown>>;
+      observations?: Array<Record<string, unknown>>;
+      minQuality?: number;
+      maxJoules?: number | null;
+      maxCostUsd?: number | null;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

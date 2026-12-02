@@ -567,6 +567,10 @@ pub struct SotaFrontierRuntime {
     pub acorn_rabitq: std::sync::RwLock<HashMap<String, joule_db_query::acorn_rabitq::AcornRabitqIndex>>,
     pub incremental_ppr:
         std::sync::RwLock<HashMap<String, joule_db_query::acorn_rabitq::IncrementalPprSession>>,
+    pub dbsp_join_ivm:
+        std::sync::RwLock<HashMap<String, joule_db_query::dbsp_join_ivm::DbspJoinIvmSession>>,
+    pub abacus_bandit:
+        std::sync::RwLock<HashMap<String, joule_db_query::abacus_bandit::AbacusBanditSession>>,
 }
 
 impl SimpleQueryExecutor {
@@ -2211,6 +2215,336 @@ impl SimpleQueryExecutor {
             energy_receipt: None,
         }))
     }
+
+    /// Execute `Umbra`/`Velox`-style 512-lane L1 Register-Compiled Expression VM TVF:
+    /// `SELECT * FROM REG_VM_EVAL('table_name', 'disc_price=price*(1-disc);charge=price*(1-disc)*(1+tax)', ['disc:0.02..0.08'])`
+    pub fn try_execute_reg_vm_eval_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "reg_vm_eval")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 2 || raw_args.len() > 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "REG_VM_EVAL expects 2 or 3 arguments: REG_VM_EVAL('table_name', 'alias=expr;...', ['filter_spec'])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let safe_tbl: String = raw_args[0]
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if safe_tbl.is_empty() {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "REG_VM_EVAL: invalid table name",
+            )));
+        }
+        let outputs = match joule_db_query::reg_expr_vm::RegExprAst::parse_named_outputs(&raw_args[1])
+        {
+            Ok(o) => o,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+        let filters = match raw_args
+            .get(2)
+            .map(|s| joule_db_query::reg_expr_vm::RegExprAst::parse_filter_specs(s))
+            .transpose()
+        {
+            Ok(opt) => opt.unwrap_or_default(),
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+        let prog = match joule_db_query::reg_expr_vm::CompiledRegProgram::compile(&outputs, &filters)
+        {
+            Ok(p) => p,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+        let col_list = prog.column_names.join(", ");
+        let scan_resp = match self.execute(&QueryRequest {
+            sql: format!("SELECT {col_list} FROM {safe_tbl}"),
+            session_id: session_id.map(String::from),
+            ..Default::default()
+        }) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut cols_map: std::collections::BTreeMap<String, Vec<f64>> =
+            std::collections::BTreeMap::new();
+        for (ci, cname) in prog.column_names.iter().enumerate() {
+            let mut v = Vec::with_capacity(scan_resp.rows.len());
+            for row in &scan_resp.rows {
+                let cell = row
+                    .get(ci)
+                    .and_then(|x| x.as_f64().or_else(|| x.as_i64().map(|k| k as f64)))
+                    .unwrap_or(0.0);
+                v.push(cell);
+            }
+            cols_map.insert(cname.clone(), v);
+        }
+        let summary = match prog.eval_aggregate_sum(&cols_map) {
+            Ok(s) => s,
+            Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+        };
+        let listing_joined = summary.bytecode_listing.join(" | ");
+        let rows: Vec<Vec<serde_json::Value>> = summary
+            .output_aliases
+            .into_iter()
+            .zip(summary.sums)
+            .map(|(alias, sum_val)| {
+                vec![
+                    serde_json::json!(alias),
+                    serde_json::json!(sum_val),
+                    serde_json::json!(summary.rows_input as i64),
+                    serde_json::json!(summary.rows_selected as i64),
+                    serde_json::json!(summary.num_registers as i64),
+                    serde_json::json!(summary.cse_hits as i64),
+                    serde_json::json!(summary.fused_peepholes as i64),
+                    serde_json::json!(listing_joined),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "alias".to_string(),
+                "sum_value".to_string(),
+                "rows_input".to_string(),
+                "rows_selected".to_string(),
+                "num_registers".to_string(),
+                "cse_hits".to_string(),
+                "fused_peepholes".to_string(),
+                "bytecode".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("Umbra_Velox_512Lane_SSA_RegExprVM".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute VLDB 2023 Best Paper Bilinear `DBSP` Z-Set Join + `GROUP BY` Incremental View Maintenance TVF:
+    /// `SELECT * FROM DBSP_JOIN_DELTA('session_name', 'delta_left_spec', 'delta_right_spec', ['product|sum|left|right'])`
+    pub fn try_execute_dbsp_join_delta_sql(
+        &self,
+        sql: &str,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "dbsp_join_delta")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.is_empty() || raw_args.len() > 4 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DBSP_JOIN_DELTA expects 1 to 4 arguments: DBSP_JOIN_DELTA('session', ['left_id:jkey:gkey:val[:w],...'], ['right_id:jkey:gkey:val[:w],...'], ['product|sum'])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let d_left = raw_args
+            .get(1)
+            .map(|s| joule_db_query::dbsp_join_ivm::DbspZTuple::parse_batch_spec(s))
+            .unwrap_or_default();
+        let d_right = raw_args
+            .get(2)
+            .map(|s| joule_db_query::dbsp_join_ivm::DbspZTuple::parse_batch_spec(s))
+            .unwrap_or_default();
+        let mop = raw_args
+            .get(3)
+            .map(|s| joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str(s))
+            .unwrap_or_default();
+
+        let receipt = {
+            let mut wreg = self
+                .sota_frontier
+                .dbsp_join_ivm
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let sess = wreg
+                .entry(sess_name.to_string())
+                .or_insert_with(|| joule_db_query::dbsp_join_ivm::DbspJoinIvmSession::new(mop, true));
+            sess.apply_deltas(&d_left, &d_right, true)
+        };
+        let max_err = receipt.max_abs_error_vs_full_join.unwrap_or(0.0);
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .groups
+            .into_iter()
+            .map(|g| {
+                vec![
+                    serde_json::json!(g.group_key),
+                    serde_json::json!(g.tuple_multiplicity),
+                    serde_json::json!(g.weighted_sum),
+                    serde_json::json!(g.mean),
+                    serde_json::json!(receipt.epoch as i64),
+                    serde_json::json!(receipt.bilinear_join_terms_emitted as i64),
+                    serde_json::json!(max_err),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "group_key".to_string(),
+                "multiplicity".to_string(),
+                "weighted_sum".to_string(),
+                "mean".to_string(),
+                "epoch".to_string(),
+                "bilinear_terms".to_string(),
+                "max_abs_err_vs_full".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("VLDB2023_DBSP_Bilinear_ZSet_Join_IVM".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute CIDR 2025 `Palimpzest / Abacus` Online Bandit Semantic Operator Calibrator TVF:
+    /// `SELECT * FROM ABACUS_CALIBRATE('session', 'arm_specs', 'obs_specs', 0.90)`
+    pub fn try_execute_abacus_calibrate_sql(
+        &self,
+        sql: &str,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "abacus_calibrate")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.is_empty() || raw_args.len() > 4 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "ABACUS_CALIBRATE expects 1 to 4 arguments: ABACUS_CALIBRATE('session', ['arm:cost:lat:j[:q];...'], ['arm:q[:j];...'], [min_quality])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let arm_specs = raw_args
+            .get(1)
+            .map(|s| joule_db_query::abacus_bandit::AbacusArmSpec::parse_specs(s))
+            .unwrap_or_default();
+        let obs_specs = raw_args
+            .get(2)
+            .map(|s| joule_db_query::abacus_bandit::AbacusObservation::parse_batch(s))
+            .unwrap_or_default();
+        let min_q = raw_args
+            .get(3)
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .unwrap_or(0.85)
+            .clamp(0.0, 1.0);
+
+        let rec = {
+            let mut wreg = self
+                .sota_frontier
+                .abacus_bandit
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let sess = wreg
+                .entry(sess_name.to_string())
+                .or_insert_with(|| joule_db_query::abacus_bandit::AbacusBanditSession::new(0.8));
+            if !arm_specs.is_empty() {
+                sess.upsert_arms(&arm_specs);
+            }
+            if !obs_specs.is_empty() {
+                sess.observe_batch(&obs_specs);
+            }
+            sess.recommend(min_q, None, None)
+        };
+        let Some(rec) = rec else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "ABACUS_CALIBRATE: session has zero registered operator arms",
+            )));
+        };
+        let chosen = rec.selected_arm_id.clone();
+        let policy = rec.selection_policy.clone();
+        let savings = rec.energy_savings_vs_max_arm_x;
+        let rows: Vec<Vec<serde_json::Value>> = rec
+            .arms
+            .into_iter()
+            .map(|a| {
+                let is_selected = a.arm_id == chosen;
+                vec![
+                    serde_json::json!(a.arm_id),
+                    serde_json::json!(is_selected),
+                    serde_json::json!(policy),
+                    serde_json::json!(a.pulls as i64),
+                    serde_json::json!(a.empirical_quality),
+                    serde_json::json!(a.ucb_quality),
+                    serde_json::json!(a.lcb_quality),
+                    serde_json::json!(a.mean_joules),
+                    serde_json::json!(a.pareto_frontier),
+                    serde_json::json!(savings),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "arm_id".to_string(),
+                "selected".to_string(),
+                "policy".to_string(),
+                "pulls".to_string(),
+                "empirical_quality".to_string(),
+                "ucb_quality".to_string(),
+                "lcb_quality".to_string(),
+                "mean_joules".to_string(),
+                "pareto_frontier".to_string(),
+                "energy_savings_vs_max_x".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("CIDR2025_Abacus_UCB1Tuned_Semantic_Bandit".to_string()),
+            session_id: None,
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
 }
 
 impl Default for SimpleQueryExecutor {
@@ -2966,7 +3300,13 @@ fn eval_exact_decimal_function(
 /// Zero-allocation thread-local integer-skeletonizer + AST parameter binder for Simple-Query OLTP!
 /// Formats `$1..$16` into a reusable thread-local `String` scratch buffer and looks up `Rc<SqlStatement>`
 /// in `AST_CACHE` by `&str` (`0` `String` heap allocations on cache hit!).
-fn try_bind_int_skeleton_cached(sql: &str) -> Option<joule_db_query::sql::SqlStatement> {
+fn try_extract_int_skeleton_cached(
+    sql: &str,
+) -> Option<(
+    std::rc::Rc<joule_db_query::sql::SqlStatement>,
+    [serde_json::Value; 16],
+    usize,
+)> {
     use std::cell::RefCell;
 
     thread_local! {
@@ -3090,7 +3430,7 @@ fn try_bind_int_skeleton_cached(sql: &str) -> Option<joule_db_query::sql::SqlSta
         },
     )?;
 
-    SimpleQueryExecutor::bind_statement_params(&skel_rc, &args_arr[..arg_len])
+    Some((skel_rc, args_arr, arg_len))
 }
 
 /// Thread-local bounded `Rc<SqlStatement>` AST cache (`<= 512` statements per worker thread)
@@ -4007,14 +4347,19 @@ impl SimpleQueryExecutor {
             return res;
         }
 
+        let has_underscore_and_paren =
+            sql.as_bytes().contains(&b'(') && sql.as_bytes().contains(&b'_');
+
         // Native Double-Entry Financial Ledger SQL (`LEDGER CREATE ACCOUNT | TRANSFER | HOLD | POST HOLD | VOID HOLD | VERIFY`)
         // plus `SELECT ledger_transfer(...)` / `SELECT ledger_transfer_batch(...)` pgwire functions
-        if let Some(fn_res) = crate::financial_ledger::try_execute_ledger_function_sql(
-            &self.financial_ledger,
-            sql,
-            &request.args,
-            start,
-        ) {
+        if has_underscore_and_paren
+            && let Some(fn_res) = crate::financial_ledger::try_execute_ledger_function_sql(
+                &self.financial_ledger,
+                sql,
+                &request.args,
+                start,
+            )
+        {
             return fn_res;
         }
         if crate::financial_ledger::is_ledger_sql(sql) {
@@ -4059,97 +4404,141 @@ impl SimpleQueryExecutor {
             );
         }
 
-        // Native HippoRAG Personalized PageRank SQL Table-Valued Function (`SELECT * FROM GRAPH_PPR(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(ppr_res) =
-                self.try_execute_graph_ppr_sql(&effective_sql, request.session_id.as_deref(), start)
-            {
-                return ppr_res;
+        if has_underscore_and_paren {
+            // Native HippoRAG Personalized PageRank SQL Table-Valued Function (`SELECT * FROM GRAPH_PPR(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ppr_res) = self.try_execute_graph_ppr_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return ppr_res;
+                }
             }
-        }
 
-        // Native VLDB 2025 LOTUS Calibrated Semantic Cascade SQL TVF (`SELECT * FROM SEM_CASCADE(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_cascade(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(cas_res) = self.try_execute_sem_cascade_sql(
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            ) {
-                return cas_res;
+            // Native VLDB 2025 LOTUS Calibrated Semantic Cascade SQL TVF (`SELECT * FROM SEM_CASCADE(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_cascade(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(cas_res) = self.try_execute_sem_cascade_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return cas_res;
+                }
             }
-        }
 
-        // Native SIGMOD 2023 Free Join + COLT Lazy Tries SQL TVF (`SELECT * FROM FREE_JOIN(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"free_join(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(fj_res) = self.try_execute_free_join_sql(
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            ) {
-                return fj_res;
+            // Native SIGMOD 2023 Free Join + COLT Lazy Tries SQL TVF (`SELECT * FROM FREE_JOIN(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"free_join(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(fj_res) = self.try_execute_free_join_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return fj_res;
+                }
             }
-        }
 
-        // Native CIDR 2025 Palimpzest Pareto Semantic Planner SQL TVF (`SELECT * FROM SEM_PLAN(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_plan(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(sp_res) = self.try_execute_sem_plan_sql(
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            ) {
-                return sp_res;
+            // Native CIDR 2025 Palimpzest Pareto Semantic Planner SQL TVF (`SELECT * FROM SEM_PLAN(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"sem_plan(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(sp_res) = self.try_execute_sem_plan_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return sp_res;
+                }
             }
-        }
 
-        // Native Fused ACORN-RaBitQ Predicate-Filtered Multi-Bit Quantized Vector TVF (`SELECT * FROM ACORN_RABITQ(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"acorn_rabitq(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(ar_res) = self.try_execute_acorn_rabitq_sql(
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            ) {
-                return ar_res;
+            // Native Fused ACORN-RaBitQ Predicate-Filtered Multi-Bit Quantized Vector TVF (`SELECT * FROM ACORN_RABITQ(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"acorn_rabitq(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ar_res) = self.try_execute_acorn_rabitq_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return ar_res;
+                }
             }
-        }
 
-        // Native Dynamic Signed Forward-Push Incremental PPR TVF (`SELECT * FROM GRAPH_PPR_DELTA(...)`)
-        if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr_delta(") {
-            let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
-                std::borrow::Cow::Borrowed(sql)
-            } else {
-                std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
-            };
-            if let Some(pd_res) = self.try_execute_graph_ppr_delta_sql(
-                &effective_sql,
-                request.session_id.as_deref(),
-                start,
-            ) {
-                return pd_res;
+            // Native Dynamic Signed Forward-Push Incremental PPR TVF (`SELECT * FROM GRAPH_PPR_DELTA(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"graph_ppr_delta(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(pd_res) = self.try_execute_graph_ppr_delta_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return pd_res;
+                }
+            }
+
+            // Native Umbra/Velox 512-Lane SSA Register-Compiled Expression VM TVF (`SELECT * FROM REG_VM_EVAL(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"reg_vm_eval(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(rv_res) = self.try_execute_reg_vm_eval_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return rv_res;
+                }
+            }
+
+            // Native VLDB 2023 Bilinear DBSP Z-Set Join IVM TVF (`SELECT * FROM DBSP_JOIN_DELTA(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dbsp_join_delta(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(dj_res) = self.try_execute_dbsp_join_delta_sql(&effective_sql, start) {
+                    return dj_res;
+                }
+            }
+
+            // Native CIDR 2025 Abacus Online Bandit Semantic Calibrator TVF (`SELECT * FROM ABACUS_CALIBRATE(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"abacus_calibrate(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ab_res) = self.try_execute_abacus_calibrate_sql(&effective_sql, start) {
+                    return ab_res;
+                }
             }
         }
 
@@ -4270,32 +4659,51 @@ impl SimpleQueryExecutor {
         if track_stages {
             crate::energy_executor::begin_stage(joule_db_ledger::ExecutionStage::Parse);
         }
-        let prebound_stmt = if request.args.is_empty() && is_plain_sql_lead {
-            try_bind_int_skeleton_cached(sql)
-        } else {
-            None
-        };
+        let mut skel_args_buf: [serde_json::Value; 16] =
+            std::array::from_fn(|_| serde_json::Value::Null);
+        let mut skel_args_len: usize = 0;
 
-        let mut owned_stmt_slot: Option<SqlStatement> = prebound_stmt;
-        let rc_stmt_slot: Option<std::rc::Rc<SqlStatement>> = if owned_stmt_slot.is_none() {
-            match parse_sql_cached_rc(sql) {
-                Ok(rc) => Some(rc),
-                Err(e) => {
-                    if track_stages {
-                        crate::energy_executor::end_stage();
+        let mut owned_stmt_slot: Option<SqlStatement> = None;
+        let rc_stmt_slot: Option<std::rc::Rc<SqlStatement>> =
+            if request.args.is_empty() && is_plain_sql_lead {
+                if let Some((rc, arr, len)) = try_extract_int_skeleton_cached(sql) {
+                    skel_args_buf = arr;
+                    skel_args_len = len;
+                    Some(rc)
+                } else {
+                    match parse_sql_cached_rc(sql) {
+                        Ok(rc) => Some(rc),
+                        Err(e) => {
+                            if track_stages {
+                                crate::energy_executor::end_stage();
+                            }
+                            return Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1));
+                        }
                     }
-                    return Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1));
                 }
-            }
+            } else {
+                match parse_sql_cached_rc(sql) {
+                    Ok(rc) => Some(rc),
+                    Err(e) => {
+                        if track_stages {
+                            crate::energy_executor::end_stage();
+                        }
+                        return Err(QueryErrorResponse::syntax_error(&e.to_string(), 1, 1));
+                    }
+                }
+            };
+
+        let effective_args: &[serde_json::Value] = if skel_args_len > 0 {
+            &skel_args_buf[..skel_args_len]
         } else {
-            None
+            &request.args
         };
 
         let mut params_already_bound = false;
-        if !request.args.is_empty()
+        if !effective_args.is_empty()
             && let Some(ref rc_parsed) = rc_stmt_slot
         {
-            // Zero-AST-clone fast path #1: parameterized point/agg `SELECT ... WHERE col = $1` (`70%` of OLTP!)
+            // Zero-AST-clone fast path #1: parameterized/skeletonized point & agg `SELECT ... WHERE col = $1` (`70%` of OLTP!)
             if !explain
                 && request.session_id.is_none()
                 && self.raft_node.get().is_none()
@@ -4308,7 +4716,7 @@ impl SimpleQueryExecutor {
                 && !self.amorphic.has_decimal_columns(tname)
                 && let Some((columns, rows, truncated)) = self
                     .amorphic
-                    .try_direct_indexed_eq_query_with_params(q, &request.args, request.limit)
+                    .try_direct_indexed_eq_query_with_params(q, effective_args, request.limit)
             {
                 if track_stages {
                     crate::energy_executor::end_stage();
@@ -4330,20 +4738,29 @@ impl SimpleQueryExecutor {
                 });
             }
 
-            // Zero-AST-clone fast path #2: parameterized `INSERT INTO t (...) VALUES ($1, ...)` (`0` `InsertStatement` clone!)
-            let can_eval_insert_directly = matches!(
-                rc_parsed.as_ref(),
-                SqlStatement::Insert(ins)
-                    if matches!(ins.source, joule_db_query::sql::InsertSource::Values(_))
-                        && ins.on_conflict.is_none()
-                        && self.raft_node.get().is_none()
-            );
-            if !can_eval_insert_directly {
-                if let Some(bound) = Self::bind_statement_params(rc_parsed, &request.args) {
+            // Zero-AST-clone fast path #2 & #3: parameterized/skeletonized `INSERT` and transactional `UPDATE`!
+            let can_eval_dml_directly = self.raft_node.get().is_none()
+                && match rc_parsed.as_ref() {
+                    SqlStatement::Insert(ins) => {
+                        matches!(ins.source, joule_db_query::sql::InsertSource::Values(_))
+                            && ins.on_conflict.is_none()
+                    }
+                    SqlStatement::Update(upd) => {
+                        request.session_id.is_some() && upd.returning.is_empty()
+                    }
+                    _ => false,
+                };
+            if !can_eval_dml_directly {
+                if let Some(bound) = Self::bind_statement_params(rc_parsed, effective_args) {
                     owned_stmt_slot = Some(bound);
                     params_already_bound = true;
+                } else if skel_args_len > 0 {
+                    let parsed_raw = parse_sql_cached(sql)
+                        .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?;
+                    owned_stmt_slot = Some(parsed_raw);
+                    params_already_bound = true;
                 } else {
-                    let sub_sql = substitute_sql_args_fallback(sql, &request.args);
+                    let sub_sql = substitute_sql_args_fallback(sql, effective_args);
                     let bound_fallback = parse_sql_cached(&sub_sql)
                         .map_err(|e| QueryErrorResponse::syntax_error(&e.to_string(), 1, 1))?;
                     owned_stmt_slot = Some(bound_fallback);
@@ -4377,9 +4794,14 @@ impl SimpleQueryExecutor {
             if track_stages {
                 crate::energy_executor::end_stage();
             }
+            let explain_args: &[serde_json::Value] = if params_already_bound {
+                &[]
+            } else {
+                effective_args
+            };
             return self.explain_analyze_statement(
                 effective_stmt,
-                &request.args,
+                explain_args,
                 request.limit,
                 start,
                 request.session_id.as_deref(),
@@ -4452,7 +4874,7 @@ impl SimpleQueryExecutor {
         let exec_params: &[serde_json::Value] = if params_already_bound {
             &[]
         } else {
-            &request.args
+            effective_args
         };
         let mut result = self.execute_statement(
             effective_stmt,

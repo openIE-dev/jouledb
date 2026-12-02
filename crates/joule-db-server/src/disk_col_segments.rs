@@ -587,6 +587,7 @@ pub struct DiskColumnTable {
     pub total_rows: usize,
     pub next_seq: u64,
     pub max_record_id: u64,
+    pub unique_int_cache: Arc<std::sync::Mutex<HashMap<usize, (usize, bool)>>>,
 }
 
 fn table_dir_path(db_path: &Path, table: &str) -> PathBuf {
@@ -2376,6 +2377,7 @@ impl DiskColumnTable {
             total_rows: 0,
             next_seq: 0,
             max_record_id: 0,
+            unique_int_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         };
         dt.save_manifest(false)?;
         Ok(dt)
@@ -2459,6 +2461,7 @@ impl DiskColumnTable {
             total_rows,
             next_seq: manifest.next_seq,
             max_record_id: manifest.max_record_id,
+            unique_int_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
 
@@ -2713,6 +2716,44 @@ impl DiskColumnTable {
             any = true;
         }
         any.then_some((lo, hi))
+    }
+
+    pub fn global_int_bounds_any(&self, col_name: &str) -> Option<(i64, i64)> {
+        let ci = self.col_index.get(col_name).copied().or_else(|| {
+            self.col_order
+                .iter()
+                .position(|c| c.eq_ignore_ascii_case(col_name))
+        })?;
+        let mut lo = i64::MAX;
+        let mut hi = i64::MIN;
+        let mut any = false;
+        for seg in &self.segments {
+            if seg.len == 0 {
+                continue;
+            }
+            let cm = seg.cols.get(ci)?;
+            if cm.null_count >= seg.len {
+                continue;
+            }
+            let slo = cm.min_int(seg.len)?;
+            let shi = cm.max_int(seg.len)?;
+            lo = lo.min(slo);
+            hi = hi.max(shi);
+            any = true;
+        }
+        any.then_some((lo, hi))
+    }
+
+    pub fn cached_col_unique_int(&self, ci: usize) -> Option<bool> {
+        let g = self.unique_int_cache.lock().ok()?;
+        let &(n_segs, is_uniq) = g.get(&ci)?;
+        (n_segs == self.segments.len()).then_some(is_uniq)
+    }
+
+    pub fn set_cached_col_unique_int(&self, ci: usize, is_uniq: bool) {
+        if let Ok(mut g) = self.unique_int_cache.lock() {
+            g.insert(ci, (self.segments.len(), is_uniq));
+        }
     }
 
     /// Zero-arena-expansion streaming `.jcol` `Text` / `FSST` predicate evaluator.

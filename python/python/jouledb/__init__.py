@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.36.0"
+__version__ = "0.37.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1461,6 +1461,92 @@ class Connection:
                 "added_edges": [[int(u), int(v)] for u, v in (added_edges or [])],
                 "removed_edges": [[int(u), int(v)] for u, v in (removed_edges or [])],
                 "top_k": int(top_k),
+            },
+        )
+
+    def reg_vm_eval(
+        self,
+        expressions: str,
+        filters: Optional[str] = None,
+        columns: Optional[Dict[str, List[float]]] = None,
+        table: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Compile & evaluate arithmetic projections in 512-lane L1 SSA Register VM with CSE & peephole fusion."""
+        return self._json_request(
+            "POST",
+            "/api/v1/sql/reg-vm/eval",
+            {
+                "expressions": expressions,
+                "filters": filters,
+                "columns": {k: [float(x) for x in v] for k, v in (columns or {}).items()},
+                "table": table,
+            },
+        )
+
+    def dbsp_join_delta_init(
+        self,
+        session: str,
+        initial_left: Optional[List[Dict[str, Any]]] = None,
+        initial_right: Optional[List[Dict[str, Any]]] = None,
+        measure_op: str = "product",
+        use_right_group_key: bool = True,
+        verify_exact: bool = True,
+    ) -> Dict[str, Any]:
+        """Initialize a stateful Bilinear DBSP Z-set incremental join-aggregate IVM session."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/join-delta/init",
+            {
+                "session": session,
+                "measure_op": measure_op,
+                "use_right_group_key": bool(use_right_group_key),
+                "initial_left": initial_left or [],
+                "initial_right": initial_right or [],
+                "verify_exact": bool(verify_exact),
+            },
+        )
+
+    def dbsp_join_delta_apply(
+        self,
+        session: str,
+        delta_left: Optional[List[Dict[str, Any]]] = None,
+        delta_right: Optional[List[Dict[str, Any]]] = None,
+        verify_exact: bool = True,
+    ) -> Dict[str, Any]:
+        """Apply signed Z-set tuple deltas via exact bilinear DBSP join identity."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/join-delta/apply",
+            {
+                "session": session,
+                "delta_left": delta_left or [],
+                "delta_right": delta_right or [],
+                "verify_exact": bool(verify_exact),
+            },
+        )
+
+    def abacus_calibrate(
+        self,
+        session: str,
+        arms: Optional[List[Dict[str, Any]]] = None,
+        observations: Optional[List[Dict[str, Any]]] = None,
+        min_quality: float = 0.85,
+        max_joules: Optional[float] = None,
+        max_cost_usd: Optional[float] = None,
+        exploration_c: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Calibrate & query the Abacus UCB1-Tuned online multi-armed bandit semantic operator router."""
+        return self._json_request(
+            "POST",
+            "/api/v1/semantic/abacus/calibrate",
+            {
+                "session": session,
+                "exploration_c": exploration_c,
+                "arms": arms or [],
+                "observations": observations or [],
+                "min_quality": float(min_quality),
+                "max_joules": max_joules,
+                "max_cost_usd": max_cost_usd,
             },
         )
 

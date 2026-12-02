@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 35 formats (.macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 43 formats (.mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1446,7 +1446,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.list_binary_formats",
-        "List all 35 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering Mach-O/PE/ELF/WASM executables, HDF5/NetCDF/NumPy/FITS/NIfTI/DICOM science & medical, PCAP/PCAPNG network traces, OpenEXR/JPEG/GeoTIFF/MIDI/FLAC/WAV/MP4 media, Avro/Parquet/Arrow columnar, GDSII VLSI EDA, CAD/3D, ML weights, PDF, SQLite, ZIP/USDZ/MCPB, and POSIX TAR OCI/WebDataset shards)",
+        "List all 43 zero-tag binary formats natively indexed by BinaryMediaCAS (magic signatures, extensions, and domains covering MCAP robotics, LAS LiDAR, PLY 3D Gaussian Splatting, KTX2 GPU textures, OpenUSD Crate .usdc, BAM/BCF genomics, IEEE 1364 VCD RTL waveforms, Mach-O/PE/ELF/WASM executables, HDF5/NetCDF/NumPy/FITS/NIfTI/DICOM science & medical, PCAP/PCAPNG network traces, OpenEXR/JPEG/GeoTIFF/MIDI/FLAC/WAV/MP4 media, Avro/Parquet/Arrow columnar, GDSII VLSI EDA, CAD/3D, ML weights, PDF, SQLite, ZIP/USDZ/MCPB, and POSIX TAR OCI/WebDataset shards)",
         serde_json::json!({ "type": "object", "properties": {} }),
     ));
     tools.push(plain_tool(
@@ -1679,6 +1679,67 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
                 "added_edges": { "type": "array", "description": "Directed [src, dst] edges to insert", "items": { "type": "array" } },
                 "removed_edges": { "type": "array", "description": "Directed [src, dst] edges to delete", "items": { "type": "array" } },
                 "top_k": { "type": "integer", "description": "Top-k updated nodes to return (default 10)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "sql.reg_vm_eval",
+        "Compile and evaluate multi-projection numeric arithmetic expressions via JouleDB's Umbra/Velox-style 512-lane L1 SSA Register Expression VM with Common Subexpression Elimination (CSE) and fused MulOneMinus/MulOnePlus SIMD peepholes",
+        serde_json::json!({
+            "type": "object",
+            "required": ["expressions"],
+            "properties": {
+                "expressions": { "type": "string", "description": "Semicolon-separated '[alias=]infix_expr;...' outputs (e.g. 'disc=price*(1-disc);charge=price*(1-disc)*(1+tax)')" },
+                "filters": { "type": "string", "description": "Optional filter spec ('col:lo..hi' or 'col<=val;...')" },
+                "table": { "type": "string", "description": "Optional SQL table name to scan" },
+                "columns": { "type": "object", "description": "Optional inline column_name -> [f64] arrays" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.join_delta_init",
+        "Initialize a Budiu et al. (VLDB 2023 Best Paper) bilinear indexed Z-set join + GROUP BY incremental view maintenance session (Delta(A join B) = DeltaA join B + A join DeltaB + DeltaA join DeltaB)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful DBSP join IVM session name" },
+                "measure_op": { "type": "string", "description": "Measure combination mode: 'product' (default), 'sum', 'left', or 'right'" },
+                "use_right_group_key": { "type": "boolean", "description": "Group by right-side tuple group_key (default true)" },
+                "initial_left": { "type": "array", "description": "Initial Z-set tuples for left relation A", "items": { "type": "object" } },
+                "initial_right": { "type": "array", "description": "Initial Z-set tuples for right relation B", "items": { "type": "object" } },
+                "verify_exact": { "type": "boolean", "description": "Verify 0.0 error against full join recomputation (default true)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.join_delta_apply",
+        "Apply signed Z-set insertion (+w) and retraction (-w) tuple deltas to an active bilinear DBSP join session in O(|Delta|) work without rescanning untouched keys",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful DBSP join IVM session name" },
+                "delta_left": { "type": "array", "description": "Signed Z-set deltas for left relation A", "items": { "type": "object" } },
+                "delta_right": { "type": "array", "description": "Signed Z-set deltas for right relation B", "items": { "type": "object" } },
+                "verify_exact": { "type": "boolean", "description": "Verify 0.0 error against full join recomputation (default true)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "semantic.abacus_calibrate",
+        "Calibrate and route declarative AI / semantic SQL physical operator arms via CIDR 2025 Palimpzest / Abacus Welford empirical-variance UCB1-Tuned multi-armed bandit optimization",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Stateful Abacus bandit calibrator session name" },
+                "exploration_c": { "type": "number", "description": "UCB1-Tuned exploration multiplier c (default 0.8)" },
+                "arms": { "type": "array", "description": "Candidate physical operator arms ({arm_id, model_tier, est_cost_usd, est_latency_ms, est_joules, prior_quality})", "items": { "type": "object" } },
+                "observations": { "type": "array", "description": "Runtime quality/joule/latency observations ({arm_id, quality, joules, latency_ms})", "items": { "type": "object" } },
+                "min_quality": { "type": "number", "description": "Target minimum quality threshold in [0.0, 1.0] (default 0.85)" },
+                "max_joules": { "type": "number", "description": "Optional per-invocation Joule ceiling" },
+                "max_cost_usd": { "type": "number", "description": "Optional per-invocation USD cost ceiling" }
             }
         }),
     ));

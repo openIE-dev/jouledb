@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.36.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.37.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.36.0"
+    public static let version = "0.37.0"
     private let baseURL: URL
     private let token: String?
 
@@ -210,6 +210,44 @@ public actor JouleDBClient {
             "added_edges": addedEdges,
             "removed_edges": removedEdges,
             "top_k": topK,
+        ])
+    }
+
+    public func regVmEval(expressions: String, columns: [String: [Double]] = [:], filters: String? = nil, table: String? = nil) async throws -> [String: Any] {
+        var payload: [String: Any] = [
+            "expressions": expressions,
+            "columns": columns,
+        ]
+        if let f = filters { payload["filters"] = f }
+        if let t = table { payload["table"] = t }
+        return try await postJSON(path: "/api/v1/sql/reg-vm/eval", body: payload)
+    }
+
+    public func dbspJoinDeltaInit(session: String, initialLeft: [[String: Any]] = [], initialRight: [[String: Any]] = [], measureOp: String = "product", verifyExact: Bool = true) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/dbsp/join-delta/init", body: [
+            "session": session,
+            "measure_op": measureOp,
+            "initial_left": initialLeft,
+            "initial_right": initialRight,
+            "verify_exact": verifyExact,
+        ])
+    }
+
+    public func dbspJoinDeltaApply(session: String, deltaLeft: [[String: Any]] = [], deltaRight: [[String: Any]] = [], verifyExact: Bool = true) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/dbsp/join-delta/apply", body: [
+            "session": session,
+            "delta_left": deltaLeft,
+            "delta_right": deltaRight,
+            "verify_exact": verifyExact,
+        ])
+    }
+
+    public func abacusCalibrate(session: String, arms: [[String: Any]] = [], observations: [[String: Any]] = [], minQuality: Double = 0.85) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/semantic/abacus/calibrate", body: [
+            "session": session,
+            "arms": arms,
+            "observations": observations,
+            "min_quality": minQuality,
         ])
     }
 

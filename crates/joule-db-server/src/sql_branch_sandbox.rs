@@ -148,6 +148,8 @@ pub struct SqlBranchSandboxManager {
     branches: RwLock<HashMap<String, Arc<SqlBranchEntry>>>,
     session_branches: RwLock<HashMap<String, String>>,
     session_guardrails: RwLock<HashMap<String, SessionGuardrailPolicy>>,
+    has_session_branches: std::sync::atomic::AtomicBool,
+    has_session_guardrails: std::sync::atomic::AtomicBool,
     cached_main_base: Mutex<Option<((u64, usize), Arc<HashMap<String, TableBaseSnapshot>>)>>,
 }
 
@@ -172,6 +174,8 @@ impl SqlBranchSandboxManager {
             branches: RwLock::new(HashMap::new()),
             session_branches: RwLock::new(HashMap::new()),
             session_guardrails: RwLock::new(HashMap::new()),
+            has_session_branches: std::sync::atomic::AtomicBool::new(false),
+            has_session_guardrails: std::sync::atomic::AtomicBool::new(false),
             cached_main_base: Mutex::new(None),
         }
     }
@@ -186,10 +190,16 @@ impl SqlBranchSandboxManager {
                     map.remove(session_key);
                 }
             }
+            self.has_session_branches
+                .store(!map.is_empty(), Ordering::Release);
         }
     }
 
+    #[inline]
     pub fn get_session_branch(&self, session_key: &str) -> Option<String> {
+        if !self.has_session_branches.load(Ordering::Acquire) {
+            return None;
+        }
         self.session_branches
             .read()
             .ok()
@@ -212,19 +222,28 @@ impl SqlBranchSandboxManager {
                         spent_joules_uj: 0,
                     });
             f(entry);
+            self.has_session_guardrails
+                .store(!map.is_empty(), Ordering::Release);
         }
     }
 
+    #[inline]
     pub fn check_session_guardrails(
         &self,
         session_key: Option<&str>,
         branch_name: Option<&str>,
         sql: &str,
     ) -> Result<(), QueryErrorResponse> {
+        let has_sg = self.has_session_guardrails.load(Ordering::Acquire);
+        let has_bn = branch_name.is_some_and(|bn| !bn.eq_ignore_ascii_case("main"));
+        if !has_sg && !has_bn {
+            return Ok(());
+        }
         let mut block_ddl = false;
         let mut require_where = false;
 
-        if let Some(sk) = session_key
+        if has_sg
+            && let Some(sk) = session_key
             && let Ok(map) = self.session_guardrails.read()
             && let Some(pol) = map.get(sk)
         {
@@ -286,7 +305,8 @@ impl SqlBranchSandboxManager {
             .map(|j| (j.max(0.0) * 1_000_000.0).round() as u64)
             .unwrap_or(10)
             .max(1);
-        if let Some(sk) = session_key
+        if self.has_session_guardrails.load(Ordering::Acquire)
+            && let Some(sk) = session_key
             && let Ok(mut map) = self.session_guardrails.write()
             && let Some(pol) = map.get_mut(sk)
         {
@@ -852,6 +872,7 @@ struct HeldRowLock {
 pub struct RowLockManager {
     /// `(table_lower, row_key) -> Vec<HeldRowLock>`
     locks: Mutex<HashMap<(String, String), Vec<HeldRowLock>>>,
+    active_lock_count: std::sync::atomic::AtomicUsize,
 }
 
 impl RowLockManager {
@@ -893,6 +914,7 @@ impl RowLockManager {
                             owner_session: sid.to_string(),
                             exclusive,
                         });
+                        self.active_lock_count.fetch_add(1, Ordering::Release);
                     }
                     return Ok(true);
                 }
@@ -926,12 +948,22 @@ impl RowLockManager {
     }
 
     /// Release all row locks owned by `session_id` (called on `COMMIT` / `ROLLBACK`).
+    #[inline]
     pub fn release_session(&self, session_id: &str) {
+        if self.active_lock_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if let Ok(mut map) = self.locks.lock() {
+            let mut removed = 0usize;
             map.retain(|_, holders| {
+                let before = holders.len();
                 holders.retain(|h| h.owner_session != session_id);
+                removed += before - holders.len();
                 !holders.is_empty()
             });
+            if removed > 0 {
+                self.active_lock_count.fetch_sub(removed, Ordering::Release);
+            }
         }
     }
 }
