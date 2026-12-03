@@ -246,7 +246,7 @@ fn build_synthetic_tar() -> (Vec<u8>, u64, Vec<u8>) {
 async fn test_v035_free_join_palimpzest_27_format_cas_flat_combining_and_tpch_q13_q21_e2e() {
     // 1. Verify `112` SOTA MCP tools & Responsive Studio UI (`v0.35.0 · 112 Tools`, `27 formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 132);
+    assert_eq!(tools.len(), 136);
     for expected in [
         "query.free_join_exec",
         "semantic.palimpzest_plan",
@@ -259,9 +259,9 @@ async fn test_v035_free_join_palimpzest_27_format_cas_flat_combining_and_tpch_q1
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.40.0"));
-    assert!(studio_html.contains("132 Tools"));
-    assert!(studio_html.contains("67 formats"));
+    assert!(studio_html.contains("v0.41.0"));
+    assert!(studio_html.contains("136 Tools"));
+    assert!(studio_html.contains("75 formats"));
 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(SimpleQueryExecutor::open(dir.path()));
@@ -269,8 +269,8 @@ async fn test_v035_free_join_palimpzest_27_format_cas_flat_combining_and_tpch_q1
 
     // 2. Verify Universal `43`-Format Zero-Tag Binary CAS (including all `7` `v0.35.0` scientific/medical/EDA/OCI formats)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(67));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 67);
+    assert_eq!(catalog["format_count"].as_u64(), Some(75));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 75);
 
     let (npy_bytes, npy_off, npy_raw) = build_synthetic_npy();
     let fits_bytes = build_synthetic_fits();

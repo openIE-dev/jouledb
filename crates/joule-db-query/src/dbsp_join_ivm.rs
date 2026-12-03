@@ -104,7 +104,7 @@ struct StoredRow {
     weight: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct DbspGroupAggregate {
     pub group_key: String,
     pub tuple_multiplicity: i64,
@@ -1307,6 +1307,297 @@ impl DbspMultiWayJoinSession {
         }
         max_err
     }
+
+    /// Compute a canonical `SHA-256` hex digest over the live `DbspMultiWayJoinSession` state
+    /// (`epoch`, `cdc_cursors`, `k` relation `by_row_id` maps, and grouped `ZSet` output).
+    pub fn state_sha256_hex(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"JMJD-STATE-V1:");
+        h.update(self.epoch.to_le_bytes());
+        h.update((self.group_table_idx as u64).to_le_bytes());
+        for c in self.cdc_cursors.as_deref().unwrap_or(&[]) {
+            h.update(c.to_le_bytes());
+        }
+        for (ri, rel) in self.rels.iter().enumerate() {
+            h.update((ri as u64).to_le_bytes());
+            h.update((rel.by_row_id.len() as u64).to_le_bytes());
+            for (rid, row) in &rel.by_row_id {
+                h.update((rid.len() as u32).to_le_bytes());
+                h.update(rid.as_bytes());
+                h.update(row.in_key.as_bytes());
+                h.update([0x1F]);
+                h.update(row.out_key.as_bytes());
+                h.update([0x1F]);
+                h.update(row.group_key.as_bytes());
+                h.update(row.measure.to_bits().to_le_bytes());
+                h.update(row.weight.to_le_bytes());
+            }
+        }
+        for (gk, &(mult, wsum)) in &self.groups {
+            if mult != 0 {
+                h.update((gk.len() as u32).to_le_bytes());
+                h.update(gk.as_bytes());
+                h.update(mult.to_le_bytes());
+                h.update(wsum.to_bits().to_le_bytes());
+            }
+        }
+        let digest = h.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    /// Serialize this `DbspMultiWayJoinSession` into a compact, versioned `JMJD\x01` + `SHA-256` + `CRC-32`
+    /// binary checkpoint envelope (`0` duplicate secondary index maps stored on disk; `by_in_key` and
+    /// `by_out_key` reconstruct deterministically in linear $O(\sum |R_i|)$ on restore!).
+    pub fn to_jmjd_bytes(&self) -> Result<(Vec<u8>, DbspCheckpointReceipt), String> {
+        let state_sha256_hex = self.state_sha256_hex();
+        let rel_rows: Vec<Vec<JmjdStoredTuple>> = self
+            .rels
+            .iter()
+            .map(|r| {
+                r.by_row_id
+                    .iter()
+                    .map(|(rid, row)| JmjdStoredTuple {
+                        row_id: rid.clone(),
+                        in_key: row.in_key.clone(),
+                        out_key: row.out_key.clone(),
+                        group_key: row.group_key.clone(),
+                        measure_bits: row.measure.to_bits(),
+                        weight: row.weight,
+                    })
+                    .collect()
+            })
+            .collect();
+        let group_entries: Vec<(String, i64, u64)> = self
+            .groups
+            .iter()
+            .filter(|&(_, &(m, _))| m != 0)
+            .map(|(k, &(m, s))| (k.clone(), m, s.to_bits()))
+            .collect();
+        let total_tuples: usize = rel_rows.iter().map(Vec::len).sum();
+        let active_groups = group_entries.len();
+
+        let payload = JmjdWirePayload {
+            specs: self.specs.clone(),
+            group_table_idx: self.group_table_idx,
+            measure_op: self.measure_op,
+            epoch: self.epoch,
+            cdc_cursors: self.cdc_cursors.clone(),
+            rel_rows,
+            group_entries,
+            state_sha256_hex: state_sha256_hex.clone(),
+        };
+        let body = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
+        let mut buf = Vec::with_capacity(13 + body.len());
+        buf.extend_from_slice(JMJD_MAGIC);
+        buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&body);
+        let crc = jmjd_crc32(&buf);
+        buf.extend_from_slice(&crc.to_le_bytes());
+
+        let receipt = DbspCheckpointReceipt {
+            magic: "JMJD\\x01".to_string(),
+            epoch: self.epoch,
+            num_tables: self.specs.len(),
+            total_stored_tuples: total_tuples,
+            active_groups,
+            cdc_cursors: self.cdc_cursors.clone().unwrap_or_default(),
+            checkpoint_bytes: buf.len(),
+            state_sha256_hex,
+            crc32_hex: format!("{crc:08x}"),
+            rows_scanned_from_sql: 0,
+        };
+        Ok((buf, receipt))
+    }
+
+    /// Restore a `DbspMultiWayJoinSession` from a `JMJD\x01` binary envelope, verifying `CRC-32`
+    /// and `SHA-256` state equivalence with **zero base-table SQL scans (`rows_scanned_from_sql = 0`)**.
+    pub fn from_jmjd_bytes(bytes: &[u8]) -> Result<(Self, DbspCheckpointReceipt), String> {
+        if bytes.len() < 13 || &bytes[0..5] != JMJD_MAGIC {
+            return Err("invalid JMJD\\x01 checkpoint magic".to_string());
+        }
+        let body_len = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+        if bytes.len() != 13 + body_len {
+            return Err("truncated or trailing JMJD\\x01 checkpoint bytes".to_string());
+        }
+        let expected_crc = u32::from_le_bytes([
+            bytes[9 + body_len],
+            bytes[10 + body_len],
+            bytes[11 + body_len],
+            bytes[12 + body_len],
+        ]);
+        let actual_crc = jmjd_crc32(&bytes[..9 + body_len]);
+        if expected_crc != actual_crc {
+            return Err(format!(
+                "JMJD\\x01 CRC-32 mismatch: expected {expected_crc:08x}, got {actual_crc:08x}"
+            ));
+        }
+        let payload: JmjdWirePayload =
+            serde_json::from_slice(&bytes[9..9 + body_len]).map_err(|e| e.to_string())?;
+        let k = payload.specs.len();
+        if payload.rel_rows.len() != k {
+            return Err("JMJD\\x01 relation count mismatch vs specs".to_string());
+        }
+
+        let mut rels: Vec<MultiRelState> = (0..k).map(|_| MultiRelState::default()).collect();
+        let mut total_tuples = 0usize;
+        for (ri, rows) in payload.rel_rows.into_iter().enumerate() {
+            let index_in = ri > 0;
+            let index_out = ri + 1 < k;
+            total_tuples += rows.len();
+            for t in rows {
+                let stored = MultiStoredRow {
+                    in_key: t.in_key,
+                    out_key: t.out_key,
+                    group_key: t.group_key,
+                    measure: f64::from_bits(t.measure_bits),
+                    weight: t.weight,
+                };
+                if index_in {
+                    rels[ri]
+                        .by_in_key
+                        .entry(stored.in_key.clone())
+                        .or_default()
+                        .insert(t.row_id.clone(), stored.clone());
+                }
+                if index_out {
+                    rels[ri]
+                        .by_out_key
+                        .entry(stored.out_key.clone())
+                        .or_default()
+                        .insert(t.row_id.clone(), stored.clone());
+                }
+                rels[ri].by_row_id.insert(t.row_id, stored);
+            }
+        }
+
+        let mut groups = BTreeMap::new();
+        for (gk, mult, wsum_bits) in payload.group_entries {
+            if mult != 0 {
+                groups.insert(gk, (mult, f64::from_bits(wsum_bits)));
+            }
+        }
+        let active_groups = groups.len();
+
+        let session = Self {
+            specs: payload.specs,
+            group_table_idx: if k == 0 {
+                0
+            } else {
+                payload.group_table_idx.min(k - 1)
+            },
+            measure_op: payload.measure_op,
+            epoch: payload.epoch,
+            cdc_cursors: payload.cdc_cursors,
+            rels,
+            groups,
+        };
+        let computed_sha = session.state_sha256_hex();
+        if computed_sha != payload.state_sha256_hex {
+            return Err(format!(
+                "JMJD\\x01 SHA-256 state digest mismatch: expected {}, got {}",
+                payload.state_sha256_hex, computed_sha
+            ));
+        }
+
+        let receipt = DbspCheckpointReceipt {
+            magic: "JMJD\\x01".to_string(),
+            epoch: session.epoch,
+            num_tables: session.specs.len(),
+            total_stored_tuples: total_tuples,
+            active_groups,
+            cdc_cursors: session.cdc_cursors.clone().unwrap_or_default(),
+            checkpoint_bytes: bytes.len(),
+            state_sha256_hex: computed_sha,
+            crc32_hex: format!("{actual_crc:08x}"),
+            rows_scanned_from_sql: 0,
+        };
+        Ok((session, receipt))
+    }
+
+    /// Atomically persist `JMJD\x01` snapshot to disk (`tmp -> sync_all -> rename`).
+    pub fn save_jmjd_file(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<DbspCheckpointReceipt, String> {
+        use std::io::Write as _;
+        let (bytes, receipt) = self.to_jmjd_bytes()?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_path = path.with_extension("jmjd.tmp");
+        {
+            let mut f = std::fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+            f.write_all(&bytes).map_err(|e| e.to_string())?;
+            f.sync_all().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| e.to_string())?;
+        Ok(receipt)
+    }
+
+    /// Cold-load and cryptographically verify a `JMJD\x01` snapshot from disk (`0` SQL scans).
+    pub fn load_jmjd_file(
+        path: &std::path::Path,
+    ) -> Result<(Self, DbspCheckpointReceipt), String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        Self::from_jmjd_bytes(&bytes)
+    }
+}
+
+const JMJD_MAGIC: &[u8; 5] = b"JMJD\x01";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JmjdStoredTuple {
+    row_id: String,
+    in_key: String,
+    out_key: String,
+    group_key: String,
+    measure_bits: u64,
+    weight: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct JmjdWirePayload {
+    specs: Vec<DbspMultiTableSpec>,
+    group_table_idx: usize,
+    measure_op: DbspJoinMeasureOp,
+    epoch: u64,
+    cdc_cursors: Option<Vec<u64>>,
+    rel_rows: Vec<Vec<JmjdStoredTuple>>,
+    group_entries: Vec<(String, i64, u64)>,
+    state_sha256_hex: String,
+}
+
+/// Receipt emitted by `JMJD\x01` durable `DBSP` checkpointing and zero-scan cold restore.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbspCheckpointReceipt {
+    pub magic: String,
+    pub epoch: u64,
+    pub num_tables: usize,
+    pub total_stored_tuples: usize,
+    pub active_groups: usize,
+    pub cdc_cursors: Vec<u64>,
+    pub checkpoint_bytes: usize,
+    pub state_sha256_hex: String,
+    pub crc32_hex: String,
+    pub rows_scanned_from_sql: usize,
+}
+
+fn jmjd_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 #[cfg(test)]
@@ -1611,5 +1902,75 @@ mod tests {
         );
         assert_eq!(r2.sync_mode, "cdc_zero_scan");
         assert!(r2.max_abs_error_vs_full_join.unwrap_or(1.0) < 1e-9);
+
+        // Verify JMJD\x01 durable checkpoint + cold-restart zero-scan restore + Epoch-3 CDC continuation
+        let pre_sha = sess.state_sha256_hex();
+        let pre_groups = sess.snapshot_groups();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "jouledb_jmjd_test_{}_{}",
+            std::process::id(),
+            sess.epoch
+        ));
+        let ckpt_path = tmp_dir.join("orders_3way.jmjd");
+        let save_rec = sess.save_jmjd_file(&ckpt_path).expect("save_jmjd_file");
+        assert_eq!(save_rec.rows_scanned_from_sql, 0);
+        assert_eq!(save_rec.epoch, 2);
+        assert_eq!(save_rec.num_tables, 3);
+        assert_eq!(save_rec.cdc_cursors, vec![1, 2, 3]);
+        assert_eq!(save_rec.state_sha256_hex, pre_sha);
+
+        // Corrupting a payload byte must fail CRC-32 verification cleanly
+        let mut raw_bytes = std::fs::read(&ckpt_path).expect("read jmjd");
+        let mid = raw_bytes.len() / 2;
+        raw_bytes[mid] ^= 0x5A;
+        assert!(DbspMultiWayJoinSession::from_jmjd_bytes(&raw_bytes).is_err());
+
+        // Cold restore from disk (`0` SQL scans) and apply Epoch-3 CDC delta
+        let (mut restored, load_rec) =
+            DbspMultiWayJoinSession::load_jmjd_file(&ckpt_path).expect("load_jmjd_file");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(load_rec, save_rec);
+        assert_eq!(restored.snapshot_groups(), pre_groups);
+
+        let r3_orig = sess.apply_cdc_transitions(
+            &[
+                Vec::new(),
+                Vec::new(),
+                vec![(
+                    None,
+                    Some(DbspMultiZTuple {
+                        row_id: "l4".into(),
+                        in_key: "o3".into(),
+                        out_key: String::new(),
+                        group_key: String::new(),
+                        measure: 250.0,
+                        weight: 1,
+                    }),
+                )],
+            ],
+            vec![1, 2, 4],
+            true,
+        );
+        let r3_restored = restored.apply_cdc_transitions(
+            &[
+                Vec::new(),
+                Vec::new(),
+                vec![(
+                    None,
+                    Some(DbspMultiZTuple {
+                        row_id: "l4".into(),
+                        in_key: "o3".into(),
+                        out_key: String::new(),
+                        group_key: String::new(),
+                        measure: 250.0,
+                        weight: 1,
+                    }),
+                )],
+            ],
+            vec![1, 2, 4],
+            true,
+        );
+        assert_eq!(r3_restored.groups, r3_orig.groups);
+        assert!(r3_restored.max_abs_error_vs_full_join.unwrap_or(1.0) < 1e-9);
     }
 }

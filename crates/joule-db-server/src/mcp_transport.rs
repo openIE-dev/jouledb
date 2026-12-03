@@ -1910,13 +1910,71 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_ebml_sstable_vm_spans",
-        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for Matroska/WebM EBML (.mkv/.webm), AVIF/HEIC HDR (.avif/.heic), ICC color profiles (.icc/.icm), VMware/Hyper-V VM disks (.vmdk/.vhdx), SquashFS rootfs (.sqfs/.snap), RocksDB/LevelDB SSTables (.sst/.ldb), Blosc/Zarr arrays (.blosc/.b2nd), and CBOR/MessagePack (.cbor/.msgpack) across all 67 Binary CAS formats",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for Matroska/WebM EBML (.mkv/.webm), AVIF/HEIC HDR (.avif/.heic), ICC color profiles (.icc/.icm), VMware/Hyper-V VM disks (.vmdk/.vhdx), SquashFS rootfs (.sqfs/.snap), RocksDB/LevelDB SSTables (.sst/.ldb), Blosc/Zarr arrays (.blosc/.b2nd), and CBOR/MessagePack (.cbor/.msgpack) across all 75 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
             "properties": {
                 "world": { "type": "string", "description": "World branch name (default 'main')" },
                 "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.pgm_build",
+        "Build a VLDB 2020 Optimal Piecewise Geometric Model Learned Index (PGM-Index) via O(N) shrinking-cone convex-hull PLA segmentation over a SQL table column or explicit i64 keys",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "Learned PGM-Index handle name" },
+                "epsilon": { "type": "integer", "description": "Maximum rank prediction error bound epsilon >= 1 (default 64)" },
+                "keys": {
+                    "type": "array",
+                    "description": "Explicit i64 keys when not building from a SQL table column",
+                    "items": { "type": "integer" }
+                },
+                "table": { "type": "string", "description": "Optional source SQL table name" },
+                "column": { "type": "string", "description": "Optional source integer column name" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.pgm_query",
+        "Query a registered PGM-Index for exact O(log_epsilon U + log2 epsilon) range COUNT and exact i128 SUM over [lo, hi] with zero false positives or negatives",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name", "lo", "hi"],
+            "properties": {
+                "name": { "type": "string", "description": "Registered PGM-Index handle name" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.multi_join_checkpoint",
+        "Atomically save or cold-restore a multi-way (2..=6 tables) DBSP Z-Set IVM session using a durable JMJD\\x01 + SHA-256 + CRC-32 NVMe snapshot (0 SQL rows scanned on cold restart)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Multi-way DBSP IVM session name" },
+                "action": { "type": "string", "description": "save | restore (default 'save')" },
+                "path": { "type": "string", "description": "Optional custom .jmjd checkpoint file path" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_gis_ml_vortex_spans",
+        "Inspect zero-ETL binary headers, spatial MBR centroids, and seekable WebDAV HTTP 206 byte spans for Vector GIS (.shp/.fgb), Edge ML (.tflite), Vortex columnar (.vortex), LMDB/BoltDB CoW KV (.mdb/.bolt/.bbolt), Alembic/Draco 3D (.abc/.drc), JPEG XL/DjVu (.jxl/.djvu), AIFF/AVI (.aiff/.avi), and gzip/bzip2/lz4 (.gz/.bz2/.lz4) across all 75 Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Optional virtual file path inside WorldCommit CAS" },
+                "path_prefix": { "type": "string", "description": "Optional directory prefix when scanning world files (default '/')" },
+                "max_spans": { "type": "integer", "description": "Maximum spans/files to return (default 64)" }
             }
         }),
     ));

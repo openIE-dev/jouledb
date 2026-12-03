@@ -340,6 +340,51 @@ pub trait QueryExecutor: Send + Sync {
         ))
     }
 
+    fn build_pgm_index(
+        &self,
+        _name: &str,
+        _epsilon: usize,
+        _keys: &[i64],
+        _table: Option<&str>,
+        _column: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Result<joule_db_query::pgm_index::PgmIndexStats, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "build_pgm_index unsupported on this executor",
+        ))
+    }
+
+    fn query_pgm_index(
+        &self,
+        _name: &str,
+        _lo: i64,
+        _hi: i64,
+    ) -> Result<joule_db_query::pgm_index::PgmRangeQueryResult, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "query_pgm_index unsupported on this executor",
+        ))
+    }
+
+    fn checkpoint_dbsp_multi_join(
+        &self,
+        _session: &str,
+        _custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "checkpoint_dbsp_multi_join unsupported on this executor",
+        ))
+    }
+
+    fn restore_dbsp_multi_join(
+        &self,
+        _session: &str,
+        _custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "restore_dbsp_multi_join unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -647,6 +692,7 @@ pub struct SotaFrontierRuntime {
             ),
         >,
     >,
+    pub pgm_indexes: std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::PgmIndex>>,
 }
 
 impl SimpleQueryExecutor {
@@ -3291,6 +3337,367 @@ impl SimpleQueryExecutor {
         }))
     }
 
+    pub fn build_pgm_index_impl(
+        &self,
+        name: &str,
+        epsilon: usize,
+        keys: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::pgm_index::PgmIndexStats, QueryErrorResponse> {
+        let idx_name = name.trim();
+        if idx_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "PGM-Index `name` must be non-empty",
+            ));
+        }
+        let mut owned_keys: Vec<i64>;
+        let src_keys: &[i64] = if let (Some(raw_tbl), Some(raw_col)) = (table, column)
+            && !raw_tbl.trim().is_empty()
+            && !raw_col.trim().is_empty()
+        {
+            let clean = |raw: &str| -> String {
+                raw.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            };
+            let tbl = clean(raw_tbl);
+            let col = clean(raw_col);
+            if tbl.is_empty() || col.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "PGM-Index table and column must be valid SQL identifiers",
+                ));
+            }
+            let resp = self.execute_inner_mode(
+                &QueryRequest {
+                    sql: format!("SELECT {col} FROM {tbl}"),
+                    session_id: session_id.map(String::from),
+                    ..Default::default()
+                },
+                Instant::now(),
+                false,
+            )?;
+            owned_keys = Vec::with_capacity(resp.rows.len());
+            for row in &resp.rows {
+                if let Some(cell) = row.first()
+                    && let Some(iv) = cell
+                        .as_i64()
+                        .or_else(|| cell.as_f64().map(|f| f as i64))
+                        .or_else(|| cell.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                {
+                    owned_keys.push(iv);
+                }
+            }
+            owned_keys.as_slice()
+        } else {
+            keys
+        };
+        let pgm = joule_db_query::pgm_index::PgmIndex::build_from_keys(src_keys, epsilon.max(1));
+        let stats = pgm.stats();
+        let mut wmap = self
+            .sota_frontier
+            .pgm_indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        wmap.insert(idx_name.to_string(), pgm);
+        Ok(stats)
+    }
+
+    pub fn query_pgm_index_impl(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::PgmRangeQueryResult, QueryErrorResponse> {
+        let rmap = self
+            .sota_frontier
+            .pgm_indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(pgm) = rmap.get(name.trim()) else {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "PGM-Index '{}' not found",
+                name.trim()
+            )));
+        };
+        Ok(pgm.query_range(lo, hi))
+    }
+
+    fn resolve_jmjd_checkpoint_path(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<std::path::PathBuf, QueryErrorResponse> {
+        let safe_sess: String = session
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if safe_sess.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "DBSP multi-join session name must be non-empty",
+            ));
+        }
+        if let Some(cp) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(std::path::PathBuf::from(cp));
+        }
+        Ok(self
+            .amorphic
+            .db_path()
+            .join("dbsp_checkpoints")
+            .join(format!("{safe_sess}.jmjd")))
+    }
+
+    pub fn checkpoint_dbsp_multi_join_impl(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let path = self.resolve_jmjd_checkpoint_path(session, custom_path)?;
+        let sess_clone = {
+            let rreg = self
+                .sota_frontier
+                .dbsp_multi_join_ivm
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some((sess, _)) = rreg.get(session.trim()) else {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "DBSP multi-way join session '{}' not found",
+                    session.trim()
+                )));
+            };
+            sess.clone()
+        };
+        let receipt = sess_clone
+            .save_jmjd_file(&path)
+            .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "action": "save",
+            "session": session.trim(),
+            "path": path.display().to_string(),
+            "receipt": receipt,
+        }))
+    }
+
+    pub fn restore_dbsp_multi_join_impl(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let path = self.resolve_jmjd_checkpoint_path(session, custom_path)?;
+        let (restored, receipt) =
+            joule_db_query::dbsp_join_ivm::DbspMultiWayJoinSession::load_jmjd_file(&path)
+                .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+        let mut live_cursors = Vec::with_capacity(restored.specs.len());
+        for sp in &restored.specs {
+            live_cursors.push(self.amorphic.ensure_dbsp_multi_watch_zero_scan(&sp.table));
+        }
+        let groups = restored.snapshot_groups();
+        {
+            let mut wreg = self
+                .sota_frontier
+                .dbsp_multi_join_ivm
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wreg.insert(session.trim().to_string(), (restored, Some(live_cursors)));
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "action": "restore",
+            "session": session.trim(),
+            "path": path.display().to_string(),
+            "receipt": receipt,
+            "groups": groups,
+        }))
+    }
+
+    /// Execute `VLDB 2020` `PGM-Index` Learned Range Query TVF:
+    /// `SELECT * FROM PGM_INDEX_QUERY('idx_name', lo, hi)`
+    pub fn try_execute_pgm_index_query_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "pgm_index_query")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "PGM_INDEX_QUERY expects 3 arguments: PGM_INDEX_QUERY('index_name', lo, hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let name = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "PGM_INDEX_QUERY `lo` must be a valid i64 integer",
+            )));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "PGM_INDEX_QUERY `hi` must be a valid i64 integer",
+            )));
+        };
+        let (res, model_bytes) = {
+            let rmap = self
+                .sota_frontier
+                .pgm_indexes
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(pgm) = rmap.get(name) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "PGM-Index '{name}' not found"
+                ))));
+            };
+            (pgm.query_range(lo, hi), pgm.model_bytes() as i64)
+        };
+        let exact_sum_i64 = res.sum_values.round() as i64;
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "index_name".to_string(),
+                "lo".to_string(),
+                "hi".to_string(),
+                "count".to_string(),
+                "exact_sum".to_string(),
+                "levels_traversed".to_string(),
+                "predicted_lo".to_string(),
+                "actual_lo".to_string(),
+                "prediction_abs_error".to_string(),
+                "local_window_probes".to_string(),
+                "model_bytes".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(name),
+                serde_json::json!(lo),
+                serde_json::json!(hi),
+                serde_json::json!(res.matched_rows as i64),
+                serde_json::json!(exact_sum_i64),
+                serde_json::json!(res.levels_traversed as i64),
+                serde_json::json!(res.predicted_lo_pos as i64),
+                serde_json::json!(res.actual_lo_pos as i64),
+                serde_json::json!(res.prediction_abs_error as i64),
+                serde_json::json!(res.local_window_probes as i64),
+                serde_json::json!(model_bytes),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("VLDB2020_PGM_Learned_Index_ShrinkingCone_PLA".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Durable `JMJD\x01` `DBSP` Checkpoint Inspector TVF:
+    /// `SELECT * FROM DBSP_CHECKPOINT_INFO('session_name')`
+    pub fn try_execute_dbsp_checkpoint_info_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "dbsp_checkpoint_info")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 1 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DBSP_CHECKPOINT_INFO expects 1 argument: DBSP_CHECKPOINT_INFO('session_name')".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let path = match self.resolve_jmjd_checkpoint_path(sess_name, None) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let receipt = if path.exists() {
+            match joule_db_query::dbsp_join_ivm::DbspMultiWayJoinSession::load_jmjd_file(&path) {
+                Ok((_, rec)) => rec,
+                Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+            }
+        } else {
+            let rreg = self
+                .sota_frontier
+                .dbsp_multi_join_ivm
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some((sess, _)) = rreg.get(sess_name) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "DBSP session or JMJD\\x01 checkpoint '{sess_name}' not found"
+                ))));
+            };
+            match sess.to_jmjd_bytes() {
+                Ok((_, rec)) => rec,
+                Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+            }
+        };
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "session".to_string(),
+                "magic".to_string(),
+                "epoch".to_string(),
+                "num_tables".to_string(),
+                "total_stored_tuples".to_string(),
+                "active_groups".to_string(),
+                "checkpoint_bytes".to_string(),
+                "state_sha256_hex".to_string(),
+                "crc32_hex".to_string(),
+                "rows_scanned_from_sql".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(sess_name),
+                serde_json::json!(receipt.magic),
+                serde_json::json!(receipt.epoch as i64),
+                serde_json::json!(receipt.num_tables as i64),
+                serde_json::json!(receipt.total_stored_tuples as i64),
+                serde_json::json!(receipt.active_groups as i64),
+                serde_json::json!(receipt.checkpoint_bytes as i64),
+                serde_json::json!(receipt.state_sha256_hex),
+                serde_json::json!(receipt.crc32_hex),
+                serde_json::json!(receipt.rows_scanned_from_sql as i64),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("JMJD_v1_Durable_MultiWay_DBSP_ZeroScan_Checkpoint".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
     /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
     /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])`
     pub fn try_execute_dbsp_join_sync_sql(
@@ -4143,6 +4550,43 @@ impl QueryExecutor for SimpleQueryExecutor {
             verify_exact,
             session_id,
         )
+    }
+
+    fn build_pgm_index(
+        &self,
+        name: &str,
+        epsilon: usize,
+        keys: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::pgm_index::PgmIndexStats, QueryErrorResponse> {
+        self.build_pgm_index_impl(name, epsilon, keys, table, column, session_id)
+    }
+
+    fn query_pgm_index(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::PgmRangeQueryResult, QueryErrorResponse> {
+        self.query_pgm_index_impl(name, lo, hi)
+    }
+
+    fn checkpoint_dbsp_multi_join(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.checkpoint_dbsp_multi_join_impl(session, custom_path)
+    }
+
+    fn restore_dbsp_multi_join(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.restore_dbsp_multi_join_impl(session, custom_path)
     }
 
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -5957,6 +6401,38 @@ impl SimpleQueryExecutor {
                     start,
                 ) {
                     return mj_res;
+                }
+            }
+
+            // Native VLDB 2020 `PGM-Index` Learned Range Query TVF (`SELECT * FROM PGM_INDEX_QUERY('idx', lo, hi)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"pgm_index_query(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(pgm_res) = self.try_execute_pgm_index_query_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return pgm_res;
+                }
+            }
+
+            // Native Durable `JMJD\x01` Multi-Way `DBSP` Checkpoint Inspector TVF (`SELECT * FROM DBSP_CHECKPOINT_INFO('session')`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dbsp_checkpoint_info(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(ckpt_res) = self.try_execute_dbsp_checkpoint_info_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return ckpt_res;
                 }
             }
         }

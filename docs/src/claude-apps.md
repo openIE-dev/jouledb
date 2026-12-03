@@ -1,6 +1,6 @@
-# Claude Apps, MCP Apps (`SEP-1865`) & Antigravity Studio UI (`v0.40.0`)
+# Claude Apps, MCP Apps (`SEP-1865`) & Antigravity Studio UI (`v0.41.0`)
 
-JouleDB `v0.40.0` ships a built-in, zero-CDN, 5-device-responsive **MCP App (`SEP-1865` / `@modelcontextprotocol/ext-apps`)** directly inside the single `jouledb` binary (`ui://jouledb/studio.html`, MIME `text/html;profile=mcp-app`).
+JouleDB `v0.41.0` ships a built-in, zero-CDN, 5-device-responsive **MCP App (`SEP-1865` / `@modelcontextprotocol/ext-apps`)** directly inside the single `jouledb` binary (`ui://jouledb/studio.html`, MIME `text/html;profile=mcp-app`).
 
 When connected to **Claude** (Claude Desktop, Claude on the web / mobile via remote MCP connectors, Claude Cowork, or Claude Code), **Google Antigravity** (inline chat cards, `aux_pane` side panel, and `global` sidebar view), **ChatGPT**, **VS Code**, **Cursor**, or **Goose**, calling `db.studio`, `db.query`, `db.branch_list`, or `db.schema_inspect` renders a live sandboxed **JouleDB Studio** workbench directly inside the conversation — while simultaneously returning compact token-efficient text + `structuredContent` for hosts without UI rendering.
 
@@ -28,9 +28,9 @@ The built-in Studio UI (`crates/joule-db-server/src/mcp_app_ui.rs`) is served ov
 
 ### Option A: One-Click Claude Desktop Bundle (`.mcpb`, `manifest_version: "0.3"`)
 
-Each GitHub Release (`v0.40.0+`) attaches platform-native `.mcpb` bundles (`jouledb-0.40.0-aarch64-apple-darwin.mcpb`, `jouledb-0.40.0-x86_64-apple-darwin.mcpb`, `jouledb-0.40.0-x86_64-unknown-linux-gnu.mcpb`):
+Each GitHub Release (`v0.41.0+`) attaches platform-native `.mcpb` bundles (`jouledb-0.41.0-aarch64-apple-darwin.mcpb`, `jouledb-0.41.0-x86_64-apple-darwin.mcpb`, `jouledb-0.41.0-x86_64-unknown-linux-gnu.mcpb`):
 
-1. Download the `.mcpb` file for your OS/architecture from [GitHub Releases (`v0.40.0`)](https://github.com/openIE-dev/jouledb/releases/tag/v0.40.0).
+1. Download the `.mcpb` file for your OS/architecture from [GitHub Releases (`v0.41.0`)](https://github.com/openIE-dev/jouledb/releases/tag/v0.41.0).
 2. Double-click the `.mcpb` file (or drag it into **Claude Desktop -> Settings -> Extensions**).
 3. Choose an optional local data directory (defaults to `~/.jouledb/claude-studio`).
 4. Ask Claude: *"Open JouleDB Studio, create a `sensors` table with 5 rows, fork branch `exp-threshold`, and compare aggregates."*
@@ -40,7 +40,7 @@ Each GitHub Release (`v0.40.0+`) attaches platform-native `.mcpb` bundles (`joul
 ### Option B: Claude Code CLI (`claude mcp add`)
 
 ```bash
-# Install jouledb v0.40.0 via cargo-binstall (or GitHub Release tarball)
+# Install jouledb v0.41.0 via cargo-binstall (or GitHub Release tarball)
 cargo binstall -y jouledb
 
 # Register local durable JouleDB MCP server + Studio App in Claude Code
@@ -68,7 +68,7 @@ For **Google Antigravity**, copy or symlink [`deploy/antigravity-plugin/`](https
 
 ---
 
-## 3. UI-Linked MCP Tools (`132` Total Tools: `25` Core + `107` Agentic / `LoreWorldEngine` / `BinaryMediaCAS` [`67` Formats] / `FlatDirIndex` / `FastLanes-1024` / `Multi-Way & Binary Zero-Scan CDC DBSP Join IVM` / `SuccinctRangeFilter` / `RoaringBitmap32` / `RegExprVM` / `Abacus Bandit` / `ACORN-RaBitQ` / `GRAPH_PPR_DELTA` / `Free Join COLT` / `Palimpzest` / `LOTUS` / `WorldCommit` / `Scholar`)
+## 3. UI-Linked MCP Tools (`136` Total Tools: `25` Core + `111` Agentic / `LoreWorldEngine` / `BinaryMediaCAS` [`75` Formats] / `FlatDirIndex` / `PGM-Index` / `Durable JMJD Zero-Scan Multi-Way CDC DBSP Join IVM` / `FastLanes-1024` / `SuccinctRangeFilter` / `RoaringBitmap32` / `RegExprVM` / `Abacus Bandit` / `ACORN-RaBitQ` / `GRAPH_PPR_DELTA` / `Free Join COLT` / `Palimpzest` / `LOTUS` / `WorldCommit` / `Scholar`)
 
 | Tool | UI Resource URI | Visibility | Purpose |
 | :--- | :--- | :--- | :--- |
@@ -77,4 +77,4 @@ For **Google Antigravity**, copy or symlink [`deploy/antigravity-plugin/`](https
 | `db.branch_list` | `ui://jouledb/studio.html` | `["model", "app"]` | Lists `O(1)` CoW branches (`main` + forks) and hydrates the Studio branch bar |
 | `db.schema_inspect` | `ui://jouledb/studio.html` | `["model", "app"]` | Inspects table columns/types and hydrates the Studio schema sidebar |
 
-All remaining `21` core database/branch/workflow/queue tools and `107` agentic extension tools (`index.fastlanes_encode`, `index.fastlanes_scan`, `dbsp.multi_join_sync`, `world.inspect_streaming_vm_kv_spans`, `index.range_filter_build`, `index.range_filter_probe`, `dbsp.cdc_watcher_stats`, `world.inspect_creative_vm_pkg_spans`, `dbsp.join_sync_tables`, `index.roaring_upsert`, `index.roaring_intersect`, `world.inspect_dcc_ml_spans`, `sql.reg_vm_eval`, `dbsp.join_delta_init`, `dbsp.join_delta_apply`, `semantic.abacus_calibrate`, `vector.acorn_rabitq_upsert`, `vector.acorn_rabitq_search`, `graph.ppr_incremental_init`, `graph.ppr_incremental_delta`, `query.free_join_exec`, `semantic.palimpzest_plan`, `world.inspect_eda_science_header`, `db.oltp_combiner_stats`, `world.{commit_sandbox,put_chunked_blob,index_binary_media,list_binary_formats,inspect_binary_header,inspect_package_spans,stat_directory_tree,list_media_spans,lock_asset,obliterate,compose_tree,partition_fork,ingest_lore_seam,...}`, `semantic.lotus_cascade`, `vector.extended_rabitq_search`, `vector.acorn_filtered_search`, `graph.personalized_pagerank`, `scholar.{ingest_batch_fast,ingest_seam,ingest_tv_seam,distinguish,list_receipts,verify_receipt,checkpoint_status}`, `ontology.*`, `jouleroute.*`, `adapter.*`, `ducklake.*`, `capsule.*`, `space.*`, `amorphic.*`) are available in the `132`-tool catalog (`includeAgenticExtensions: true`).
+All remaining `21` core database/branch/workflow/queue tools and `111` agentic extension tools (`index.pgm_build`, `index.pgm_query`, `dbsp.multi_join_checkpoint`, `world.inspect_gis_ml_vortex_spans`, `index.fastlanes_encode`, `index.fastlanes_scan`, `dbsp.multi_join_sync`, `world.inspect_ebml_sstable_vm_spans`, `index.range_filter_build`, `index.range_filter_probe`, `dbsp.cdc_watcher_stats`, `world.inspect_creative_vm_pkg_spans`, `dbsp.join_sync_tables`, `index.roaring_upsert`, `index.roaring_intersect`, `world.inspect_dcc_ml_spans`, `sql.reg_vm_eval`, `dbsp.join_delta_init`, `dbsp.join_delta_apply`, `semantic.abacus_calibrate`, `vector.acorn_rabitq_upsert`, `vector.acorn_rabitq_search`, `graph.ppr_incremental_init`, `graph.ppr_incremental_delta`, `query.free_join_exec`, `semantic.palimpzest_plan`, `world.inspect_eda_science_header`, `db.oltp_combiner_stats`, `world.{commit_sandbox,put_chunked_blob,index_binary_media,list_binary_formats,inspect_binary_header,inspect_package_spans,stat_directory_tree,list_media_spans,lock_asset,obliterate,compose_tree,partition_fork,ingest_lore_seam,...}`, `semantic.lotus_cascade`, `vector.extended_rabitq_search`, `vector.acorn_filtered_search`, `graph.personalized_pagerank`, `scholar.{ingest_batch_fast,ingest_seam,ingest_tv_seam,distinguish,list_receipts,verify_receipt,checkpoint_status}`, `ontology.*`, `jouleroute.*`, `adapter.*`, `ducklake.*`, `capsule.*`, `space.*`, `amorphic.*`) are available in the `136`-tool catalog (`includeAgenticExtensions: true`).

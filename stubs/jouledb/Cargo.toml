@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.40.0"
+version = "0.41.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.40.0 pre-1.0 preview) — 67-Format Universal Binary CAS (.mkv/.webm, .avif/.heic, .icc, .vmdk/.vhdx, .sqfs/.snap, .sst/.ldb, .blosc/.b2nd, .cbor/.msgpack, .psd/.psb, .ttf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5, .nc, .pcap, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), FastLanes-1024 Scan, Multi-Way Zero-Scan CDC DBSP IVM, Grafite Range Filters, Roaring Bitmaps, 512-Lane RegExprVM, Abacus Bandit, ACORN-RaBitQ, 132-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit, & NVMe Ledger. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.41.0 pre-1.0 preview) — 75-Format Universal Binary CAS (.vortex, .shp/.fgb, .tflite, .mdb/.bolt, .abc/.drc, .jxl/.djvu, .aiff/.avi, .gz/.bz2/.lz4, .mkv/.webm, .avif/.heic, .icc, .vmdk/.vhdx, .sqfs/.snap, .sst/.ldb, .blosc/.b2nd, .cbor/.msgpack, .psd/.psb, .ttf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5, .nc, .pcap, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), PGM-Index Learned Range Index, JMJD Durable Multi-Way DBSP Checkpoint, FastLanes-1024 Scan, Grafite Range Filters, Roaring Bitmaps, 512-Lane RegExprVM, Abacus Bandit, ACORN-RaBitQ, 136-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit, & NVMe Ledger. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

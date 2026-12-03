@@ -870,6 +870,12 @@ impl DatabaseToolHandler {
             "world.inspect_ebml_sstable_vm_spans" => {
                 self.handle_world_inspect_binary_header(&request)
             }
+            "index.pgm_build" => self.handle_index_pgm_build(&request),
+            "index.pgm_query" => self.handle_index_pgm_query(&request),
+            "dbsp.multi_join_checkpoint" => self.handle_dbsp_multi_join_checkpoint(&request),
+            "world.inspect_gis_ml_vortex_spans" => {
+                self.handle_world_inspect_gis_ml_vortex_spans(&request)
+            }
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -4161,6 +4167,131 @@ impl DatabaseToolHandler {
             .with_energy(0.00006),
             Err(e) => Self::missing(&request.id, &e.message),
         }
+    }
+
+    fn handle_index_pgm_build(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let epsilon = request
+            .arguments
+            .get("epsilon")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64) as usize;
+        let keys: Vec<i64> = request
+            .arguments
+            .get("keys")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let table = request.arguments.get("table").and_then(|v| v.as_str());
+        let column = request.arguments.get("column").and_then(|v| v.as_str());
+        if keys.is_empty() && (table.is_none() || column.is_none()) {
+            return Self::missing(
+                &request.id,
+                "provide either `keys` array or (`table`, `column`)",
+            );
+        }
+        match self
+            .query_executor
+            .build_pgm_index(name, epsilon, &keys, table, column, None)
+        {
+            Ok(stats) => ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::json!({
+                    "ok": true,
+                    "name": name,
+                    "stats": stats,
+                }),
+            )
+            .with_energy(0.00005),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_index_pgm_query(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let Some(lo) = request.arguments.get("lo").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `lo`");
+        };
+        let Some(hi) = request.arguments.get("hi").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `hi`");
+        };
+        match self.query_executor.query_pgm_index(name, lo, hi) {
+            Ok(result) => ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::json!({
+                    "ok": true,
+                    "name": name,
+                    "result": result,
+                }),
+            )
+            .with_energy(0.00002),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_dbsp_multi_join_checkpoint(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let action = request
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("save")
+            .trim()
+            .to_ascii_lowercase();
+        let path = request.arguments.get("path").and_then(|v| v.as_str());
+        let res = match action.as_str() {
+            "save" | "checkpoint" => self
+                .query_executor
+                .checkpoint_dbsp_multi_join(session, path),
+            "restore" | "load" => self.query_executor.restore_dbsp_multi_join(session, path),
+            other => Err(crate::query::QueryErrorResponse::execution_error(&format!(
+                "invalid action '{other}': expected 'save' or 'restore'"
+            ))),
+        };
+        match res {
+            Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00006),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_world_inspect_gis_ml_vortex_spans(
+        &self,
+        request: &ToolCallRequest,
+    ) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let path = request.arguments.get("path").and_then(|v| v.as_str());
+        let path_prefix = request
+            .arguments
+            .get("path_prefix")
+            .and_then(|v| v.as_str());
+        let max_spans = request
+            .arguments
+            .get("max_spans")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64)
+            .clamp(1, 4096) as usize;
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            return match crate::binary_media_cas::inspect_gis_ml_vortex_spans(
+                &wrt,
+                world,
+                path,
+                path_prefix,
+                max_spans,
+            ) {
+                Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00009),
+                Err(e) => Self::missing(&request.id, &e.message),
+            };
+        }
+        Self::missing(&request.id, "WorldRuntime unavailable")
     }
 
     fn handle_index_roaring_upsert(&self, request: &ToolCallRequest) -> ToolCallResponse {

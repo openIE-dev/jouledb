@@ -350,6 +350,44 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         )
     }
 
+    fn build_pgm_index(
+        &self,
+        name: &str,
+        epsilon: usize,
+        keys: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::pgm_index::PgmIndexStats, QueryErrorResponse> {
+        self.inner
+            .build_pgm_index(name, epsilon, keys, table, column, session_id)
+    }
+
+    fn query_pgm_index(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::PgmRangeQueryResult, QueryErrorResponse> {
+        self.inner.query_pgm_index(name, lo, hi)
+    }
+
+    fn checkpoint_dbsp_multi_join(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.checkpoint_dbsp_multi_join(session, custom_path)
+    }
+
+    fn restore_dbsp_multi_join(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.restore_dbsp_multi_join(session, custom_path)
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

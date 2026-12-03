@@ -833,14 +833,73 @@ fn find_subslice_fast(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     let first = needle[0];
-    let last = needle[nlen - 1];
-    let limit = haystack.len() - nlen;
-    let mut i = 0usize;
-    while i <= limit {
-        if haystack[i] == first && haystack[i + nlen - 1] == last {
-            if nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1] {
+    if nlen == 1 {
+        let splat = 0x0101_0101_0101_0101u64.wrapping_mul(u64::from(first));
+        let mut i = 0usize;
+        while i + 8 <= haystack.len() {
+            let w = u64::from_le_bytes([
+                haystack[i],
+                haystack[i + 1],
+                haystack[i + 2],
+                haystack[i + 3],
+                haystack[i + 4],
+                haystack[i + 5],
+                haystack[i + 6],
+                haystack[i + 7],
+            ]);
+            let x = w ^ splat;
+            let eq_mask = x.wrapping_sub(0x0101_0101_0101_0101u64)
+                & !x
+                & 0x8080_8080_8080_8080u64;
+            if eq_mask != 0 {
+                return Some(i + ((eq_mask.trailing_zeros() >> 3) as usize));
+            }
+            i += 8;
+        }
+        while i < haystack.len() {
+            if haystack[i] == first {
                 return Some(i);
             }
+            i += 1;
+        }
+        return None;
+    }
+    let last = needle[nlen - 1];
+    let limit = haystack.len() - nlen;
+    let splat = 0x0101_0101_0101_0101u64.wrapping_mul(u64::from(first));
+    let mut i = 0usize;
+    while i + 8 <= limit + 1 {
+        let w = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let x = w ^ splat;
+        let mut eq_mask =
+            x.wrapping_sub(0x0101_0101_0101_0101u64) & !x & 0x8080_8080_8080_8080u64;
+        while eq_mask != 0 {
+            let off = (eq_mask.trailing_zeros() >> 3) as usize;
+            let pos = i + off;
+            if haystack[pos + nlen - 1] == last
+                && (nlen <= 2 || haystack[pos + 1..pos + nlen - 1] == needle[1..nlen - 1])
+            {
+                return Some(pos);
+            }
+            eq_mask &= eq_mask - 1;
+        }
+        i += 8;
+    }
+    while i <= limit {
+        if haystack[i] == first
+            && haystack[i + nlen - 1] == last
+            && (nlen <= 2 || haystack[i + 1..i + nlen - 1] == needle[1..nlen - 1])
+        {
+            return Some(i);
         }
         i += 1;
     }
@@ -1311,6 +1370,109 @@ fn extract_raw_text_filter_col(
     raw_text_expr_supported(expr, &col).then_some(col)
 }
 
+enum CompiledRawTextPred<'a> {
+    /// Pre-split `%tok0%tok1%...%` (`anchored_start`, `anchored_end`, `negated`, `tokens`)
+    /// eliminating `15,000,000` per-row AST walks and `%` tokenizations in `Q13` / `Q09`!
+    PercentChain {
+        anchored_start: bool,
+        anchored_end: bool,
+        negated: bool,
+        tokens: Vec<&'a [u8]>,
+    },
+    Generic(&'a Expression),
+}
+
+impl<'a> CompiledRawTextPred<'a> {
+    fn compile(expr: &'a Expression) -> Self {
+        let mut cur = expr;
+        let mut outer_neg = false;
+        while let Expression::Unary {
+            op: UnaryOperator::Not,
+            expr: inner,
+        } = cur
+        {
+            outer_neg = !outer_neg;
+            cur = inner;
+        }
+        if let Expression::Like {
+            expr: inner,
+            pattern,
+            negated,
+            case_insensitive: false,
+        } = cur
+            && matches!(
+                inner.as_ref(),
+                Expression::Column(_) | Expression::QualifiedColumn { .. }
+            )
+            && pattern.is_ascii()
+            && !pattern.is_empty()
+            && !pattern.as_bytes().contains(&b'_')
+            && pattern.as_bytes().contains(&b'%')
+        {
+            let pb = pattern.as_bytes();
+            let anchored_start = pb[0] != b'%';
+            let anchored_end = pb[pb.len() - 1] != b'%';
+            let tokens: Vec<&'a [u8]> = pb.split(|&b| b == b'%').filter(|t| !t.is_empty()).collect();
+            return Self::PercentChain {
+                anchored_start,
+                anchored_end,
+                negated: outer_neg ^ (*negated),
+                tokens,
+            };
+        }
+        Self::Generic(expr)
+    }
+
+    #[inline]
+    fn eval(&self, db: &[u8]) -> bool {
+        match self {
+            Self::PercentChain {
+                anchored_start,
+                anchored_end,
+                negated,
+                tokens,
+            } => {
+                let hit = 'chain: {
+                    if tokens.is_empty() {
+                        break 'chain true;
+                    }
+                    let mut s_cur = 0usize;
+                    let mut s_end = db.len();
+                    let mut t_lo = 0usize;
+                    let mut t_hi = tokens.len();
+                    if *anchored_start {
+                        let first_tok = tokens[0];
+                        if s_end < first_tok.len() || &db[..first_tok.len()] != first_tok {
+                            break 'chain false;
+                        }
+                        s_cur = first_tok.len();
+                        t_lo = 1;
+                    }
+                    if *anchored_end && t_lo < t_hi {
+                        let last_tok = tokens[t_hi - 1];
+                        if s_end - s_cur < last_tok.len()
+                            || &db[s_end - last_tok.len()..] != last_tok
+                        {
+                            break 'chain false;
+                        }
+                        s_end -= last_tok.len();
+                        t_hi -= 1;
+                    }
+                    for &needle in &tokens[t_lo..t_hi] {
+                        let Some(rel) = find_subslice_fast(&db[s_cur..s_end], needle) else {
+                            break 'chain false;
+                        };
+                        s_cur += rel + needle.len();
+                    }
+                    true
+                };
+                if *negated { !hit } else { hit }
+            }
+            Self::Generic(ex) => eval_raw_text_expr_on_bytes(ex, db),
+        }
+    }
+}
+
 /// Evaluate single-column `.jcol` `Text` predicates directly over `RawTextSlice` dictionary bytes +
 /// 1/2/4-byte codes (`0` `Arc<str>` heap allocations, `0` `FSST` full-dictionary decoding!).
 fn apply_raw_text_dict_filters(
@@ -1333,9 +1495,11 @@ fn apply_raw_text_dict_filters(
     let seg_len = dt.segments.get(seg_idx).ok_or(())?.len as usize;
 
     for (col, exprs) in grouped {
+        let compiled: Vec<CompiledRawTextPred<'_>> =
+            exprs.iter().map(|ex| CompiledRawTextPred::compile(ex)).collect();
         let eval_res = dt
             .filter_raw_text_codes(seg_idx, &col, cur_sel.take(), |db| {
-                exprs.iter().all(|ex| eval_raw_text_expr_on_bytes(ex, db))
+                compiled.iter().all(|cp| cp.eval(db))
             })
             .map_err(|_| ())?;
         match eval_res {
@@ -5022,6 +5186,12 @@ fn exec_core_query_seeded(
         && let FromSource::Subquery(ref sub) = from.source
         && query.joins.is_empty()
     {
+        if seed_filter.is_none()
+            && let Some(fused) =
+                try_exec_fused_left_outer_count_histogram(&query, from, sub, amorphic, cte_rels)
+        {
+            return Some(fused);
+        }
         let sub_alias = from.effective_name().to_string();
         let sub_tc = exec_query_to_table_columns(sub, None, amorphic, cte_rels)?;
         local_ctes = cte_rels.clone();
@@ -5915,15 +6085,22 @@ fn try_execute_general_cyclic_free_join(
     Some((out_names, json_rows))
 }
 
-/// Zero-JSON parallel atomic `LEFT OUTER JOIN` grouped count directly producing `TableColumns`
-/// (`Q13`: `SELECT c_custkey, COUNT(o_orderkey) FROM customer LEFT OUTER JOIN orders ... GROUP BY c_custkey`).
-/// Eliminates `34` `FxHashMap` builds and `1,500,000` `Vec<serde_json::Value>` intermediate heap allocations!
-fn exec_left_outer_grouped_to_tc(
+/// Shared raw `LEFT OUTER JOIN ... GROUP BY left_key` parallel counter (`TPC-H Q13`).
+struct LeftOuterGroupedCountsRaw {
+    out_col_names: Vec<String>,
+    is_dense_contiguous: bool,
+    min_k: i64,
+    left_multiplicity: Vec<u16>,
+    unique_keys: Vec<i64>,
+    atomic_counts: Vec<std::sync::atomic::AtomicU32>,
+}
+
+fn compute_left_outer_grouped_counts_raw(
     query: &SqlQuery,
     rename_cols: Option<&[String]>,
     amorphic: &AmorphicTableStorage,
     cte_rels: &HashMap<String, ColRel>,
-) -> Option<TableColumns> {
+) -> Option<LeftOuterGroupedCountsRaw> {
     if query.having.is_some() || !query.order_by.is_empty() || query.limit.is_some() {
         return None;
     }
@@ -6053,7 +6230,6 @@ fn exec_left_outer_grouped_to_tc(
         if let Some((lo, hi, tot)) = dense_contiguous_bounds {
             (lo, hi, tot, Vec::<u16>::new(), Vec::<i64>::new())
         } else {
-            // Scan `left` (`customer`) segments in parallel to collect `(left_keys, min_k, max_k)`.
             let mut l_needed = HashSet::new();
             l_needed.insert(left_key.clone());
             for lf in &left_filters {
@@ -6086,21 +6262,14 @@ fn exec_left_outer_grouped_to_tc(
             let total_left: usize = l_parts.iter().map(|(v, _, _)| v.len()).sum();
 
             if total_left == 0 {
-                let mut tc = TableColumns::empty_with_len(0, out_col_names.clone());
-                tc.insert_decoded_columns(
-                    0,
-                    vec![
-                        (
-                            out_col_names[0].clone(),
-                            Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
-                        ),
-                        (
-                            out_col_names[1].clone(),
-                            Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
-                        ),
-                    ],
-                );
-                return Some(tc);
+                return Some(LeftOuterGroupedCountsRaw {
+                    out_col_names,
+                    is_dense_contiguous: false,
+                    min_k: 0,
+                    left_multiplicity: Vec::new(),
+                    unique_keys: Vec::new(),
+                    atomic_counts: Vec::new(),
+                });
             }
 
             let min_k = l_parts.iter().map(|(_, lo, _)| *lo).min().unwrap_or(0);
@@ -6131,7 +6300,6 @@ fn exec_left_outer_grouped_to_tc(
         };
 
     // 2. Stream `right` (`orders` `15M` rows) in parallel with lock-free `AtomicU32` increments!
-    // Skip `pread`ing `cnt_col` (`o_orderkey`) completely when `null_count == 0` across all segments!
     let cnt_guaranteed_nonnull =
         cnt_col.eq_ignore_ascii_case(&right_key) || rels[1].rel.col_has_no_nulls(&cnt_col);
     let mut r_needed = HashSet::new();
@@ -6209,8 +6377,256 @@ fn exec_left_outer_grouped_to_tc(
         return None;
     }
 
-    if dense_contiguous_bounds.is_some() {
-        let n_groups = span_len;
+    Some(LeftOuterGroupedCountsRaw {
+        out_col_names,
+        is_dense_contiguous: dense_contiguous_bounds.is_some(),
+        min_k,
+        left_multiplicity,
+        unique_keys,
+        atomic_counts,
+    })
+}
+
+/// Fused Outer-Histogram Fast Path (`TPC-H Q13`: `SELECT c_count, COUNT(*) AS custdist FROM (<left_outer_grouped_count>) GROUP BY c_count ...`).
+/// Aggregates `atomic_counts` directly in parallel (`par_chunks(65_536)`) into `[u64; 128]` + overflow `FxHashMap`,
+/// eliminating `12 MB` of `TableColumns` allocations and the single-segment outer `GROUP BY` hash scan!
+fn try_exec_fused_left_outer_count_histogram(
+    outer: &SqlQuery,
+    outer_from: &SqlFrom,
+    sub: &SqlQuery,
+    amorphic: &AmorphicTableStorage,
+    cte_rels: &HashMap<String, ColRel>,
+) -> Option<(Vec<String>, Vec<Vec<serde_json::Value>>)> {
+    if outer.distinct
+        || outer.set_op.is_some()
+        || outer.where_clause.is_some()
+        || outer.having.is_some()
+        || outer.group_by.len() != 1
+        || outer.columns.len() != 2
+    {
+        return None;
+    }
+    if !sub.ctes.is_empty()
+        || sub.joins.len() != 1
+        || sub.joins[0].join_type != JoinType::Left
+        || sub.set_op.is_some()
+        || sub.distinct
+    {
+        return None;
+    }
+    let sub_alias = outer_from.effective_name();
+    let cnt_col_name = sub.columns.get(1)?.alias.as_deref().unwrap_or("count");
+
+    let matches_cnt_col = |e: &Expression| -> bool {
+        match e {
+            Expression::Column(c) => c.eq_ignore_ascii_case(cnt_col_name),
+            Expression::QualifiedColumn { table, column } => {
+                table.eq_ignore_ascii_case(sub_alias) && column.eq_ignore_ascii_case(cnt_col_name)
+            }
+            _ => false,
+        }
+    };
+    let is_count_star_expr = |e: &Expression| -> bool {
+        matches!(
+            e,
+            Expression::Function { name, args }
+                if name.eq_ignore_ascii_case("COUNT")
+                    && (args.is_empty() || matches!(&args[0], Expression::Wildcard))
+        )
+    };
+
+    // Match `SELECT c_count, COUNT(*)` (or `SELECT COUNT(*), c_count`)
+    let (cnt_out_idx, freq_out_idx) =
+        if matches_cnt_col(&outer.columns[0].expr) && is_count_star_expr(&outer.columns[1].expr) {
+            (0usize, 1usize)
+        } else if is_count_star_expr(&outer.columns[0].expr)
+            && matches_cnt_col(&outer.columns[1].expr)
+        {
+            (1usize, 0usize)
+        } else {
+            return None;
+        };
+
+    // Verify `GROUP BY` matches `c_count` (column, alias, or 1-based ordinal)
+    let grp_ok = match &outer.group_by[0] {
+        Expression::Literal(AstValue::Int(n)) => (*n as usize) == cnt_out_idx + 1,
+        other => {
+            matches_cnt_col(other)
+                || outer.columns[cnt_out_idx]
+                    .alias
+                    .as_deref()
+                    .is_some_and(|al| matches!(other, Expression::Column(c) if c.eq_ignore_ascii_case(al)))
+        }
+    };
+    if !grp_ok {
+        return None;
+    }
+
+    // Parse `ORDER BY` specs on `(cnt_val, freq_val)`
+    let mut order_specs: Vec<(usize, bool)> = Vec::with_capacity(outer.order_by.len());
+    for ob in &outer.order_by {
+        let col_pos = match &ob.expr {
+            Expression::Literal(AstValue::Int(1)) => 0usize,
+            Expression::Literal(AstValue::Int(2)) => 1usize,
+            other if matches_cnt_col(other) => cnt_out_idx,
+            other if is_count_star_expr(other) => freq_out_idx,
+            Expression::Column(c) => {
+                if outer.columns[0]
+                    .alias
+                    .as_deref()
+                    .is_some_and(|al| c.eq_ignore_ascii_case(al))
+                {
+                    0usize
+                } else if outer.columns[1]
+                    .alias
+                    .as_deref()
+                    .is_some_and(|al| c.eq_ignore_ascii_case(al))
+                {
+                    1usize
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        order_specs.push((col_pos, ob.descending));
+    }
+
+    let raw = compute_left_outer_grouped_counts_raw(sub, None, amorphic, cte_rels)?;
+    let mut small_hist = [0u64; 128];
+    let mut big_hist: rustc_hash::FxHashMap<i64, u64> = rustc_hash::FxHashMap::default();
+
+    if raw.is_dense_contiguous {
+        let partials: Vec<([u64; 128], rustc_hash::FxHashMap<i64, u64>)> = raw
+            .atomic_counts
+            .par_chunks(65_536)
+            .map(|chunk| {
+                let mut loc_small = [0u64; 128];
+                let mut loc_big: rustc_hash::FxHashMap<i64, u64> = rustc_hash::FxHashMap::default();
+                for a in chunk {
+                    let c = a.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                    if c < 128 {
+                        loc_small[c] += 1;
+                    } else {
+                        *loc_big.entry(c as i64).or_insert(0) += 1;
+                    }
+                }
+                (loc_small, loc_big)
+            })
+            .collect();
+        for (ls, lb) in partials {
+            for i in 0..128 {
+                small_hist[i] += ls[i];
+            }
+            for (k, v) in lb {
+                *big_hist.entry(k).or_insert(0) += v;
+            }
+        }
+    } else if !raw.unique_keys.is_empty() {
+        let partials: Vec<([u64; 128], rustc_hash::FxHashMap<i64, u64>)> = raw
+            .unique_keys
+            .par_chunks(65_536)
+            .map(|chunk| {
+                let mut loc_small = [0u64; 128];
+                let mut loc_big: rustc_hash::FxHashMap<i64, u64> = rustc_hash::FxHashMap::default();
+                for &k in chunk {
+                    let idx = (k - raw.min_k) as usize;
+                    let mult = raw.left_multiplicity[idx] as i64;
+                    let rc =
+                        raw.atomic_counts[idx].load(std::sync::atomic::Ordering::Relaxed) as i64;
+                    let c = mult * rc;
+                    if (0..128).contains(&c) {
+                        loc_small[c as usize] += 1;
+                    } else {
+                        *loc_big.entry(c).or_insert(0) += 1;
+                    }
+                }
+                (loc_small, loc_big)
+            })
+            .collect();
+        for (ls, lb) in partials {
+            for i in 0..128 {
+                small_hist[i] += ls[i];
+            }
+            for (k, v) in lb {
+                *big_hist.entry(k).or_insert(0) += v;
+            }
+        }
+    }
+
+    let mut pairs: Vec<[i64; 2]> = Vec::with_capacity(64 + big_hist.len());
+    for (c, &freq) in small_hist.iter().enumerate() {
+        if freq > 0 {
+            let mut row = [0i64; 2];
+            row[cnt_out_idx] = c as i64;
+            row[freq_out_idx] = freq as i64;
+            pairs.push(row);
+        }
+    }
+    for (c, freq) in big_hist {
+        if freq > 0 {
+            let mut row = [0i64; 2];
+            row[cnt_out_idx] = c;
+            row[freq_out_idx] = freq as i64;
+            pairs.push(row);
+        }
+    }
+
+    if !order_specs.is_empty() {
+        pairs.sort_unstable_by(|a, b| {
+            for &(ci, desc) in &order_specs {
+                let ord = a[ci].cmp(&b[ci]);
+                let ord = if desc { ord.reverse() } else { ord };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            Ordering::Equal
+        });
+    }
+
+    let out_names: Vec<String> = outer
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, sc)| {
+            sc.alias.clone().unwrap_or_else(|| {
+                if i == cnt_out_idx {
+                    cnt_col_name.to_string()
+                } else {
+                    "count".to_string()
+                }
+            })
+        })
+        .collect();
+    let off = outer.offset.unwrap_or(0);
+    let end = outer
+        .limit
+        .map(|l| off.saturating_add(l))
+        .unwrap_or(usize::MAX)
+        .min(pairs.len());
+    let json_rows: Vec<Vec<serde_json::Value>> = pairs[off.min(end)..end]
+        .iter()
+        .map(|r| vec![serde_json::json!(r[0]), serde_json::json!(r[1])])
+        .collect();
+    Some((out_names, json_rows))
+}
+
+/// Zero-JSON parallel atomic `LEFT OUTER JOIN` grouped count directly producing `TableColumns`
+/// (`Q13`: `SELECT c_custkey, COUNT(o_orderkey) FROM customer LEFT OUTER JOIN orders ... GROUP BY c_custkey`).
+/// Eliminates `34` `FxHashMap` builds and `1,500,000` `Vec<serde_json::Value>` intermediate heap allocations!
+fn exec_left_outer_grouped_to_tc(
+    query: &SqlQuery,
+    rename_cols: Option<&[String]>,
+    amorphic: &AmorphicTableStorage,
+    cte_rels: &HashMap<String, ColRel>,
+) -> Option<TableColumns> {
+    let raw = compute_left_outer_grouped_counts_raw(query, rename_cols, amorphic, cte_rels)?;
+    let out_col_names = raw.out_col_names;
+    if raw.is_dense_contiguous {
+        let n_groups = raw.atomic_counts.len();
+        let min_k = raw.min_k;
+        let max_k = min_k + (n_groups as i64) - 1;
         let keys_col = if min_k >= i32::MIN as i64 && max_k <= i32::MAX as i64 {
             let kv: Vec<i32> = (0..n_groups)
                 .into_par_iter()
@@ -6224,7 +6640,8 @@ fn exec_left_outer_grouped_to_tc(
                 .collect();
             Col::Int(crate::columnar_exec::Ints::I64(kv), Vec::new())
         };
-        let counts_i32: Vec<i32> = atomic_counts
+        let counts_i32: Vec<i32> = raw
+            .atomic_counts
             .into_par_iter()
             .map(|a| a.into_inner() as i32)
             .collect();
@@ -6242,13 +6659,32 @@ fn exec_left_outer_grouped_to_tc(
         return Some(tc);
     }
 
-    let n_groups = unique_keys.len();
-    let counts_vec: Vec<i64> = unique_keys
+    if raw.unique_keys.is_empty() {
+        let mut tc = TableColumns::empty_with_len(0, out_col_names.clone());
+        tc.insert_decoded_columns(
+            0,
+            vec![
+                (
+                    out_col_names[0].clone(),
+                    Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
+                ),
+                (
+                    out_col_names[1].clone(),
+                    Col::Int(crate::columnar_exec::Ints::I64(Vec::new()), Vec::new()),
+                ),
+            ],
+        );
+        return Some(tc);
+    }
+
+    let n_groups = raw.unique_keys.len();
+    let counts_vec: Vec<i64> = raw
+        .unique_keys
         .par_iter()
         .map(|&k| {
-            let idx = (k - min_k) as usize;
-            let mult = left_multiplicity[idx] as i64;
-            let rc = atomic_counts[idx].load(std::sync::atomic::Ordering::Relaxed) as i64;
+            let idx = (k - raw.min_k) as usize;
+            let mult = raw.left_multiplicity[idx] as i64;
+            let rc = raw.atomic_counts[idx].load(std::sync::atomic::Ordering::Relaxed) as i64;
             mult * rc
         })
         .collect();
@@ -6259,7 +6695,7 @@ fn exec_left_outer_grouped_to_tc(
         vec![
             (
                 out_col_names[0].clone(),
-                Col::Int(crate::columnar_exec::Ints::I64(unique_keys), Vec::new()),
+                Col::Int(crate::columnar_exec::Ints::I64(raw.unique_keys), Vec::new()),
             ),
             (
                 out_col_names[1].clone(),

@@ -209,8 +209,10 @@ impl FsstTable {
 
     #[inline]
     fn decode_into(&self, src: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        out.clear();
-        out.reserve(src.len() * 2);
+        let max_need = src.len().saturating_mul(8).saturating_add(8);
+        out.resize(max_need, 0);
+        let dst = out.as_mut_slice();
+        let mut pos = 0usize;
         let mut i = 0usize;
         while i < src.len() {
             let code = src[i];
@@ -222,7 +224,8 @@ impl FsstTable {
                         "truncated FSST literal escape",
                     ));
                 }
-                out.push(src[i]);
+                dst[pos] = src[i];
+                pos += 1;
                 i += 1;
             } else {
                 let ci = code as usize;
@@ -232,11 +235,49 @@ impl FsstTable {
                         "FSST symbol code out of bounds",
                     ));
                 }
-                let l = self.lens[ci] as usize;
-                out.extend_from_slice(&self.syms[ci][..l]);
+                dst[pos..pos + 8].copy_from_slice(&self.syms[ci]);
+                pos += self.lens[ci] as usize;
             }
         }
+        out.truncate(pos);
         Ok(())
+    }
+
+    #[inline]
+    fn decode_to_slice<'b>(&self, src: &[u8], buf: &'b mut Vec<u8>) -> io::Result<&'b [u8]> {
+        let max_need = src.len().saturating_mul(8).saturating_add(8);
+        if buf.len() < max_need {
+            buf.resize(max_need.max(1024), 0);
+        }
+        let dst = buf.as_mut_slice();
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while i < src.len() {
+            let code = src[i];
+            i += 1;
+            if code == FSST_ESCAPE {
+                if i >= src.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated FSST literal escape",
+                    ));
+                }
+                dst[pos] = src[i];
+                pos += 1;
+                i += 1;
+            } else {
+                let ci = code as usize;
+                if ci >= self.count {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "FSST symbol code out of bounds",
+                    ));
+                }
+                dst[pos..pos + 8].copy_from_slice(&self.syms[ci]);
+                pos += self.lens[ci] as usize;
+            }
+        }
+        Ok(&buf[..pos])
     }
 }
 
@@ -1779,32 +1820,9 @@ fn decode_col_payload_selected(
         return decode_col_payload(meta, seg_len, raw, inferred_kind);
     }
     // Check fallback conditions BEFORE running `crc32_bytes(raw)` so `decode_col_payload` never hashes `raw` twice!
-    match meta.kind {
-        DiskColKind::I8 | DiskColKind::I16 | DiskColKind::I32 | DiskColKind::I64 => {
-            let null_bytes = if meta.has_nulls {
-                seg_len.div_ceil(8)
-            } else {
-                0
-            };
-            let fixed_w: usize = match meta.kind {
-                DiskColKind::I8 => 1,
-                DiskColKind::I16 => 2,
-                DiskColKind::I32 => 4,
-                _ => 8,
-            };
-            if raw.len() >= null_bytes + 4 {
-                let body = &raw[null_bytes..];
-                if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
-                    return decode_col_payload(meta, seg_len, raw, inferred_kind);
-                }
-            }
-        }
-        DiskColKind::Text => {
-            if rows.len() > 32_768 || rows.len().saturating_mul(4) > seg_len {
-                return decode_col_payload(meta, seg_len, raw, inferred_kind);
-            }
-        }
-        _ => {}
+    if meta.kind == DiskColKind::Text && (rows.len() > 32_768 || rows.len().saturating_mul(4) > seg_len)
+    {
+        return decode_col_payload(meta, seg_len, raw, inferred_kind);
     }
     if meta.byte_len > 0 && crc32_bytes(raw) != meta.crc32 {
         return Err(io::Error::new(
@@ -1889,16 +1907,122 @@ fn decode_col_payload_selected(
                 DiskColKind::I32 => 4,
                 _ => 8,
             };
-            // Sequential delta-FOR (`JFL2`) falls back to full vectorized prefix-sum decode
-            if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
-                return decode_col_payload(meta, seg_len, raw, inferred_kind);
-            }
             let nulls = if meta.has_nulls {
                 unpack_nulls(&raw[..null_bytes], seg_len)
             } else {
                 Vec::new()
             };
-            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+                // O(|rows|) direct 8-lane FOR random-access decode for `JFL2` (`<= 25%` selectivity)!
+                if body.len() < 13 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated JFL2 integer header",
+                    ));
+                }
+                let bw = body[4] as usize;
+                if bw > 56 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid JFL2 bit_width (>56)",
+                    ));
+                }
+                let lo = i64::from_le_bytes([
+                    body[5], body[6], body[7], body[8], body[9], body[10], body[11], body[12],
+                ]);
+                if bw == 0 {
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(vec![lo as i8; seg_len]),
+                        DiskColKind::I16 => Ints::I16(vec![lo as i16; seg_len]),
+                        DiskColKind::I32 => Ints::I32(vec![lo as i32; seg_len]),
+                        _ => Ints::I64(vec![lo; seg_len]),
+                    }
+                } else {
+                    let bs = &body[13..];
+                    let n_blocks = seg_len >> 10;
+                    let tail_len = seg_len & 1023;
+                    let blocks_rows = n_blocks << 10;
+                    let blocks_bytes = n_blocks * 128 * bw;
+                    let need = blocks_bytes + (tail_len * bw).div_ceil(8) + 8;
+                    if bs.len() < need {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short JFL2 bitstream",
+                        ));
+                    }
+                    let mask: u64 = (1u64 << bw) - 1;
+                    let lane_stride = 16 * bw;
+                    macro_rules! unpack_jfl2_sel {
+                        ($ty:ty) => {{
+                            let mut v = vec![0 as $ty; seg_len];
+                            if bw == 8 {
+                                for &ri_u32 in rows {
+                                    let ri = ri_u32 as usize;
+                                    if ri < blocks_rows {
+                                        let blk = ri >> 10;
+                                        let in_blk = ri & 1023;
+                                        let lane = in_blk & 7;
+                                        let step = in_blk >> 3;
+                                        let off = blk * 1024 + lane * 128 + step;
+                                        v[ri] = lo.wrapping_add(bs[off] as i64) as $ty;
+                                    } else if ri < seg_len {
+                                        let t = ri - blocks_rows;
+                                        v[ri] =
+                                            lo.wrapping_add(bs[blocks_bytes + t] as i64) as $ty;
+                                    }
+                                }
+                            } else if bw == 16 {
+                                for &ri_u32 in rows {
+                                    let ri = ri_u32 as usize;
+                                    if ri < blocks_rows {
+                                        let blk = ri >> 10;
+                                        let in_blk = ri & 1023;
+                                        let lane = in_blk & 7;
+                                        let step = in_blk >> 3;
+                                        let off = blk * 2048 + lane * 256 + (step << 1);
+                                        let u = u16::from_le_bytes([bs[off], bs[off + 1]]);
+                                        v[ri] = lo.wrapping_add(u as i64) as $ty;
+                                    } else if ri < seg_len {
+                                        let off = blocks_bytes + ((ri - blocks_rows) << 1);
+                                        let u = u16::from_le_bytes([bs[off], bs[off + 1]]);
+                                        v[ri] = lo.wrapping_add(u as i64) as $ty;
+                                    }
+                                }
+                            } else {
+                                let blk_stride = 128 * bw;
+                                for &ri_u32 in rows {
+                                    let ri = ri_u32 as usize;
+                                    if ri < blocks_rows {
+                                        let blk = ri >> 10;
+                                        let in_blk = ri & 1023;
+                                        let lane = in_blk & 7;
+                                        let step = in_blk >> 3;
+                                        let bit_pos = step * bw;
+                                        let b =
+                                            blk * blk_stride + lane * lane_stride + (bit_pos >> 3);
+                                        let sh = (bit_pos & 7) as u32;
+                                        let w = (read_u64_le_at(bs, b) >> sh) & mask;
+                                        v[ri] = lo.wrapping_add(w as i64) as $ty;
+                                    } else if ri < seg_len {
+                                        let bit_pos = (ri - blocks_rows) * bw;
+                                        let b = blocks_bytes + (bit_pos >> 3);
+                                        let sh = (bit_pos & 7) as u32;
+                                        let w = (read_u64_le_at(bs, b) >> sh) & mask;
+                                        v[ri] = lo.wrapping_add(w as i64) as $ty;
+                                    }
+                                }
+                            }
+                            v
+                        }};
+                    }
+                    match meta.kind {
+                        DiskColKind::I8 => Ints::I8(unpack_jfl2_sel!(i8)),
+                        DiskColKind::I16 => Ints::I16(unpack_jfl2_sel!(i16)),
+                        DiskColKind::I32 => Ints::I32(unpack_jfl2_sel!(i32)),
+                        _ => Ints::I64(unpack_jfl2_sel!(i64)),
+                    }
+                }
+            } else if body.len() < seg_len * fixed_w && body.starts_with(b"JFL1") {
                 if body.len() < 13 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -2894,7 +3018,7 @@ impl DiskColumnTable {
                 ));
             }
             let comp_arena = &raw[offs_end..comp_arena_end];
-            let mut scratch = Vec::with_capacity(128);
+            let mut scratch = vec![0u8; 1024];
             let mut a =
                 u32::from_le_bytes([raw[offs_start], raw[offs_start + 1], raw[offs_start + 2], raw[offs_start + 3]])
                     as usize;
@@ -2907,8 +3031,8 @@ impl DiskColumnTable {
                         "invalid FSST dictionary offset",
                     ));
                 }
-                ft.decode_into(&comp_arena[a..b], &mut scratch)?;
-                let m = pred(&scratch);
+                let decoded = ft.decode_to_slice(&comp_arena[a..b], &mut scratch)?;
+                let m = pred(decoded);
                 if m {
                     ok_bits[i >> 6] |= 1u64 << (i & 63);
                     any_match = true;
@@ -2929,47 +3053,90 @@ impl DiskColumnTable {
         }
 
         let codes_raw = &raw[codes_off..codes_off + need_codes];
-        let code_ok = |ri: usize| -> bool {
-            match code_width {
-                1 => {
-                    let c = codes_raw[ri] as usize;
-                    c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
-                }
-                2 => {
-                    let c = u16::from_le_bytes([codes_raw[ri * 2], codes_raw[ri * 2 + 1]]) as usize;
-                    c != 0xFFFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
-                }
-                4 => {
-                    let base = ri * 4;
-                    let u = u32::from_le_bytes([
-                        codes_raw[base],
-                        codes_raw[base + 1],
-                        codes_raw[base + 2],
-                        codes_raw[base + 3],
-                    ]);
-                    let c = u as usize;
-                    u != NULL_CODE_U32 && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
-                }
-                _ => false,
-            }
-        };
-
         let next = match prev_sel {
             Some(prev) => {
                 let mut v = Vec::with_capacity(prev.len());
-                for r in prev {
-                    if code_ok(r as usize) {
-                        v.push(r);
+                match code_width {
+                    1 => {
+                        for r in prev {
+                            let c = codes_raw[r as usize] as usize;
+                            if c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(r);
+                            }
+                        }
                     }
+                    2 => {
+                        for r in prev {
+                            let base = (r as usize) << 1;
+                            let c =
+                                u16::from_le_bytes([codes_raw[base], codes_raw[base + 1]]) as usize;
+                            if c != 0xFFFF
+                                && c < dict_len
+                                && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(r);
+                            }
+                        }
+                    }
+                    4 => {
+                        for r in prev {
+                            let base = (r as usize) << 2;
+                            let u = u32::from_le_bytes([
+                                codes_raw[base],
+                                codes_raw[base + 1],
+                                codes_raw[base + 2],
+                                codes_raw[base + 3],
+                            ]);
+                            let c = u as usize;
+                            if u != NULL_CODE_U32
+                                && c < dict_len
+                                && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(r);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 v
             }
             None => {
-                let mut v = Vec::with_capacity(seg_len / 2);
-                for ri in 0..seg_len {
-                    if code_ok(ri) {
-                        v.push(ri as u32);
+                let mut v = Vec::with_capacity(seg_len);
+                match code_width {
+                    1 => {
+                        for (ri, &b) in codes_raw[..seg_len].iter().enumerate() {
+                            let c = b as usize;
+                            if c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(ri as u32);
+                            }
+                        }
                     }
+                    2 => {
+                        for (ri, ch) in codes_raw[..seg_len * 2].chunks_exact(2).enumerate() {
+                            let c = u16::from_le_bytes([ch[0], ch[1]]) as usize;
+                            if c != 0xFFFF
+                                && c < dict_len
+                                && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(ri as u32);
+                            }
+                        }
+                    }
+                    4 => {
+                        for (ri, ch) in codes_raw[..seg_len * 4].chunks_exact(4).enumerate() {
+                            let u = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                            let c = u as usize;
+                            if u != NULL_CODE_U32
+                                && c < dict_len
+                                && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                            {
+                                v.push(ri as u32);
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 v
             }

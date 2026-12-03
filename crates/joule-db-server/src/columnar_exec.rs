@@ -6936,7 +6936,7 @@ pub fn execute_segmented(
                 })
         })
         .collect();
-    let non_raw_where_cols: Vec<&str> = where_cols
+    let mut non_raw_where_cols: Vec<&str> = where_cols
         .iter()
         .copied()
         .filter(|wc| !raw_text_cmp_only_cols.contains(wc))
@@ -6953,6 +6953,63 @@ pub fn execute_segmented(
             .cloned()
             .collect()
     };
+    if non_raw_where_cols.len() >= 2 {
+        let preds_ref = if non_raw_preds.is_empty() {
+            &raw_preds
+        } else {
+            &non_raw_preds
+        };
+        let col_selectivity_rank = |wc: &str| -> u8 {
+            let mut has_eq = false;
+            let mut has_small_in = false;
+            let mut has_lo = false;
+            let mut has_hi = false;
+            let mut has_any_cmp = false;
+            for p in preds_ref {
+                match p {
+                    Pred::Cmp { col, op, .. } if *col == wc => match op {
+                        Operator::Eq => has_eq = true,
+                        Operator::Gt | Operator::Ge => {
+                            has_lo = true;
+                            has_any_cmp = true;
+                        }
+                        Operator::Lt | Operator::Le => {
+                            has_hi = true;
+                            has_any_cmp = true;
+                        }
+                        _ => {}
+                    },
+                    Pred::In {
+                        col,
+                        negated: false,
+                        lits,
+                    } if *col == wc => {
+                        if lits.len() <= 8 {
+                            has_small_in = true;
+                        } else {
+                            has_lo = true;
+                            has_hi = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if has_eq || has_small_in {
+                0
+            } else if has_lo && has_hi {
+                1
+            } else if has_any_cmp {
+                2
+            } else {
+                3
+            }
+        };
+        non_raw_where_cols.sort_by(|&a, &b| {
+            col_selectivity_rank(a)
+                .cmp(&col_selectivity_rank(b))
+                .then_with(|| a.cmp(b))
+        });
+    }
 
     let load_and_eval_where_seg =
         |si: usize, verdict: SegVerdict| -> Option<(TableColumns, Option<Vec<u32>>)> {
@@ -6972,6 +7029,48 @@ pub fn execute_segmented(
                 return Some((tc, None));
             }
             if raw_text_cmp_only_cols.is_empty() {
+                if non_raw_where_cols.len() >= 2 {
+                    let mut seg_tc = empty_tc();
+                    let mut step_sel: Option<Vec<u32>> = None;
+                    for &wcol in &non_raw_where_cols {
+                        let col_preds: Vec<Pred> = raw_preds
+                            .iter()
+                            .filter(|p| match p {
+                                Pred::Cmp { col, .. }
+                                | Pred::In { col, .. }
+                                | Pred::IsNull { col, .. }
+                                | Pred::Like { col, .. } => *col == wcol,
+                            })
+                            .cloned()
+                            .collect();
+                        match step_sel {
+                            None => {
+                                dt.load_columns_into_selected(si, &[wcol], None, &mut seg_tc)
+                                    .ok()?;
+                                step_sel = eval_segment_where(&seg_tc, &col_preds)?;
+                            }
+                            Some(rows_prev) => {
+                                if rows_prev.is_empty() {
+                                    return Some((seg_tc, Some(rows_prev)));
+                                }
+                                dt.load_columns_into_selected(
+                                    si,
+                                    &[wcol],
+                                    Some(&rows_prev),
+                                    &mut seg_tc,
+                                )
+                                .ok()?;
+                                step_sel = Some(eval_segment_where_subset(
+                                    &seg_tc, &col_preds, rows_prev,
+                                )?);
+                            }
+                        }
+                        if step_sel.as_ref().is_some_and(Vec::is_empty) {
+                            return Some((seg_tc, step_sel));
+                        }
+                    }
+                    return Some((seg_tc, step_sel));
+                }
                 let seg_tc = dt.load_segment_columns(si, &where_cols).ok()?;
                 let sel = eval_segment_where(&seg_tc, &raw_preds)?;
                 return Some((seg_tc, sel));
@@ -7028,36 +7127,46 @@ pub fn execute_segmented(
                     continue;
                 }
                 let codes_raw = &ts.raw[ts.codes_off..];
-                let code_ok = |ri: usize| -> bool {
-                    match ts.code_width {
-                        1 => {
-                            let b = codes_raw[ri];
-                            b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
-                        }
-                        2 => {
-                            let u = u16::from_le_bytes([codes_raw[ri * 2], codes_raw[ri * 2 + 1]]);
-                            u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
-                        }
-                        4 => {
-                            let base = ri * 4;
-                            let u = u32::from_le_bytes([
-                                codes_raw[base],
-                                codes_raw[base + 1],
-                                codes_raw[base + 2],
-                                codes_raw[base + 3],
-                            ]);
-                            u != NULL_CODE && (u as usize) < ok.len() && ok[u as usize]
-                        }
-                        _ => false,
-                    }
-                };
+                let ok_len = ok.len();
                 cur_sel = match cur_sel {
                     Some(prev) => {
                         let mut next = Vec::with_capacity(prev.len());
-                        for r in prev {
-                            if code_ok(r as usize) {
-                                next.push(r);
+                        match ts.code_width {
+                            1 => {
+                                for r in prev {
+                                    let b = codes_raw[r as usize];
+                                    if b != 0xFF && (b as usize) < ok_len && ok[b as usize] {
+                                        next.push(r);
+                                    }
+                                }
                             }
+                            2 => {
+                                for r in prev {
+                                    let base = (r as usize) << 1;
+                                    let u = u16::from_le_bytes([
+                                        codes_raw[base],
+                                        codes_raw[base + 1],
+                                    ]);
+                                    if u != 0xFFFF && (u as usize) < ok_len && ok[u as usize] {
+                                        next.push(r);
+                                    }
+                                }
+                            }
+                            4 => {
+                                for r in prev {
+                                    let base = (r as usize) << 2;
+                                    let u = u32::from_le_bytes([
+                                        codes_raw[base],
+                                        codes_raw[base + 1],
+                                        codes_raw[base + 2],
+                                        codes_raw[base + 3],
+                                    ]);
+                                    if u != NULL_CODE && (u as usize) < ok_len && ok[u as usize] {
+                                        next.push(r);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         if next.is_empty() {
                             return Some((seg_tc, Some(next)));
@@ -7066,10 +7175,35 @@ pub fn execute_segmented(
                     }
                     None => {
                         let mut next = Vec::with_capacity(ts.seg_len);
-                        for ri in 0..ts.seg_len {
-                            if code_ok(ri) {
-                                next.push(ri as u32);
+                        match ts.code_width {
+                            1 => {
+                                for (ri, &b) in codes_raw[..ts.seg_len].iter().enumerate() {
+                                    if b != 0xFF && (b as usize) < ok_len && ok[b as usize] {
+                                        next.push(ri as u32);
+                                    }
+                                }
                             }
+                            2 => {
+                                for (ri, ch) in
+                                    codes_raw[..ts.seg_len * 2].chunks_exact(2).enumerate()
+                                {
+                                    let u = u16::from_le_bytes([ch[0], ch[1]]);
+                                    if u != 0xFFFF && (u as usize) < ok_len && ok[u as usize] {
+                                        next.push(ri as u32);
+                                    }
+                                }
+                            }
+                            4 => {
+                                for (ri, ch) in
+                                    codes_raw[..ts.seg_len * 4].chunks_exact(4).enumerate()
+                                {
+                                    let u = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                                    if u != NULL_CODE && (u as usize) < ok_len && ok[u as usize] {
+                                        next.push(ri as u32);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         if next.is_empty() {
                             return Some((seg_tc, Some(next)));
@@ -7812,6 +7946,253 @@ pub fn execute_segmented(
                 .filter(|(_, fs)| !matches!(fs, FastDictAgg::Dup(_)))
                 .collect();
 
+            // Single-Pass Fused 512-Row L1 Tile Fast Path (`nslots <= 16` — `TPC-H Q01`):
+            // Eliminates the `512 KB`/seg `grp_ids: Vec<u16>` heap allocation, fuses all specs into ONE
+            // cache-resident `512`-row pass, and shares `MulOneMinus` (`ep * (1 - disc)`) CSE between
+            // `sum_disc_price` and `sum_charge`!
+            let can_single_pass_tile = nslots <= 16
+                && active_specs.iter().all(|(_, fs)| match fs {
+                    FastDictAgg::CountStar | FastDictAgg::FloatProg(_) => true,
+                    FastDictAgg::IntSum(VCol::Phys(Col::Int(_, nulls))) => nulls.is_empty(),
+                    _ => false,
+                });
+
+            if can_single_pass_tile {
+                let nspec = active_specs.len();
+                let mut spec_fsums = vec![0.0f64; nspec * 16];
+                let mut spec_fcomps = vec![0.0f64; nspec * 16];
+                let mut spec_isums = vec![0i128; nspec * 16];
+                // Detect CSE: `spec_b = [MulOneMinus(ca, cb), MulOnePlusTop(cc)]` reusing `spec_a = [MulOneMinus(ca, cb)]`
+                let mut cse_mul_plus: Vec<Option<(usize, &[f64])>> = vec![None; nspec];
+                let mut is_cse_producer = vec![false; nspec];
+                for (bi, &(_, fs_b)) in active_specs.iter().enumerate() {
+                    if let FastDictAgg::FloatProg(pb) = fs_b
+                        && pb.len == 2
+                        && let (
+                            FlatVColOp::MulOneMinus(ca_b, cb_b),
+                            FlatVColOp::MulOnePlusTop(cc_b),
+                        ) = (pb.ops[0], pb.ops[1])
+                    {
+                        let ptr_a = pb.fcols[ca_b as usize].as_ptr();
+                        let ptr_b = pb.fcols[cb_b as usize].as_ptr();
+                        if let Some(ai) = (0..bi).find(|&ai| {
+                            if let FastDictAgg::FloatProg(pa) = active_specs[ai].1
+                                && pa.len == 1
+                                && let FlatVColOp::MulOneMinus(ca_a, cb_a) = pa.ops[0]
+                            {
+                                pa.fcols[ca_a as usize].as_ptr() == ptr_a
+                                    && pa.fcols[cb_a as usize].as_ptr() == ptr_b
+                            } else {
+                                false
+                            }
+                        }) {
+                            cse_mul_plus[bi] = Some((ai, pb.fcols[cc_b as usize]));
+                            is_cse_producer[ai] = true;
+                        }
+                    }
+                }
+
+                let mut regs = [[0.0f64; 512]; 10];
+                let mut dp_cache = [0.0f64; 512];
+                let mut tile_grp = [0u8; 512];
+
+                match &sel {
+                    None => {
+                        let mut off = 0usize;
+                        while off < seg_tc.len {
+                            let blk = (seg_tc.len - off).min(512);
+                            let mut tile_cnt = [0u32; 16];
+                            if let Some((c1, _)) = second_opt {
+                                let s_c0 = &c0[off..off + blk];
+                                let s_c1 = &c1[off..off + blk];
+                                for k in 0..blk {
+                                    let k0 = s_c0[k];
+                                    let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                                    let k1 = s_c1[k];
+                                    let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
+                                    let slot = i0 * s1 + i1;
+                                    if slot_first[slot] == u32::MAX {
+                                        slot_first[slot] = (off + k) as u32;
+                                    }
+                                    tile_cnt[slot] += 1;
+                                    tile_grp[k] = slot as u8;
+                                }
+                            } else {
+                                let s_c0 = &c0[off..off + blk];
+                                for k in 0..blk {
+                                    let k0 = s_c0[k];
+                                    let slot = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                                    if slot_first[slot] == u32::MAX {
+                                        slot_first[slot] = (off + k) as u32;
+                                    }
+                                    tile_cnt[slot] += 1;
+                                    tile_grp[k] = slot as u8;
+                                }
+                            }
+                            for s in 0..nslots {
+                                slot_cnt[s] += u64::from(tile_cnt[s]);
+                            }
+                            let gslice = &tile_grp[..blk];
+                            for (si_idx, &(_, fs)) in active_specs.iter().enumerate() {
+                                let base = si_idx * 16;
+                                match fs {
+                                    FastDictAgg::CountStar => {}
+                                    FastDictAgg::FloatProg(prog) => {
+                                        let mut tile_sums = [0.0f64; 16];
+                                        if let Some((_, tax_col)) = cse_mul_plus[si_idx] {
+                                            let tax_s = &tax_col[off..off + blk];
+                                            for ((&g, &dp), &tx) in gslice
+                                                .iter()
+                                                .zip(dp_cache[..blk].iter())
+                                                .zip(tax_s.iter())
+                                            {
+                                                tile_sums[g as usize] += dp * (1.0 + tx);
+                                            }
+                                        } else {
+                                            prog.eval_block_dense(off, blk, &mut regs);
+                                            let vals = &regs[0][..blk];
+                                            if is_cse_producer[si_idx] {
+                                                dp_cache[..blk].copy_from_slice(vals);
+                                            }
+                                            for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                                tile_sums[g as usize] += v;
+                                            }
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    FastDictAgg::IntSum(VCol::Phys(Col::Int(ints, _))) => {
+                                        let mut tile_isums = [0i64; 16];
+                                        for (k, &g) in gslice.iter().enumerate() {
+                                            tile_isums[g as usize] += ints.at(off + k);
+                                        }
+                                        for s in 0..nslots {
+                                            spec_isums[base + s] += i128::from(tile_isums[s]);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            off += blk;
+                        }
+                    }
+                    Some(rows) => {
+                        let mut off = 0usize;
+                        while off < rows.len() {
+                            let blk = (rows.len() - off).min(512);
+                            let rslice = &rows[off..off + blk];
+                            let mut tile_cnt = [0u32; 16];
+                            if let Some((c1, _)) = second_opt {
+                                for (k, &r) in rslice.iter().enumerate() {
+                                    let ri = r as usize;
+                                    let k0 = c0[ri];
+                                    let i0 = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                                    let k1 = c1[ri];
+                                    let i1 = if k1 == NULL_CODE { s1 - 1 } else { k1 as usize };
+                                    let slot = i0 * s1 + i1;
+                                    if slot_first[slot] == u32::MAX {
+                                        slot_first[slot] = r;
+                                    }
+                                    tile_cnt[slot] += 1;
+                                    tile_grp[k] = slot as u8;
+                                }
+                            } else {
+                                for (k, &r) in rslice.iter().enumerate() {
+                                    let ri = r as usize;
+                                    let k0 = c0[ri];
+                                    let slot = if k0 == NULL_CODE { s0 - 1 } else { k0 as usize };
+                                    if slot_first[slot] == u32::MAX {
+                                        slot_first[slot] = r;
+                                    }
+                                    tile_cnt[slot] += 1;
+                                    tile_grp[k] = slot as u8;
+                                }
+                            }
+                            for s in 0..nslots {
+                                slot_cnt[s] += u64::from(tile_cnt[s]);
+                            }
+                            let gslice = &tile_grp[..blk];
+                            for (si_idx, &(_, fs)) in active_specs.iter().enumerate() {
+                                let base = si_idx * 16;
+                                match fs {
+                                    FastDictAgg::CountStar => {}
+                                    FastDictAgg::FloatProg(prog) => {
+                                        let mut tile_sums = [0.0f64; 16];
+                                        if let Some((_, tax_col)) = cse_mul_plus[si_idx] {
+                                            for ((&g, &dp), &r) in gslice
+                                                .iter()
+                                                .zip(dp_cache[..blk].iter())
+                                                .zip(rslice.iter())
+                                            {
+                                                tile_sums[g as usize] +=
+                                                    dp * (1.0 + tax_col[r as usize]);
+                                            }
+                                        } else {
+                                            prog.eval_block_sel(rslice, &mut regs);
+                                            let vals = &regs[0][..blk];
+                                            if is_cse_producer[si_idx] {
+                                                dp_cache[..blk].copy_from_slice(vals);
+                                            }
+                                            for (&g, &v) in gslice.iter().zip(vals.iter()) {
+                                                tile_sums[g as usize] += v;
+                                            }
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    FastDictAgg::IntSum(VCol::Phys(Col::Int(ints, _))) => {
+                                        let mut tile_isums = [0i64; 16];
+                                        for (&r, &g) in rslice.iter().zip(gslice.iter()) {
+                                            tile_isums[g as usize] += ints.at(r as usize);
+                                        }
+                                        for s in 0..nslots {
+                                            spec_isums[base + s] += i128::from(tile_isums[s]);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            off += blk;
+                        }
+                    }
+                }
+
+                for (si_idx, &(oi, fs)) in active_specs.iter().enumerate() {
+                    let base = si_idx * 16;
+                    for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                        if cnt > 0 {
+                            let a = &mut slot_accs[slot * nagg + oi];
+                            a.count = cnt;
+                            match fs {
+                                FastDictAgg::FloatProg(_) => {
+                                    a.fsum = spec_fsums[base + slot];
+                                    a.fcomp = spec_fcomps[base + slot];
+                                }
+                                FastDictAgg::IntSum(_) => {
+                                    a.isum = spec_isums[base + slot];
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            } else {
             // Step 1: Compute compact `u16` group-slot IDs once (`nslots <= 4096`) + exact `slot_cnt`!
             let total_visit = sel.as_ref().map_or(seg_tc.len, Vec::len);
             let mut grp_ids: Vec<u16> = Vec::with_capacity(total_visit);
@@ -8145,6 +8526,7 @@ pub fn execute_segmented(
                     }
                     FastDictAgg::Dup(_) => {}
                 }
+            }
             }
 
             let mut out = Vec::new();

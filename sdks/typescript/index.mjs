@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.40.0
+ * @openie/jouledb v0.41.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.40.0";
+export const VERSION = "0.41.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -716,7 +716,7 @@ export class JouleDBClient {
     });
   }
 
-  /** Return the 67-format zero-tag Binary CAS catalog grouped by software domain. */
+  /** Return the 75-format zero-tag Binary CAS catalog grouped by software domain. */
   async binaryCasDomainSummary() {
     return this._request("GET", "/api/v1/world/binary-cas/domain-summary");
   }
@@ -749,6 +749,42 @@ export class JouleDBClient {
       group_table_idx: options.groupTableIdx ?? options.group_table_idx ?? 0,
       measure_op: options.measureOp ?? options.measure_op ?? "product",
       verify_exact: options.verifyExact ?? options.verify_exact ?? true,
+    });
+  }
+
+  /** Build a VLDB 2020 Optimal Piecewise Geometric Model Learned Index (PGM-Index). */
+  async pgmBuild(name, options = {}) {
+    return this._request("POST", "/api/v1/index/pgm/build", {
+      name,
+      epsilon: options.epsilon ?? 64,
+      keys: options.keys ?? [],
+      table: options.table ?? null,
+      column: options.column ?? null,
+    });
+  }
+
+  /** Query a registered PGM-Index for exact [lo, hi] COUNT + i128 SUM. */
+  async pgmQuery(name, lo, hi) {
+    return this._request("POST", "/api/v1/index/pgm/query", {
+      name,
+      lo,
+      hi,
+    });
+  }
+
+  /** Atomically save a multi-way DBSP Z-Set IVM session to a JMJD\x01 NVMe snapshot. */
+  async dbspMultiJoinCheckpoint(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/multi-join/checkpoint", {
+      session,
+      path: options.path ?? null,
+    });
+  }
+
+  /** Cold-restore a multi-way DBSP Z-Set IVM session from a JMJD\x01 snapshot (0 SQL rows scanned). */
+  async dbspMultiJoinRestore(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/multi-join/restore", {
+      session,
+      path: options.path ?? null,
     });
   }
 }

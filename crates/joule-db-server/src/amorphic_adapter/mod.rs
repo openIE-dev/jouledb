@@ -1584,6 +1584,24 @@ impl AmorphicTableStorage {
         }
     }
 
+    /// Return the underlying database directory path for durable sidecar checkpoints (`JMJD\x01`).
+    pub fn db_path(&self) -> &std::path::Path {
+        &self.db_path
+    }
+
+    /// Register a zero-scan CDC watcher on `table` (if not already watched) and return its current
+    /// `(epoch, next_seq)` cursor (`0` row or `.jcol` segment reads — used on `JMJD\x01` cold restore!).
+    pub fn ensure_dbsp_multi_watch_zero_scan(&self, table: &str) -> (u64, u64) {
+        if let Ok(mut wmap) = self.dbsp_cdc_watchers.write() {
+            let entry = wmap.entry(table.to_string()).or_default();
+            let cur = (entry.epoch, entry.next_seq);
+            self.dbsp_watched_table_count
+                .store(wmap.len(), std::sync::atomic::Ordering::Release);
+            return cur;
+        }
+        (1, 0)
+    }
+
     /// Seed CDC watcher for a relation in a multi-way (`2..=6`-table) `DBSP_MULTI_JOIN_SYNC` session
     /// and return `(initial_tuples, (epoch, next_seq))`.
     pub fn seed_dbsp_multi_watch_and_tuples(

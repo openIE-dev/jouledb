@@ -23,8 +23,28 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live powerhouse failed: %v", err)
 		}
-		if ok, _ := ph["all_36_pillars_passed"].(bool); !ok {
-			t.Fatalf("expected all_36_pillars_passed=true, got %v", ph["all_36_pillars_passed"])
+		ok6, _ := ph["all_6_smoke_checks_passed"].(bool)
+		ok36, _ := ph["all_36_pillars_passed"].(bool)
+		if !ok6 && !ok36 {
+			t.Fatalf("expected all_6_smoke_checks_passed=true, got %v", ph)
+		}
+		fmts, err := c.ListWorldBinaryFormats(ctx)
+		if err != nil {
+			t.Fatalf("live ListWorldBinaryFormats failed: %v", err)
+		}
+		if fc, _ := fmts["format_count"].(float64); int(fc) != 75 {
+			t.Fatalf("expected format_count=75, got %v", fmts["format_count"])
+		}
+		if _, err := c.PgmBuild(ctx, "go_pgm_live", 8, []int64{10, 20, 30, 40}, "", ""); err != nil {
+			t.Fatalf("live PgmBuild failed: %v", err)
+		}
+		pq, err := c.PgmQuery(ctx, "go_pgm_live", 15, 35)
+		if err != nil {
+			t.Fatalf("live PgmQuery failed: %v", err)
+		}
+		resMap, _ := pq["result"].(map[string]any)
+		if mr, _ := resMap["matched_rows"].(float64); int(mr) != 2 {
+			t.Fatalf("expected matched_rows=2, got %v", pq)
 		}
 		return
 	}
@@ -59,7 +79,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":67}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":75}`))
 		case "/api/v1/dbsp/cdc-watchers/stats":
 			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
 		case "/api/v1/index/range-filter/build":
@@ -67,13 +87,21 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/range-filter/probe":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
 		case "/api/v1/world/binary-cas/domain-summary":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":67,"domain_count":16}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":75,"domain_count":24}`))
 		case "/api/v1/index/fastlanes/encode":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"compression_ratio_vs_i64":6.4}}`))
 		case "/api/v1/index/fastlanes/scan":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"match_count":128}}`))
 		case "/api/v1/dbsp/multi-join/sync":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"sync_mode":"cdc_zero_scan","max_abs_error_vs_full_join":0.0}}`))
+		case "/api/v1/index/pgm/build":
+			_, _ = w.Write([]byte(`{"ok":true,"stats":{"leaf_segments":4}}`))
+		case "/api/v1/index/pgm/query":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"count":64}}`))
+		case "/api/v1/dbsp/multi-join/checkpoint":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"rows_scanned_from_sql":0}}`))
+		case "/api/v1/dbsp/multi-join/restore":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"rows_scanned_from_sql":0}}`))
 		case "/api/v1/sql/reg-vm/eval":
 			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
 		case "/api/v1/dbsp/join-delta/init":
@@ -110,8 +138,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.40.0" {
-		t.Fatalf("expected Version 0.40.0, got %s", Version)
+	if Version != "0.41.0" {
+		t.Fatalf("expected Version 0.41.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -260,6 +288,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	dms, err := c.DbspMultiJoinSync(ctx, "mjs1", []map[string]any{{"table": "customers"}, {"table": "orders"}}, 0, "product", true)
 	if err != nil || dms["ok"] != true {
 		t.Fatalf("dbsp multi join sync error: %v", err)
+	}
+	pgb, err := c.PgmBuild(ctx, "pgm_ts", 16, []int64{10, 20, 30, 40}, "", "")
+	if err != nil || pgb["ok"] != true {
+		t.Fatalf("pgm build error: %v", err)
+	}
+	pgq, err := c.PgmQuery(ctx, "pgm_ts", 15, 35)
+	if err != nil || pgq["ok"] != true {
+		t.Fatalf("pgm query error: %v", err)
+	}
+	dck, err := c.DbspMultiJoinCheckpoint(ctx, "mjs1", "")
+	if err != nil || dck["ok"] != true {
+		t.Fatalf("dbsp multi join checkpoint error: %v", err)
+	}
+	drs, err := c.DbspMultiJoinRestore(ctx, "mjs1", "")
+	if err != nil || drs["ok"] != true {
+		t.Fatalf("dbsp multi join restore error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

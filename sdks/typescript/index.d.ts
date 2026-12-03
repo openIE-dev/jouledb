@@ -478,6 +478,28 @@ export declare class JouleDBClient {
       verifyExact?: boolean;
     }
   ): Promise<Record<string, unknown>>;
+  pgmBuild(
+    name: string,
+    options?: {
+      epsilon?: number;
+      keys?: number[];
+      table?: string | null;
+      column?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  pgmQuery(
+    name: string,
+    lo: number,
+    hi: number
+  ): Promise<Record<string, unknown>>;
+  dbspMultiJoinCheckpoint(
+    session: string,
+    options?: { path?: string | null }
+  ): Promise<Record<string, unknown>>;
+  dbspMultiJoinRestore(
+    session: string,
+    options?: { path?: string | null }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

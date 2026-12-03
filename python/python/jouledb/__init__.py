@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.40.0"
+__version__ = "0.41.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1671,7 +1671,7 @@ class Connection:
         )
 
     def binary_cas_domain_summary(self) -> Dict[str, Any]:
-        """Return the 67-format zero-tag Binary CAS catalog grouped by software domain."""
+        """Return the 75-format zero-tag Binary CAS catalog grouped by software domain."""
         return self._json_request("GET", "/api/v1/world/binary-cas/domain-summary")
 
     # ── v0.40.0: FastLanes-1024 Transposed Bitpacking & Multi-Way Zero-Scan CDC DBSP Join IVM ──
@@ -1724,6 +1724,61 @@ class Connection:
                 "measure_op": measure_op,
                 "verify_exact": bool(verify_exact),
             },
+        )
+
+    # ── v0.41.0: VLDB 2020 PGM-Index Learned Range Index & Durable JMJD\x01 Multi-Way DBSP Checkpoint ──
+
+    def pgm_build(
+        self,
+        name: str,
+        epsilon: int = 64,
+        keys: Optional[List[int]] = None,
+        table: Optional[str] = None,
+        column: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build a VLDB 2020 Optimal Piecewise Geometric Model Learned Index (PGM-Index) via O(N) shrinking-cone PLA."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/pgm/build",
+            {
+                "name": name,
+                "epsilon": int(epsilon),
+                "keys": [int(x) for x in (keys or [])],
+                "table": table,
+                "column": column,
+            },
+        )
+
+    def pgm_query(self, name: str, lo: int, hi: int) -> Dict[str, Any]:
+        """Query a registered PGM-Index for exact [lo, hi] COUNT + i128 SUM with 0 false positives/negatives."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/pgm/query",
+            {"name": name, "lo": int(lo), "hi": int(hi)},
+        )
+
+    def dbsp_multi_join_checkpoint(
+        self,
+        session: str,
+        path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Atomically persist a multi-way DBSP Z-Set IVM session to a JMJD\\x01 + SHA-256 + CRC-32 NVMe snapshot."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/multi-join/checkpoint",
+            {"session": session, "path": path},
+        )
+
+    def dbsp_multi_join_restore(
+        self,
+        session: str,
+        path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Cold-restore a multi-way DBSP Z-Set IVM session from a JMJD\\x01 snapshot (0 SQL rows scanned)."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/multi-join/restore",
+            {"session": session, "path": path},
         )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use

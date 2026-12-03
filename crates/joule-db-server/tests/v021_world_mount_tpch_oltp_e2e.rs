@@ -360,7 +360,7 @@ async fn test_v021_world_webdav_rfc4918_and_exec_posix_wasi_overlay() {
     );
 
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 132);
+    assert_eq!(tools.len(), 136);
     assert!(tools.iter().any(|t| t.name == "world.mount_nfs"));
     assert!(tools.iter().any(|t| t.name == "world.exec"));
     assert!(tools.iter().any(|t| t.name == "world.webdav_info"));

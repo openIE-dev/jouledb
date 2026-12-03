@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.40.0.
+/// Official async .NET client for JouleDB v0.41.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.40.0";
+    public const string SdkVersion = "0.41.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -164,6 +164,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> DbspMultiJoinSyncAsync(string session, object specs, int groupTableIdx = 0, string measureOp = "product", bool verifyExact = true, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/dbsp/multi-join/sync", new { session, specs, group_table_idx = groupTableIdx, measure_op = measureOp, verify_exact = verifyExact }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> PgmBuildAsync(string name, int epsilon = 64, long[]? keys = null, string? table = null, string? column = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/pgm/build", new { name, epsilon, keys = keys ?? Array.Empty<long>(), table, column }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> PgmQueryAsync(string name, long lo, long hi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/pgm/query", new { name, lo, hi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspMultiJoinCheckpointAsync(string session, string? path = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/multi-join/checkpoint", new { session, path }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspMultiJoinRestoreAsync(string session, string? path = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/multi-join/restore", new { session, path }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

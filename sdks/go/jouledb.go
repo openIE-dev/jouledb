@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.40.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.41.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.40.0"
+const Version = "0.41.0"
 
-// Client connects to a JouleDB v0.40.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.41.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -604,7 +604,7 @@ func (c *Client) RangeFilterProbe(ctx context.Context, name string, lo, hi int64
 	return out, err
 }
 
-// BinaryCasDomainSummary returns the 67-format zero-tag Binary CAS catalog grouped by software domain.
+// BinaryCasDomainSummary returns the 75-format zero-tag Binary CAS catalog grouped by software domain.
 func (c *Client) BinaryCasDomainSummary(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/world/binary-cas/domain-summary", nil, &out)
@@ -645,6 +645,53 @@ func (c *Client) DbspMultiJoinSync(ctx context.Context, session string, specs []
 		"group_table_idx": groupTableIdx,
 		"measure_op":      measureOp,
 		"verify_exact":    verifyExact,
+	}, &out)
+	return out, err
+}
+
+// PgmBuild builds a VLDB 2020 Optimal Piecewise Geometric Model Learned Index (PGM-Index).
+func (c *Client) PgmBuild(ctx context.Context, name string, epsilon int, keys []int64, table, column string) (map[string]any, error) {
+	if epsilon <= 0 {
+		epsilon = 64
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/pgm/build", map[string]any{
+		"name":    name,
+		"epsilon": epsilon,
+		"keys":    keys,
+		"table":   table,
+		"column":  column,
+	}, &out)
+	return out, err
+}
+
+// PgmQuery queries a registered PGM-Index for exact [lo, hi] COUNT + i128 SUM.
+func (c *Client) PgmQuery(ctx context.Context, name string, lo, hi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/pgm/query", map[string]any{
+		"name": name,
+		"lo":   lo,
+		"hi":   hi,
+	}, &out)
+	return out, err
+}
+
+// DbspMultiJoinCheckpoint atomically persists a multi-way DBSP Z-Set IVM session to a JMJD\x01 NVMe snapshot.
+func (c *Client) DbspMultiJoinCheckpoint(ctx context.Context, session, path string) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/multi-join/checkpoint", map[string]any{
+		"session": session,
+		"path":    path,
+	}, &out)
+	return out, err
+}
+
+// DbspMultiJoinRestore cold-restores a multi-way DBSP Z-Set IVM session from a JMJD\x01 snapshot (0 SQL rows scanned).
+func (c *Client) DbspMultiJoinRestore(ctx context.Context, session, path string) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/multi-join/restore", map[string]any{
+		"session": session,
+		"path":    path,
 	}, &out)
 	return out, err
 }

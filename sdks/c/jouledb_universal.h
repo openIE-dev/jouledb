@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.40.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.41.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.40.0"
+#define JOULEDB_SDK_VERSION "0.41.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -628,6 +628,56 @@ static inline int jouledb_fastlanes_scan_local(
     int bn = snprintf(body, sizeof(body), "{\"handle\":\"%s\",\"lo\":%lld,\"hi\":%lld}", handle, lo, hi);
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/index/fastlanes/scan", body, out_buf, out_cap);
+}
+
+/* Builds a VLDB 2020 PGM-Index learned range index on 127.0.0.1:`port`. */
+static inline int jouledb_pgm_build_local(
+    unsigned short port,
+    const char *name,
+    unsigned int epsilon,
+    const char *keys_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (!keys_json) keys_json = "[]";
+    if (epsilon == 0) epsilon = 64;
+    char body[2048];
+    int bn = snprintf(body, sizeof(body), "{\"name\":\"%s\",\"epsilon\":%u,\"keys\":%s}", name, epsilon, keys_json);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/pgm/build", body, out_buf, out_cap);
+}
+
+/* Queries a registered PGM-Index for exact [lo, hi] COUNT + i128 SUM on 127.0.0.1:`port`. */
+static inline int jouledb_pgm_query_local(
+    unsigned short port,
+    const char *name,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    char body[512];
+    int bn = snprintf(body, sizeof(body), "{\"name\":\"%s\",\"lo\":%lld,\"hi\":%lld}", name, lo, hi);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/pgm/query", body, out_buf, out_cap);
+}
+
+/* Saves or cold-restores a multi-way DBSP Z-Set IVM session via JMJD\x01 on 127.0.0.1:`port`. */
+static inline int jouledb_dbsp_multi_join_checkpoint_local(
+    unsigned short port,
+    const char *session,
+    int restore,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!session) return -1;
+    char body[512];
+    int bn = snprintf(body, sizeof(body), "{\"session\":\"%s\"}", session);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    const char *ep = restore ? "/api/v1/dbsp/multi-join/restore" : "/api/v1/dbsp/multi-join/checkpoint";
+    return jouledb_http_post_local(port, ep, body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

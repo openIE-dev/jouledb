@@ -69,6 +69,7 @@ pub mod hybrid_graphrag;
 pub mod jsonb;
 pub mod morsel_spill;
 pub mod palimpzest;
+pub mod pgm_index;
 pub mod planner;
 pub mod prepared;
 pub mod range_filter;

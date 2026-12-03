@@ -7020,6 +7020,37 @@ struct DbspMultiJoinSyncHttpReq {
     session_id: Option<String>,
 }
 
+fn default_pgm_epsilon() -> usize {
+    64
+}
+
+#[derive(Debug, Deserialize)]
+struct PgmBuildHttpReq {
+    name: String,
+    #[serde(default = "default_pgm_epsilon")]
+    epsilon: usize,
+    #[serde(default)]
+    keys: Vec<i64>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PgmQueryHttpReq {
+    name: String,
+    lo: i64,
+    hi: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DbspMultiJoinCheckpointHttpReq {
+    session: String,
+    #[serde(default)]
+    path: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
@@ -8772,6 +8803,81 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                             })),
                         )
                             .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/pgm/build",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PgmBuildHttpReq>| async move {
+                    match st.executor.build_pgm_index(
+                        &req.name,
+                        req.epsilon,
+                        &req.keys,
+                        req.table.as_deref(),
+                        req.column.as_deref(),
+                        None,
+                    ) {
+                        Ok(stats) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "name": req.name,
+                                "stats": stats,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/pgm/query",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PgmQueryHttpReq>| async move {
+                    match st.executor.query_pgm_index(&req.name, req.lo, req.hi) {
+                        Ok(result) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "name": req.name,
+                                "result": result,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/multi-join/checkpoint",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DbspMultiJoinCheckpointHttpReq>| async move {
+                    match st
+                        .executor
+                        .checkpoint_dbsp_multi_join(&req.session, req.path.as_deref())
+                    {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/multi-join/restore",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DbspMultiJoinCheckpointHttpReq>| async move {
+                    match st
+                        .executor
+                        .restore_dbsp_multi_join(&req.session, req.path.as_deref())
+                    {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
                         Err(e) => lore_err_resp(e),
                     }
                 },

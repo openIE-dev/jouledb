@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.40.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.41.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.40.0"
+    public static let version = "0.41.0"
     private let baseURL: URL
     private let token: String?
 
@@ -336,6 +336,34 @@ public actor JouleDBClient {
             "measure_op": measureOp,
             "verify_exact": verifyExact,
         ])
+    }
+
+    public func pgmBuild(name: String, epsilon: Int = 64, keys: [Int64] = []) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/pgm/build", body: [
+            "name": name,
+            "epsilon": epsilon,
+            "keys": keys,
+        ])
+    }
+
+    public func pgmQuery(name: String, lo: Int64, hi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/pgm/query", body: ["name": name, "lo": lo, "hi": hi])
+    }
+
+    public func dbspMultiJoinCheckpoint(session: String, path: String? = nil) async throws -> [String: Any] {
+        var payload: [String: Any] = ["session": session]
+        if let path = path {
+            payload["path"] = path
+        }
+        return try await postJSON(path: "/api/v1/dbsp/multi-join/checkpoint", body: payload)
+    }
+
+    public func dbspMultiJoinRestore(session: String, path: String? = nil) async throws -> [String: Any] {
+        var payload: [String: Any] = ["session": session]
+        if let path = path {
+            payload["path"] = path
+        }
+        return try await postJSON(path: "/api/v1/dbsp/multi-join/restore", body: payload)
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.40.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.41.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.40.0";
+    public static final String VERSION = "0.41.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -318,6 +318,28 @@ public final class JouleDbClient {
         String mop = (measureOp == null || measureOp.isEmpty()) ? "product" : measureOp;
         String body = "{\"session\":\"" + escapeJson(session) + "\",\"specs\":" + specs + ",\"group_table_idx\":" + Math.max(0, groupTableIdx) + ",\"measure_op\":\"" + escapeJson(mop) + "\",\"verify_exact\":" + verifyExact + "}";
         return postJson("/api/v1/dbsp/multi-join/sync", body);
+    }
+
+    public String pgmBuildRawJson(String name, int epsilon, String keysJsonArray) throws IOException, InterruptedException {
+        String keys = (keysJsonArray == null || keysJsonArray.isEmpty()) ? "[]" : keysJsonArray;
+        int eps = Math.max(1, epsilon);
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"epsilon\":" + eps + ",\"keys\":" + keys + "}";
+        return postJson("/api/v1/index/pgm/build", body);
+    }
+
+    public String pgmQueryRawJson(String name, long lo, long hi) throws IOException, InterruptedException {
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/pgm/query", body);
+    }
+
+    public String dbspMultiJoinCheckpointRawJson(String session) throws IOException, InterruptedException {
+        String body = "{\"session\":\"" + escapeJson(session) + "\"}";
+        return postJson("/api/v1/dbsp/multi-join/checkpoint", body);
+    }
+
+    public String dbspMultiJoinRestoreRawJson(String session) throws IOException, InterruptedException {
+        String body = "{\"session\":\"" + escapeJson(session) + "\"}";
+        return postJson("/api/v1/dbsp/multi-join/restore", body);
     }
 
     private static String escapeJson(String s) {

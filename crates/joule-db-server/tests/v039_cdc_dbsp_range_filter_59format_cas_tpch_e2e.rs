@@ -297,7 +297,7 @@ fn build_synthetic_rpm() -> Vec<u8> {
 async fn test_v039_cdc_dbsp_range_filter_59_format_cas_and_tpch_e2e() {
     // 1. Verify `128` SOTA MCP tools & Responsive Studio UI (`v0.39.0 · 128 Tools`, `59 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 132);
+    assert_eq!(tools.len(), 136);
     for expected in [
         "index.range_filter_build",
         "index.range_filter_probe",
@@ -310,10 +310,10 @@ async fn test_v039_cdc_dbsp_range_filter_59_format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.40.0"));
-    assert!(studio_html.contains("132 Tools"));
-    assert!(studio_html.contains("67 Formats"));
-    assert!(studio_html.contains("67 formats"));
+    assert!(studio_html.contains("v0.41.0"));
+    assert!(studio_html.contains("136 Tools"));
+    assert!(studio_html.contains("75 Formats"));
+    assert!(studio_html.contains("75 formats"));
     assert!(studio_html.contains("RANGE_FILTER_PROBE"));
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -327,8 +327,8 @@ async fn test_v039_cdc_dbsp_range_filter_59_format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `59`-Format Zero-Tag Binary CAS (`8` new formats, `12` concrete artifacts)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(67));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 67);
+    assert_eq!(catalog["format_count"].as_u64(), Some(75));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 75);
 
     let dom_resp = router
         .clone()
@@ -345,7 +345,7 @@ async fn test_v039_cdc_dbsp_range_filter_59_format_cas_and_tpch_e2e() {
     let dom_json: JsonValue =
         serde_json::from_slice(&dom_resp.into_body().collect().await.expect("b").to_bytes())
             .expect("json");
-    assert_eq!(dom_json["format_count"].as_u64(), Some(67));
+    assert_eq!(dom_json["format_count"].as_u64(), Some(75));
 
     let (psd_bytes, _, _) = build_synthetic_psd_or_psb(false);
     let (psb_bytes, psb_layer_off, psb_layer_snip) = build_synthetic_psd_or_psb(true);
