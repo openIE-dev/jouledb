@@ -7051,6 +7051,54 @@ struct DbspMultiJoinCheckpointHttpReq {
     path: Option<String>,
 }
 
+fn default_dyn_pgm_op() -> String {
+    "upsert".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct DynamicPgmMutateHttpReq {
+    name: String,
+    #[serde(default = "default_dyn_pgm_op")]
+    op: String,
+    #[serde(default = "default_pgm_epsilon")]
+    epsilon: usize,
+    #[serde(default)]
+    pairs: Vec<(i64, f64)>,
+    #[serde(default)]
+    keys: Vec<i64>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    key_column: Option<String>,
+    #[serde(default)]
+    value_column: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn default_delta_ckpt_action() -> String {
+    "append".to_string()
+}
+
+fn default_max_delta_frames() -> usize {
+    16
+}
+
+#[derive(Debug, Deserialize)]
+struct DbspMultiJoinDeltaCheckpointHttpReq {
+    session: String,
+    #[serde(default = "default_delta_ckpt_action")]
+    action: String,
+    #[serde(default)]
+    base_path: Option<String>,
+    #[serde(default)]
+    delta_path: Option<String>,
+    #[serde(default = "default_max_delta_frames")]
+    max_delta_frames: usize,
+    #[serde(default)]
+    force_compact: bool,
+}
+
 #[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
@@ -8877,6 +8925,69 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                         .executor
                         .restore_dbsp_multi_join(&req.session, req.path.as_deref())
                     {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/dynamic-pgm/mutate",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DynamicPgmMutateHttpReq>| async move {
+                    match st.executor.mutate_dynamic_pgm_index(
+                        &req.name,
+                        &req.op,
+                        req.epsilon,
+                        &req.pairs,
+                        &req.keys,
+                        req.table.as_deref(),
+                        req.key_column.as_deref(),
+                        req.value_column.as_deref(),
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/dynamic-pgm/query",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<PgmQueryHttpReq>| async move {
+                    match st
+                        .executor
+                        .query_dynamic_pgm_index(&req.name, req.lo, req.hi)
+                    {
+                        Ok(result) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "name": req.name,
+                                "result": result,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/multi-join/delta-checkpoint",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DbspMultiJoinDeltaCheckpointHttpReq>| async move {
+                    match st.executor.delta_checkpoint_dbsp_multi_join(
+                        &req.session,
+                        &req.action,
+                        req.base_path.as_deref(),
+                        req.delta_path.as_deref(),
+                        req.max_delta_frames,
+                        req.force_compact,
+                    ) {
                         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
                         Err(e) => lore_err_resp(e),
                     }

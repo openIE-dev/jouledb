@@ -1967,7 +1967,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_gis_ml_vortex_spans",
-        "Inspect zero-ETL binary headers, spatial MBR centroids, and seekable WebDAV HTTP 206 byte spans for Vector GIS (.shp/.fgb), Edge ML (.tflite), Vortex columnar (.vortex), LMDB/BoltDB CoW KV (.mdb/.bolt/.bbolt), Alembic/Draco 3D (.abc/.drc), JPEG XL/DjVu (.jxl/.djvu), AIFF/AVI (.aiff/.avi), and gzip/bzip2/lz4 (.gz/.bz2/.lz4) across all 75 Binary CAS formats",
+        "Inspect zero-ETL binary headers, spatial MBR centroids, and seekable WebDAV HTTP 206 byte spans for Vector GIS (.shp/.fgb), Edge ML (.tflite), Vortex columnar (.vortex), LMDB/BoltDB CoW KV (.mdb/.bolt/.bbolt), Alembic/Draco 3D (.abc/.drc), JPEG XL/DjVu (.jxl/.djvu), AIFF/AVI (.aiff/.avi), and gzip/bzip2/lz4 (.gz/.bz2/.lz4) across all 83 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "properties": {
@@ -1975,6 +1975,74 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
                 "path": { "type": "string", "description": "Optional virtual file path inside WorldCommit CAS" },
                 "path_prefix": { "type": "string", "description": "Optional directory prefix when scanning world files (default '/')" },
                 "max_spans": { "type": "integer", "description": "Maximum spans/files to return (default 64)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.dynamic_pgm_mutate",
+        "Seed, stream-upsert, delete keys from, or compact a VLDB 2020 §4 DynamicPGM-Index (logarithmic LSM cascade of epsilon-optimal PGM-Index runs with signed Z-set prefix weights and DPG1 serialization)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "DynamicPGM-Index handle name" },
+                "op": { "type": "string", "description": "seed | upsert | delete | compact (default 'upsert')" },
+                "epsilon": { "type": "integer", "description": "PLA rank prediction error bound epsilon >= 1 (default 64)" },
+                "pairs": {
+                    "type": "array",
+                    "description": "Array of [key_i64, value_f64] pairs for seed or upsert",
+                    "items": { "type": "array" }
+                },
+                "keys": {
+                    "type": "array",
+                    "description": "Array of i64 keys (for seed, upsert with value=key, or delete)",
+                    "items": { "type": "integer" }
+                },
+                "table": { "type": "string", "description": "Optional SQL table name for seed/upsert" },
+                "key_column": { "type": "string", "description": "Optional SQL integer key column name" },
+                "value_column": { "type": "string", "description": "Optional SQL numeric measure column name" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.dynamic_pgm_query",
+        "Execute an exact O(log N * log_epsilon N) inclusive [lo, hi] range COUNT + SUM + live min/max query on a mutable VLDB 2020 §4 DynamicPGM-Index (0 drift vs SQL BETWEEN across live inserts and deletes)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name", "lo", "hi"],
+            "properties": {
+                "name": { "type": "string", "description": "Registered DynamicPGM-Index handle name" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.multi_join_delta_checkpoint",
+        "Append a sub-millisecond JMDL\\x01 Z-set delta-log checkpoint frame (SHA-256 hash-chained + CRC-32 + auto-compacting into JMJD\\x01), cold-replay with 0 SQL scans, or inspect delta-log status for a multi-way DBSP IVM session",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session"],
+            "properties": {
+                "session": { "type": "string", "description": "Multi-way DBSP IVM session name" },
+                "action": { "type": "string", "description": "append | replay | status (default 'append')" },
+                "base_path": { "type": "string", "description": "Optional custom .jmjd base checkpoint path" },
+                "delta_path": { "type": "string", "description": "Optional custom .jmdl append-only delta-log path" },
+                "max_delta_frames": { "type": "integer", "description": "Auto-compact into base JMJD\\x01 after this many delta frames (default 16)" },
+                "force_compact": { "type": "boolean", "description": "Force full JMJD\\x01 base compaction now (default false)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_lakehouse_firmware_bim_spans",
+        "Inspect zero-ETL binary headers, spatial BIM centroids, flash address maps, and seekable WebDAV HTTP 206 byte spans for Lance (.lance), DuckDB (.duckdb), Core ML (.mlmodel), Cinema DPX/Cineon (.dpx/.cin), 3MF & IFC BIM (.3mf/.ifc), Cap'n Proto & FlatBuffers (.capnp/.fb/.binfb), MCU Firmware (.uf2/.hex/.srec), and RRDtool/Whisper TSDB (.rrd/.wsp) across all 83 Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" },
+                "max_spans": { "type": "integer", "description": "Maximum spans to extract (default 64)" }
             }
         }),
     ));

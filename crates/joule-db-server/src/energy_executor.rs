@@ -388,6 +388,60 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         self.inner.restore_dbsp_multi_join(session, custom_path)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_dynamic_pgm_index(
+        &self,
+        name: &str,
+        op: &str,
+        epsilon: usize,
+        pairs: &[(i64, f64)],
+        keys: &[i64],
+        table: Option<&str>,
+        key_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.mutate_dynamic_pgm_index(
+            name,
+            op,
+            epsilon,
+            pairs,
+            keys,
+            table,
+            key_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_dynamic_pgm_index(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::DynamicPgmRangeResult, QueryErrorResponse> {
+        self.inner.query_dynamic_pgm_index(name, lo, hi)
+    }
+
+    fn delta_checkpoint_dbsp_multi_join(
+        &self,
+        session: &str,
+        action: &str,
+        base_path: Option<&str>,
+        delta_path: Option<&str>,
+        max_delta_frames: usize,
+        force_compact: bool,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.delta_checkpoint_dbsp_multi_join(
+            session,
+            action,
+            base_path,
+            delta_path,
+            max_delta_frames,
+            force_compact,
+        )
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

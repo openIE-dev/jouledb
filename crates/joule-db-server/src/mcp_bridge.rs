@@ -876,6 +876,14 @@ impl DatabaseToolHandler {
             "world.inspect_gis_ml_vortex_spans" => {
                 self.handle_world_inspect_gis_ml_vortex_spans(&request)
             }
+            "index.dynamic_pgm_mutate" => self.handle_index_dynamic_pgm_mutate(&request),
+            "index.dynamic_pgm_query" => self.handle_index_dynamic_pgm_query(&request),
+            "dbsp.multi_join_delta_checkpoint" => {
+                self.handle_dbsp_multi_join_delta_checkpoint(&request)
+            }
+            "world.inspect_lakehouse_firmware_bim_spans" => {
+                self.handle_world_inspect_lakehouse_firmware_bim_spans(&request)
+            }
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -4288,6 +4296,142 @@ impl DatabaseToolHandler {
                 max_spans,
             ) {
                 Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00009),
+                Err(e) => Self::missing(&request.id, &e.message),
+            };
+        }
+        Self::missing(&request.id, "WorldRuntime unavailable")
+    }
+
+    fn handle_index_dynamic_pgm_mutate(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let op = request
+            .arguments
+            .get("op")
+            .and_then(|v| v.as_str())
+            .unwrap_or("upsert");
+        let epsilon = request
+            .arguments
+            .get("epsilon")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64) as usize;
+        let mut pairs: Vec<(i64, f64)> = Vec::new();
+        if let Some(arr) = request.arguments.get("pairs").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(t) = item.as_array()
+                    && t.len() >= 2
+                    && let (Some(k), Some(v)) = (t[0].as_i64(), t[1].as_f64())
+                {
+                    pairs.push((k, v));
+                }
+            }
+        }
+        let keys: Vec<i64> = request
+            .arguments
+            .get("keys")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let table = request.arguments.get("table").and_then(|v| v.as_str());
+        let key_col = request.arguments.get("key_column").and_then(|v| v.as_str());
+        let val_col = request
+            .arguments
+            .get("value_column")
+            .and_then(|v| v.as_str());
+        let sess_id = request.arguments.get("session_id").and_then(|v| v.as_str());
+        match self.query_executor.mutate_dynamic_pgm_index(
+            name, op, epsilon, &pairs, &keys, table, key_col, val_col, sess_id,
+        ) {
+            Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00004),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_index_dynamic_pgm_query(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(name) = request.arguments.get("name").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `name`");
+        };
+        let Some(lo) = request.arguments.get("lo").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `lo`");
+        };
+        let Some(hi) = request.arguments.get("hi").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `hi`");
+        };
+        match self.query_executor.query_dynamic_pgm_index(name, lo, hi) {
+            Ok(result) => ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::json!({
+                    "ok": true,
+                    "name": name,
+                    "result": result,
+                }),
+            )
+            .with_energy(0.00002),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_dbsp_multi_join_delta_checkpoint(
+        &self,
+        request: &ToolCallRequest,
+    ) -> ToolCallResponse {
+        let Some(session) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let action = request
+            .arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("append");
+        let base_path = request.arguments.get("base_path").and_then(|v| v.as_str());
+        let delta_path = request.arguments.get("delta_path").and_then(|v| v.as_str());
+        let max_delta_frames = request
+            .arguments
+            .get("max_delta_frames")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(16)
+            .max(1) as usize;
+        let force_compact = request
+            .arguments
+            .get("force_compact")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        match self.query_executor.delta_checkpoint_dbsp_multi_join(
+            session,
+            action,
+            base_path,
+            delta_path,
+            max_delta_frames,
+            force_compact,
+        ) {
+            Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00003),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
+    }
+
+    fn handle_world_inspect_lakehouse_firmware_bim_spans(
+        &self,
+        request: &ToolCallRequest,
+    ) -> ToolCallResponse {
+        let world = request
+            .arguments
+            .get("world")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        let Some(path) = request.arguments.get("path").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `path`");
+        };
+        let max_spans = request
+            .arguments
+            .get("max_spans")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(64)
+            .clamp(1, 512) as usize;
+        if let Some(wrt) = self.query_executor.world_runtime() {
+            return match crate::binary_media_cas::inspect_lakehouse_firmware_bim_spans(
+                &wrt, world, path, max_spans,
+            ) {
+                Ok(val) => ToolCallResponse::success(request.id.clone(), val).with_energy(0.00007),
                 Err(e) => Self::missing(&request.id, &e.message),
             };
         }

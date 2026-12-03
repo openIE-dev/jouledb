@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Durable JMJD DBSP, FastLanes-1024 scan, Multi-Way Zero-Scan CDC DBSP Join IVM, Roaring Bitmaps, RegExprVM, Abacus bandit, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.41.0");
+test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + PGM-Index, JMDL + JMJD DBSP, FastLanes-1024 scan, Multi-Way Zero-Scan CDC DBSP Join IVM, Roaring Bitmaps, RegExprVM, Abacus bandit, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.42.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -13,7 +13,7 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     const p = await db.powerhouseSuite();
     assert.equal(p.all_6_smoke_checks_passed ?? p.all_36_pillars_passed, true);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 75);
+    assert.equal(fmts.format_count, 83);
     const fle = await db.fastlanesEncode("fl_live", { values: [10, 12, 14, 15] });
     assert.equal(fle.receipt.num_blocks, 1);
     const fls = await db.fastlanesScan("fl_live", 11, 14);
@@ -22,6 +22,16 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     assert.equal(pb.stats.total_rows, 5);
     const pq = await db.pgmQuery("ts_pgm_live", 15, 45);
     assert.equal(pq.result.matched_rows, 3);
+    const dpb = await db.dynamicPgmMutate("ts_dpgm_live", {
+      op: "seed",
+      epsilon: 8,
+      pairs: [[10, 1.5], [20, 2.5], [30, 3.5], [40, 4.5]],
+    });
+    assert.equal(dpb.stats.live_rows, 4);
+    await db.dynamicPgmMutate("ts_dpgm_live", { op: "delete", keys: [20] });
+    const dpq = await db.dynamicPgmQuery("ts_dpgm_live", 10, 35);
+    assert.equal(dpq.result.matched_rows, 2);
+    assert.equal(dpq.result.sum_values, 5.0);
     return;
   }
 
@@ -110,7 +120,7 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else if (req.url === "/api/v1/worlds/formats") {
-      res.end(JSON.stringify({ ok: true, format_count: 75, formats: [{ format: "parquet" }] }));
+      res.end(JSON.stringify({ ok: true, format_count: 83, formats: [{ format: "parquet" }, { format: "lance_columnar" }] }));
     } else if (req.url === "/api/v1/dbsp/cdc-watchers/stats") {
       res.end(JSON.stringify({ ok: true, watched_table_count: 2 }));
     } else if (req.url === "/api/v1/index/range-filter/build") {
@@ -118,7 +128,7 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     } else if (req.url === "/api/v1/index/range-filter/probe") {
       res.end(JSON.stringify({ ok: true, name: "rf_ts", receipt: { may_contain: true, pruned_partitions: 7 } }));
     } else if (req.url === "/api/v1/world/binary-cas/domain-summary") {
-      res.end(JSON.stringify({ ok: true, format_count: 75, domain_count: 24 }));
+      res.end(JSON.stringify({ ok: true, format_count: 83, domain_count: 27 }));
     } else if (req.url === "/api/v1/index/fastlanes/encode") {
       res.end(JSON.stringify({ ok: true, handle: "fl_qty", receipt: { compression_ratio_vs_i64: 6.4 } }));
     } else if (req.url === "/api/v1/index/fastlanes/scan") {
@@ -133,6 +143,12 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
       res.end(JSON.stringify({ ok: true, action: "save", session: "mjs1", receipt: { magic: "JMJD\\x01", rows_scanned_from_sql: 0 } }));
     } else if (req.url === "/api/v1/dbsp/multi-join/restore") {
       res.end(JSON.stringify({ ok: true, action: "restore", session: "mjs1", receipt: { magic: "JMJD\\x01", rows_scanned_from_sql: 0 } }));
+    } else if (req.url === "/api/v1/index/dynamic-pgm/mutate") {
+      res.end(JSON.stringify({ ok: true, name: "dpgm_ts", stats: { live_rows: 3, occupied_levels: 1 } }));
+    } else if (req.url === "/api/v1/index/dynamic-pgm/query") {
+      res.end(JSON.stringify({ ok: true, name: "dpgm_ts", result: { matched_rows: 2, sum_values: 40.0 } }));
+    } else if (req.url === "/api/v1/dbsp/multi-join/delta-checkpoint") {
+      res.end(JSON.stringify({ ok: true, action: "append", session: "mjs1", receipt: { mode: "delta_append", rows_scanned_from_sql: 0 } }));
     } else if (req.url === "/api/v1/sql/reg-vm/eval") {
       res.end(JSON.stringify({ ok: true, summary: { cse_hits: 1, peephole_fusions: 2, sums: [110.0] } }));
     } else if (req.url === "/api/v1/dbsp/join-delta/init") {
@@ -238,7 +254,7 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 75);
+    assert.equal(fmts.format_count, 83);
     const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
     assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
     const fj = await db.freeJoin("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", { relations: [{ name: "edges", rows: [[1, 2], [2, 3], [3, 4], [4, 1]] }] });
@@ -276,7 +292,7 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     const rfp = await db.rangeFilterProbe("rf_ts", 120, 130);
     assert.equal(rfp.receipt.pruned_partitions, 7);
     const dom = await db.binaryCasDomainSummary();
-    assert.equal(dom.format_count, 75);
+    assert.equal(dom.format_count, 83);
     const fle = await db.fastlanesEncode("fl_qty", { spec: "1..2048:1" });
     assert.ok(fle.receipt.compression_ratio_vs_i64 > 4.0);
     const fls = await db.fastlanesScan("fl_qty", 100, 227);
@@ -291,6 +307,12 @@ test("@openie/jouledb v0.41.0 client query, 75-format binary CAS, PGM-Index, Dur
     assert.equal(dck.receipt.rows_scanned_from_sql, 0);
     const drs = await db.dbspMultiJoinRestore("mjs1");
     assert.equal(drs.receipt.rows_scanned_from_sql, 0);
+    const dpm = await db.dynamicPgmMutate("dpgm_ts", { op: "upsert", pairs: [[10, 15.0], [20, 25.0]] });
+    assert.equal(dpm.stats.live_rows, 3);
+    const dpq = await db.dynamicPgmQuery("dpgm_ts", 10, 25);
+    assert.equal(dpq.result.matched_rows, 2);
+    const dld = await db.dbspMultiJoinDeltaCheckpoint("mjs1", { action: "append" });
+    assert.equal(dld.receipt.mode, "delta_append");
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

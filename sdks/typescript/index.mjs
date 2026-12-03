@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.41.0
+ * @openie/jouledb v0.42.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.41.0";
+export const VERSION = "0.42.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -785,6 +785,42 @@ export class JouleDBClient {
     return this._request("POST", "/api/v1/dbsp/multi-join/restore", {
       session,
       path: options.path ?? null,
+    });
+  }
+
+  /** Mutate (seed, upsert, delete, compact, status) a VLDB 2020 §4 DynamicPGM-Index LSM cascade. */
+  async dynamicPgmMutate(name, options = {}) {
+    return this._request("POST", "/api/v1/index/dynamic-pgm/mutate", {
+      name,
+      op: options.op ?? "upsert",
+      epsilon: options.epsilon ?? 32,
+      pairs: options.pairs ?? [],
+      keys: options.keys ?? [],
+      table: options.table ?? null,
+      key_column: options.keyColumn ?? options.key_column ?? null,
+      value_column: options.valueColumn ?? options.value_column ?? null,
+      session_id: options.sessionId ?? options.session_id ?? null,
+    });
+  }
+
+  /** Query a DynamicPGM-Index over [lo, hi] for exact net matched_rows + sum_values (0 SQL drift). */
+  async dynamicPgmQuery(name, lo, hi) {
+    return this._request("POST", "/api/v1/index/dynamic-pgm/query", {
+      name,
+      lo,
+      hi,
+    });
+  }
+
+  /** Append, cold-replay, compact, or inspect a self-framing JMDL\x01 DBSP Z-Set delta-log checkpoint. */
+  async dbspMultiJoinDeltaCheckpoint(session, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/multi-join/delta-checkpoint", {
+      session,
+      action: options.action ?? "append",
+      base_path: options.basePath ?? options.base_path ?? null,
+      delta_path: options.deltaPath ?? options.delta_path ?? null,
+      max_delta_frames: options.maxDeltaFrames ?? options.max_delta_frames ?? 16,
+      force_compact: options.forceCompact ?? options.force_compact ?? false,
     });
   }
 }

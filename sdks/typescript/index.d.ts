@@ -500,6 +500,34 @@ export declare class JouleDBClient {
     session: string,
     options?: { path?: string | null }
   ): Promise<Record<string, unknown>>;
+  dynamicPgmMutate(
+    name: string,
+    options?: {
+      op?: "seed" | "upsert" | "delete" | "compact" | "status" | string;
+      epsilon?: number;
+      pairs?: Array<[number, number]>;
+      keys?: number[];
+      table?: string | null;
+      keyColumn?: string | null;
+      valueColumn?: string | null;
+      sessionId?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  dynamicPgmQuery(
+    name: string,
+    lo: number,
+    hi: number
+  ): Promise<Record<string, unknown>>;
+  dbspMultiJoinDeltaCheckpoint(
+    session: string,
+    options?: {
+      action?: "append" | "restore" | "compact" | "status" | string;
+      basePath?: string | null;
+      deltaPath?: string | null;
+      maxDeltaFrames?: number;
+      forceCompact?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.41.0.
+/// Official async .NET client for JouleDB v0.42.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.41.0";
+    public const string SdkVersion = "0.42.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -176,6 +176,15 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> DbspMultiJoinRestoreAsync(string session, string? path = null, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/dbsp/multi-join/restore", new { session, path }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DynamicPgmMutateAsync(string name, string op = "upsert", int epsilon = 32, object? pairs = null, long[]? keys = null, string? table = null, string? keyColumn = null, string? valueColumn = null, string? sessionId = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/dynamic-pgm/mutate", new { name, op, epsilon, pairs = pairs ?? Array.Empty<object>(), keys = keys ?? Array.Empty<long>(), table, key_column = keyColumn, value_column = valueColumn, session_id = sessionId }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DynamicPgmQueryAsync(string name, long lo, long hi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/dynamic-pgm/query", new { name, lo, hi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspMultiJoinDeltaCheckpointAsync(string session, string action = "append", string? basePath = null, string? deltaPath = null, int maxDeltaFrames = 16, bool forceCompact = false, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/multi-join/delta-checkpoint", new { session, action, base_path = basePath, delta_path = deltaPath, max_delta_frames = maxDeltaFrames, force_compact = forceCompact }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

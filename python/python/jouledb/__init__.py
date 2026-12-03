@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.41.0"
+__version__ = "0.42.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1779,6 +1779,66 @@ class Connection:
             "POST",
             "/api/v1/dbsp/multi-join/restore",
             {"session": session, "path": path},
+        )
+
+    # ── v0.42.0: VLDB 2020 §4 DynamicPGM-Index & Append-Only JMDL\x01 DBSP Delta-Log Checkpoint ──
+
+    def dynamic_pgm_mutate(
+        self,
+        name: str,
+        op: str = "upsert",
+        epsilon: int = 64,
+        pairs: Optional[List[List[float]]] = None,
+        keys: Optional[List[int]] = None,
+        table: Optional[str] = None,
+        key_column: Optional[str] = None,
+        value_column: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Seed, stream-upsert, delete keys from, or compact a VLDB 2020 §4 DynamicPGM-Index."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/dynamic-pgm/mutate",
+            {
+                "name": name,
+                "op": op,
+                "epsilon": int(epsilon),
+                "pairs": [[int(k), float(v)] for (k, v) in (pairs or [])],
+                "keys": [int(k) for k in (keys or [])],
+                "table": table,
+                "key_column": key_column,
+                "value_column": value_column,
+            },
+        )
+
+    def dynamic_pgm_query(self, name: str, lo: int, hi: int) -> Dict[str, Any]:
+        """Execute an exact [lo, hi] range COUNT + SUM query on a mutable VLDB 2020 §4 DynamicPGM-Index."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/dynamic-pgm/query",
+            {"name": name, "lo": int(lo), "hi": int(hi)},
+        )
+
+    def dbsp_multi_join_delta_checkpoint(
+        self,
+        session: str,
+        action: str = "append",
+        base_path: Optional[str] = None,
+        delta_path: Optional[str] = None,
+        max_delta_frames: int = 16,
+        force_compact: bool = False,
+    ) -> Dict[str, Any]:
+        """Append a sub-millisecond JMDL\\x01 Z-set delta-log checkpoint frame, cold-replay, or inspect status."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/multi-join/delta-checkpoint",
+            {
+                "session": session,
+                "action": action,
+                "base_path": base_path,
+                "delta_path": delta_path,
+                "max_delta_frames": int(max_delta_frames),
+                "force_compact": bool(force_compact),
+            },
         )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use

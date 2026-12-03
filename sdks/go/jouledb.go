@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.41.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.42.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.41.0"
+const Version = "0.42.0"
 
-// Client connects to a JouleDB v0.41.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.42.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -693,5 +693,67 @@ func (c *Client) DbspMultiJoinRestore(ctx context.Context, session, path string)
 		"session": session,
 		"path":    path,
 	}, &out)
+	return out, err
+}
+
+// DynamicPgmMutate mutates (seed, upsert, delete, compact, status) a VLDB 2020 §4 DynamicPGM-Index LSM cascade.
+func (c *Client) DynamicPgmMutate(ctx context.Context, name, op string, epsilon int, pairs [][2]float64, keys []int64) (map[string]any, error) {
+	if op == "" {
+		op = "upsert"
+	}
+	if epsilon <= 0 {
+		epsilon = 32
+	}
+	if keys == nil {
+		keys = []int64{}
+	}
+	pairList := make([][]any, 0, len(pairs))
+	for _, p := range pairs {
+		pairList = append(pairList, []any{int64(p[0]), p[1]})
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/dynamic-pgm/mutate", map[string]any{
+		"name":    name,
+		"op":      op,
+		"epsilon": epsilon,
+		"pairs":   pairList,
+		"keys":    keys,
+	}, &out)
+	return out, err
+}
+
+// DynamicPgmQuery queries a DynamicPGM-Index over [lo, hi] for exact net matched_rows + sum_values.
+func (c *Client) DynamicPgmQuery(ctx context.Context, name string, lo, hi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/dynamic-pgm/query", map[string]any{
+		"name": name,
+		"lo":   lo,
+		"hi":   hi,
+	}, &out)
+	return out, err
+}
+
+// DbspMultiJoinDeltaCheckpoint appends, cold-replays, compacts, or inspects a self-framing JMDL\x01 DBSP Z-Set delta-log checkpoint.
+func (c *Client) DbspMultiJoinDeltaCheckpoint(ctx context.Context, session, action, basePath, deltaPath string, maxDeltaFrames int, forceCompact bool) (map[string]any, error) {
+	if action == "" {
+		action = "append"
+	}
+	if maxDeltaFrames <= 0 {
+		maxDeltaFrames = 16
+	}
+	body := map[string]any{
+		"session":          session,
+		"action":           action,
+		"max_delta_frames": maxDeltaFrames,
+		"force_compact":    forceCompact,
+	}
+	if basePath != "" {
+		body["base_path"] = basePath
+	}
+	if deltaPath != "" {
+		body["delta_path"] = deltaPath
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/multi-join/delta-checkpoint", body, &out)
 	return out, err
 }

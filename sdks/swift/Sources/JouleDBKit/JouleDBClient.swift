@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.41.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.42.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.41.0"
+    public static let version = "0.42.0"
     private let baseURL: URL
     private let token: String?
 
@@ -364,6 +364,36 @@ public actor JouleDBClient {
             payload["path"] = path
         }
         return try await postJSON(path: "/api/v1/dbsp/multi-join/restore", body: payload)
+    }
+
+    public func dynamicPgmMutate(name: String, op: String = "upsert", epsilon: Int = 32, pairs: [[Double]] = [], keys: [Int64] = []) async throws -> [String: Any] {
+        let formattedPairs: [[Any]] = pairs.compactMap { pair in
+            guard pair.count >= 2 else { return nil }
+            return [Int64(pair[0]), pair[1]]
+        }
+        return try await postJSON(path: "/api/v1/index/dynamic-pgm/mutate", body: [
+            "name": name,
+            "op": op,
+            "epsilon": epsilon,
+            "pairs": formattedPairs,
+            "keys": keys,
+        ])
+    }
+
+    public func dynamicPgmQuery(name: String, lo: Int64, hi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/dynamic-pgm/query", body: ["name": name, "lo": lo, "hi": hi])
+    }
+
+    public func dbspMultiJoinDeltaCheckpoint(session: String, action: String = "append", basePath: String? = nil, deltaPath: String? = nil, maxDeltaFrames: Int = 16, forceCompact: Bool = false) async throws -> [String: Any] {
+        var payload: [String: Any] = [
+            "session": session,
+            "action": action,
+            "max_delta_frames": maxDeltaFrames,
+            "force_compact": forceCompact,
+        ]
+        if let basePath = basePath { payload["base_path"] = basePath }
+        if let deltaPath = deltaPath { payload["delta_path"] = deltaPath }
+        return try await postJSON(path: "/api/v1/dbsp/multi-join/delta-checkpoint", body: payload)
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

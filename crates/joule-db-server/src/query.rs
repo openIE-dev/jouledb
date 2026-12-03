@@ -385,6 +385,49 @@ pub trait QueryExecutor: Send + Sync {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_dynamic_pgm_index(
+        &self,
+        _name: &str,
+        _op: &str,
+        _epsilon: usize,
+        _pairs: &[(i64, f64)],
+        _keys: &[i64],
+        _table: Option<&str>,
+        _key_column: Option<&str>,
+        _value_column: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "mutate_dynamic_pgm_index unsupported on this executor",
+        ))
+    }
+
+    fn query_dynamic_pgm_index(
+        &self,
+        _name: &str,
+        _lo: i64,
+        _hi: i64,
+    ) -> Result<joule_db_query::pgm_index::DynamicPgmRangeResult, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "query_dynamic_pgm_index unsupported on this executor",
+        ))
+    }
+
+    fn delta_checkpoint_dbsp_multi_join(
+        &self,
+        _session: &str,
+        _action: &str,
+        _base_path: Option<&str>,
+        _delta_path: Option<&str>,
+        _max_delta_frames: usize,
+        _force_compact: bool,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "delta_checkpoint_dbsp_multi_join unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -693,6 +736,8 @@ pub struct SotaFrontierRuntime {
         >,
     >,
     pub pgm_indexes: std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::PgmIndex>>,
+    pub dynamic_pgm_indexes:
+        std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::DynamicPgmIndex>>,
 }
 
 impl SimpleQueryExecutor {
@@ -3698,6 +3743,524 @@ impl SimpleQueryExecutor {
         }))
     }
 
+    fn resolve_jmdl_delta_path(
+        &self,
+        session: &str,
+        custom_path: Option<&str>,
+    ) -> Result<std::path::PathBuf, QueryErrorResponse> {
+        let safe_sess: String = session
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if safe_sess.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "DBSP multi-join session name must be non-empty",
+            ));
+        }
+        if let Some(cp) = custom_path.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(std::path::PathBuf::from(cp));
+        }
+        Ok(self
+            .amorphic
+            .db_path()
+            .join("dbsp_checkpoints")
+            .join(format!("{safe_sess}.jmdl")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn mutate_dynamic_pgm_index_impl(
+        &self,
+        name: &str,
+        op: &str,
+        epsilon: usize,
+        pairs: &[(i64, f64)],
+        keys: &[i64],
+        table: Option<&str>,
+        key_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let idx_name = name.trim();
+        if idx_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "DynamicPGM-Index `name` must be non-empty",
+            ));
+        }
+        let norm_op = op.trim().to_ascii_lowercase();
+        let eps = epsilon.max(1);
+
+        let load_pairs_from_sql_or_args = || -> Result<Vec<(i64, f64)>, QueryErrorResponse> {
+            if let (Some(raw_tbl), Some(raw_kcol)) = (table, key_column)
+                && !raw_tbl.trim().is_empty()
+                && !raw_kcol.trim().is_empty()
+            {
+                let clean = |raw: &str| -> String {
+                    raw.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect()
+                };
+                let tbl = clean(raw_tbl);
+                let kcol = clean(raw_kcol);
+                let vcol_opt = value_column
+                    .map(clean)
+                    .filter(|s| !s.is_empty());
+                if tbl.is_empty() || kcol.is_empty() {
+                    return Err(QueryErrorResponse::execution_error(
+                        "DynamicPGM-Index table and column must be valid SQL identifiers",
+                    ));
+                }
+                let sql = if let Some(ref vc) = vcol_opt {
+                    format!("SELECT {kcol}, {vc} FROM {tbl}")
+                } else {
+                    format!("SELECT {kcol} FROM {tbl}")
+                };
+                let resp = self.execute_inner_mode(
+                    &QueryRequest {
+                        sql,
+                        session_id: session_id.map(String::from),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                    false,
+                )?;
+                let mut out = Vec::with_capacity(resp.rows.len());
+                for row in &resp.rows {
+                    let Some(k_cell) = row.first() else {
+                        continue;
+                    };
+                    let Some(k) = k_cell
+                        .as_i64()
+                        .or_else(|| k_cell.as_f64().map(|f| f as i64))
+                        .or_else(|| k_cell.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    else {
+                        continue;
+                    };
+                    let v = if vcol_opt.is_some() {
+                        row.get(1)
+                            .and_then(|c| {
+                                c.as_f64()
+                                    .or_else(|| c.as_i64().map(|i| i as f64))
+                                    .or_else(|| c.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                            })
+                            .unwrap_or(k as f64)
+                    } else {
+                        k as f64
+                    };
+                    out.push((k, v));
+                }
+                Ok(out)
+            } else if !pairs.is_empty() {
+                Ok(pairs.to_vec())
+            } else {
+                Ok(keys.iter().map(|&k| (k, k as f64)).collect())
+            }
+        };
+
+        match norm_op.as_str() {
+            "seed" | "build" | "create" => {
+                let init_pairs = load_pairs_from_sql_or_args()?;
+                let dyn_idx =
+                    joule_db_query::pgm_index::DynamicPgmIndex::from_initial_pairs(&init_pairs, eps);
+                let stats = dyn_idx.stats();
+                let mut wmap = self
+                    .sota_frontier
+                    .dynamic_pgm_indexes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                wmap.insert(idx_name.to_string(), dyn_idx);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": idx_name,
+                    "op": "seed",
+                    "deleted_rows": 0,
+                    "stats": stats,
+                }))
+            }
+            "insert" | "upsert" => {
+                let batch_pairs = load_pairs_from_sql_or_args()?;
+                let mut wmap = self
+                    .sota_frontier
+                    .dynamic_pgm_indexes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let idx = wmap.entry(idx_name.to_string()).or_insert_with(|| {
+                    joule_db_query::pgm_index::DynamicPgmIndex::new(eps)
+                });
+                idx.upsert_batch(&batch_pairs);
+                let stats = idx.stats();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": idx_name,
+                    "op": "upsert",
+                    "inserted_rows": batch_pairs.len(),
+                    "deleted_rows": 0,
+                    "stats": stats,
+                }))
+            }
+            "delete" => {
+                let mut wmap = self
+                    .sota_frontier
+                    .dynamic_pgm_indexes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let Some(idx) = wmap.get_mut(idx_name) else {
+                    return Err(QueryErrorResponse::execution_error(&format!(
+                        "DynamicPGM-Index '{idx_name}' not found"
+                    )));
+                };
+                let mut removed_total = 0u64;
+                for &k in keys {
+                    removed_total += idx.delete_key(k);
+                }
+                for &(k, _) in pairs {
+                    removed_total += idx.delete_key(k);
+                }
+                let stats = idx.stats();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": idx_name,
+                    "op": "delete",
+                    "deleted_rows": removed_total,
+                    "stats": stats,
+                }))
+            }
+            "compact" => {
+                let mut wmap = self
+                    .sota_frontier
+                    .dynamic_pgm_indexes
+                    .write()
+                    .unwrap_or_else(|p| p.into_inner());
+                let Some(idx) = wmap.get_mut(idx_name) else {
+                    return Err(QueryErrorResponse::execution_error(&format!(
+                        "DynamicPGM-Index '{idx_name}' not found"
+                    )));
+                };
+                idx.compact();
+                let stats = idx.stats();
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "name": idx_name,
+                    "op": "compact",
+                    "deleted_rows": 0,
+                    "stats": stats,
+                }))
+            }
+            other => Err(QueryErrorResponse::execution_error(&format!(
+                "invalid DynamicPGM `op` '{other}': expected 'seed', 'upsert', 'delete', or 'compact'"
+            ))),
+        }
+    }
+
+    pub fn query_dynamic_pgm_index_impl(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::DynamicPgmRangeResult, QueryErrorResponse> {
+        let rmap = self
+            .sota_frontier
+            .dynamic_pgm_indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rmap.get(name.trim()) else {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "DynamicPGM-Index '{}' not found",
+                name.trim()
+            )));
+        };
+        Ok(idx.query_range(lo, hi))
+    }
+
+    pub fn delta_checkpoint_dbsp_multi_join_impl(
+        &self,
+        session: &str,
+        action: &str,
+        base_path: Option<&str>,
+        delta_path: Option<&str>,
+        max_delta_frames: usize,
+        force_compact: bool,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let bpath = self.resolve_jmjd_checkpoint_path(session, base_path)?;
+        let dpath = self.resolve_jmdl_delta_path(session, delta_path)?;
+        let act = action.trim().to_ascii_lowercase();
+        match act.as_str() {
+            "append" | "save" | "checkpoint" => {
+                let receipt = {
+                    let mut wreg = self
+                        .sota_frontier
+                        .dbsp_multi_join_ivm
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let Some((sess, _)) = wreg.get_mut(session.trim()) else {
+                        return Err(QueryErrorResponse::execution_error(&format!(
+                            "DBSP multi-way join session '{}' not found",
+                            session.trim()
+                        )));
+                    };
+                    sess.save_or_append_delta_checkpoint(
+                        &bpath,
+                        &dpath,
+                        max_delta_frames.max(1),
+                        force_compact,
+                    )
+                    .map_err(|e| QueryErrorResponse::execution_error(&e))?
+                };
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "append",
+                    "session": session.trim(),
+                    "base_path": bpath.display().to_string(),
+                    "delta_path": dpath.display().to_string(),
+                    "receipt": receipt,
+                }))
+            }
+            "replay" | "restore" | "load" => {
+                let (restored, receipt) =
+                    joule_db_query::dbsp_join_ivm::DbspMultiWayJoinSession::load_jmjd_with_delta_log(
+                        &bpath, &dpath,
+                    )
+                    .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+                let mut live_cursors = Vec::with_capacity(restored.specs.len());
+                for sp in &restored.specs {
+                    live_cursors.push(self.amorphic.ensure_dbsp_multi_watch_zero_scan(&sp.table));
+                }
+                let groups = restored.snapshot_groups();
+                {
+                    let mut wreg = self
+                        .sota_frontier
+                        .dbsp_multi_join_ivm
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    wreg.insert(session.trim().to_string(), (restored, Some(live_cursors)));
+                }
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "replay",
+                    "session": session.trim(),
+                    "base_path": bpath.display().to_string(),
+                    "delta_path": dpath.display().to_string(),
+                    "receipt": receipt,
+                    "groups": groups,
+                }))
+            }
+            "status" | "info" => {
+                let rreg = self
+                    .sota_frontier
+                    .dbsp_multi_join_ivm
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                let Some((sess, _)) = rreg.get(session.trim()) else {
+                    return Err(QueryErrorResponse::execution_error(&format!(
+                        "DBSP multi-way join session '{}' not found",
+                        session.trim()
+                    )));
+                };
+                let status = sess.delta_checkpoint_status(&bpath, &dpath);
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "action": "status",
+                    "session": session.trim(),
+                    "base_path": bpath.display().to_string(),
+                    "delta_path": dpath.display().to_string(),
+                    "status": status,
+                }))
+            }
+            other => Err(QueryErrorResponse::execution_error(&format!(
+                "invalid delta_checkpoint action '{other}': expected 'append', 'replay', or 'status'"
+            ))),
+        }
+    }
+
+    /// Execute `VLDB 2020 §4` `DynamicPGM-Index` Learned Range Query TVF:
+    /// `SELECT * FROM DYNAMIC_PGM_QUERY('idx_name', lo, hi)`
+    pub fn try_execute_dynamic_pgm_query_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "dynamic_pgm_query")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DYNAMIC_PGM_QUERY expects 3 arguments: DYNAMIC_PGM_QUERY('index_name', lo, hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let name = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "DYNAMIC_PGM_QUERY `lo` must be a valid i64 integer",
+            )));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "DYNAMIC_PGM_QUERY `hi` must be a valid i64 integer",
+            )));
+        };
+        let (res, stats) = {
+            let rmap = self
+                .sota_frontier
+                .dynamic_pgm_indexes
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(idx) = rmap.get(name) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "DynamicPGM-Index '{name}' not found"
+                ))));
+            };
+            (idx.query_range(lo, hi), idx.stats())
+        };
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "index_name".to_string(),
+                "lo".to_string(),
+                "hi".to_string(),
+                "matched_rows".to_string(),
+                "sum_values".to_string(),
+                "min_matched_key".to_string(),
+                "max_matched_key".to_string(),
+                "levels_probed".to_string(),
+                "b0_entries_scanned".to_string(),
+                "occupied_levels".to_string(),
+                "model_bytes".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(name),
+                serde_json::json!(lo),
+                serde_json::json!(hi),
+                serde_json::json!(res.matched_rows as i64),
+                serde_json::json!(res.sum_values),
+                serde_json::json!(res.min_matched_key),
+                serde_json::json!(res.max_matched_key),
+                serde_json::json!(res.levels_probed as i64),
+                serde_json::json!(res.b0_entries_scanned as i64),
+                serde_json::json!(stats.occupied_levels as i64),
+                serde_json::json!(stats.model_bytes as i64),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("VLDB2020_DynamicPGM_LSM_SignedZSet_Learned_Index".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Append-Only `JMDL\x01` `DBSP` Delta-Log Checkpoint Inspector TVF:
+    /// `SELECT * FROM DBSP_DELTA_CHECKPOINT_INFO('session_name')`
+    pub fn try_execute_dbsp_delta_checkpoint_info_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) =
+            match Self::parse_tvf_call_args(trimmed, "dbsp_delta_checkpoint_info")? {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+        if raw_args.len() != 1 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DBSP_DELTA_CHECKPOINT_INFO expects 1 argument: DBSP_DELTA_CHECKPOINT_INFO('session_name')".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let bpath = match self.resolve_jmjd_checkpoint_path(sess_name, None) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let dpath = match self.resolve_jmdl_delta_path(sess_name, None) {
+            Ok(p) => p,
+            Err(e) => return Some(Err(e)),
+        };
+        let status = {
+            let rreg = self
+                .sota_frontier
+                .dbsp_multi_join_ivm
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((sess, _)) = rreg.get(sess_name) {
+                sess.delta_checkpoint_status(&bpath, &dpath)
+            } else if bpath.exists() {
+                match joule_db_query::dbsp_join_ivm::DbspMultiWayJoinSession::load_jmjd_with_delta_log(
+                    &bpath, &dpath,
+                ) {
+                    Ok((sess, _)) => sess.delta_checkpoint_status(&bpath, &dpath),
+                    Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+                }
+            } else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "DBSP session or JMJD/JMDL checkpoint '{sess_name}' not found"
+                ))));
+            }
+        };
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "session".to_string(),
+                "current_epoch".to_string(),
+                "last_checkpointed_epoch".to_string(),
+                "delta_frames_since_base".to_string(),
+                "pending_dirty_rows".to_string(),
+                "pending_dirty_groups".to_string(),
+                "base_jmjd_bytes".to_string(),
+                "delta_log_total_bytes".to_string(),
+                "last_checkpointed_sha256".to_string(),
+                "live_state_sha256".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(sess_name),
+                serde_json::json!(status.current_epoch as i64),
+                serde_json::json!(status.last_checkpointed_epoch as i64),
+                serde_json::json!(status.delta_frames_since_base as i64),
+                serde_json::json!(status.pending_dirty_rows as i64),
+                serde_json::json!(status.pending_dirty_groups as i64),
+                serde_json::json!(status.base_jmjd_bytes as i64),
+                serde_json::json!(status.delta_log_total_bytes as i64),
+                serde_json::json!(status.last_checkpointed_sha256),
+                serde_json::json!(status.live_state_sha256),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("JMDL_v1_AppendOnly_DBSP_ZSet_DeltaLog_Checkpoint".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
     /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
     /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])`
     pub fn try_execute_dbsp_join_sync_sql(
@@ -4587,6 +5150,60 @@ impl QueryExecutor for SimpleQueryExecutor {
         custom_path: Option<&str>,
     ) -> Result<serde_json::Value, QueryErrorResponse> {
         self.restore_dbsp_multi_join_impl(session, custom_path)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mutate_dynamic_pgm_index(
+        &self,
+        name: &str,
+        op: &str,
+        epsilon: usize,
+        pairs: &[(i64, f64)],
+        keys: &[i64],
+        table: Option<&str>,
+        key_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.mutate_dynamic_pgm_index_impl(
+            name,
+            op,
+            epsilon,
+            pairs,
+            keys,
+            table,
+            key_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_dynamic_pgm_index(
+        &self,
+        name: &str,
+        lo: i64,
+        hi: i64,
+    ) -> Result<joule_db_query::pgm_index::DynamicPgmRangeResult, QueryErrorResponse> {
+        self.query_dynamic_pgm_index_impl(name, lo, hi)
+    }
+
+    fn delta_checkpoint_dbsp_multi_join(
+        &self,
+        session: &str,
+        action: &str,
+        base_path: Option<&str>,
+        delta_path: Option<&str>,
+        max_delta_frames: usize,
+        force_compact: bool,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.delta_checkpoint_dbsp_multi_join_impl(
+            session,
+            action,
+            base_path,
+            delta_path,
+            max_delta_frames,
+            force_compact,
+        )
     }
 
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -6433,6 +7050,38 @@ impl SimpleQueryExecutor {
                     start,
                 ) {
                     return ckpt_res;
+                }
+            }
+
+            // Native VLDB 2020 §4 `DynamicPGM-Index` Learned Range Query TVF (`SELECT * FROM DYNAMIC_PGM_QUERY('idx', lo, hi)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dynamic_pgm_query(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(dpgm_res) = self.try_execute_dynamic_pgm_query_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return dpgm_res;
+                }
+            }
+
+            // Native Append-Only `JMDL\x01` `DBSP` Delta-Log Checkpoint Inspector TVF (`SELECT * FROM DBSP_DELTA_CHECKPOINT_INFO('session')`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dbsp_delta_checkpoint_info(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(dckpt_res) = self.try_execute_dbsp_delta_checkpoint_info_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return dckpt_res;
                 }
             }
         }

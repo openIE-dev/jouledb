@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.41.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.42.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.41.0"
+#define JOULEDB_SDK_VERSION "0.42.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -678,6 +678,80 @@ static inline int jouledb_dbsp_multi_join_checkpoint_local(
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     const char *ep = restore ? "/api/v1/dbsp/multi-join/restore" : "/api/v1/dbsp/multi-join/checkpoint";
     return jouledb_http_post_local(port, ep, body, out_buf, out_cap);
+}
+
+/* Mutates (seed/upsert/delete/compact/status) a VLDB 2020 §4 DynamicPGM-Index on 127.0.0.1:`port`. */
+static inline int jouledb_dynamic_pgm_mutate_local(
+    unsigned short port,
+    const char *name,
+    const char *op,
+    unsigned int epsilon,
+    const char *pairs_json,
+    const char *keys_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (!op) op = "upsert";
+    if (epsilon == 0) epsilon = 32;
+    if (!pairs_json) pairs_json = "[]";
+    if (!keys_json) keys_json = "[]";
+    char body[2048];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"op\":\"%s\",\"epsilon\":%u,\"pairs\":%s,\"keys\":%s}",
+        name,
+        op,
+        epsilon,
+        pairs_json,
+        keys_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/dynamic-pgm/mutate", body, out_buf, out_cap);
+}
+
+/* Queries a DynamicPGM-Index over [lo, hi] for exact matched_rows + sum_values on 127.0.0.1:`port`. */
+static inline int jouledb_dynamic_pgm_query_local(
+    unsigned short port,
+    const char *name,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    char body[512];
+    int bn = snprintf(body, sizeof(body), "{\"name\":\"%s\",\"lo\":%lld,\"hi\":%lld}", name, lo, hi);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/dynamic-pgm/query", body, out_buf, out_cap);
+}
+
+/* Appends, cold-replays, compacts, or inspects a self-framing JMDL\x01 DBSP delta-log checkpoint on 127.0.0.1:`port`. */
+static inline int jouledb_dbsp_multi_join_delta_checkpoint_local(
+    unsigned short port,
+    const char *session,
+    const char *action,
+    unsigned int max_delta_frames,
+    int force_compact,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!session) return -1;
+    if (!action) action = "append";
+    if (max_delta_frames == 0) max_delta_frames = 16;
+    char body[512];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"session\":\"%s\",\"action\":\"%s\",\"max_delta_frames\":%u,\"force_compact\":%s}",
+        session,
+        action,
+        max_delta_frames,
+        force_compact ? "true" : "false"
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/dbsp/multi-join/delta-checkpoint", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

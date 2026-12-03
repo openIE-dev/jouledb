@@ -248,12 +248,27 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".shp",
         ".fgb",
         ".vortex",
+        ".lance",
+        ".duckdb",
+        ".mlmodel",
+        ".dpx",
+        ".cin",
+        ".3mf",
+        ".ifc",
+        ".capnp",
+        ".fb",
+        ".binfb",
+        ".uf2",
+        ".hex",
+        ".srec",
+        ".rrd",
+        ".wsp",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `75` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `83` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
@@ -332,7 +347,15 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "lmdb_boltdb_kv", "extensions": [".mdb", ".bolt", ".bbolt"], "domain": "embedded_cow_btree_kv_lmdb_boltdb", "magic": "0xbeefc0de | 0xed0cdaed" },
         { "format": "tflite_edge_ml", "extensions": [".tflite"], "domain": "edge_npu_flatbuffers_model", "magic": "....TFL3" },
         { "format": "shapefile_fgb_gis", "extensions": [".shp", ".fgb"], "domain": "vector_gis_spatial_mbr_rtree", "magic": "0x0000270a (9994) | fgb\\x03fgb\\x01" },
-        { "format": "vortex_file", "extensions": [".vortex"], "domain": "cascaded_columnar_lakehouse_vortex", "magic": "VTXF...VTXF" }
+        { "format": "vortex_file", "extensions": [".vortex"], "domain": "cascaded_columnar_lakehouse_vortex", "magic": "VTXF...VTXF" },
+        { "format": "lance_columnar", "extensions": [".lance"], "domain": "multimodal_ai_columnar_lakehouse_lance", "magic": "40B EOF footer ..LANC" },
+        { "format": "duckdb_database", "extensions": [".duckdb"], "domain": "embedded_analytical_olap_duckdb", "magic": "8B csum + DUCK + u64_le version" },
+        { "format": "coreml_mlmodel", "extensions": [".mlmodel"], "domain": "apple_ane_coreml_protobuf_model", "magic": "0x08 varint specVersion + 0x12 ModelDescription" },
+        { "format": "cinema_dpx_cineon", "extensions": [".dpx", ".cin"], "domain": "smpte268m_cinema_film_hdr_frame", "magic": "SDPX | XPDS | 0x802a5fd7" },
+        { "format": "threemf_ifc_bim", "extensions": [".3mf", ".ifc"], "domain": "additive_manufacturing_3mf_ifc_bim", "magic": "PK..3D/3dmodel.model | ISO-10303-21 FILE_SCHEMA(('IFC..'))" },
+        { "format": "capnp_flatbuf_wire", "extensions": [".capnp", ".fb", ".binfb"], "domain": "zerocopy_ipc_capnproto_flatbuffers", "magic": "Cap'n Proto segment framing | FlatBuffers root+vtable" },
+        { "format": "intel_hex_srec_uf2", "extensions": [".uf2", ".hex", ".srec"], "domain": "mcu_bootloader_firmware_uf2_ihex_srec", "magic": "UF2\\n (0x0a324655..0x0ab16f30) | :LLAAAATT | S0..S9" },
+        { "format": "rrd_whisper_tsdb", "extensions": [".rrd", ".wsp"], "domain": "ringbuffer_tsdb_rrdtool_whisper", "magic": "RRD\\x00 + 8.642135e130 | Whisper ArchiveInfo[]" }
     ]);
     let mut all_formats = formats.as_array().cloned().unwrap_or_default();
     if let Some(p2) = formats_part2.as_array() {
@@ -340,7 +363,7 @@ pub fn list_supported_binary_formats() -> JsonValue {
     }
     serde_json::json!({
         "ok": true,
-        "format_count": 75,
+        "format_count": 83,
         "formats": all_formats,
     })
 }
@@ -678,6 +701,12 @@ fn extract_spans_for_world_file(
     if low.ends_with(".vortex") {
         return extract_vortex_file_sparse(world_rt, world, path, max_spans);
     }
+    if low.ends_with(".lance") {
+        return extract_lance_columnar_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".duckdb") {
+        return extract_duckdb_database_sparse(world_rt, world, path, max_spans);
+    }
     if low.ends_with(".abc") {
         return extract_alembic_draco_sparse(world_rt, world, path, max_spans);
     }
@@ -717,6 +746,16 @@ fn extract_spans_for_world_file(
         Ok(extract_obj_mesh_spans(&bytes, path, max_spans))
     } else if low.ends_with(".stl") {
         Ok(extract_stl_cad_spans(&bytes, logical_size, path))
+    } else if low.ends_with(".3mf")
+        || low.ends_with(".ifc")
+        || is_3mf_or_ifc_bim_magic(&bytes)
+    {
+        Ok(extract_threemf_ifc_bim_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
     } else if low.ends_with(".step") || low.ends_with(".stp") {
         Ok(extract_step_iso10303_spans(&bytes, path, max_spans))
     } else if low.ends_with(".gds")
@@ -974,6 +1013,54 @@ fn extract_spans_for_world_file(
         extract_lmdb_boltdb_sparse(world_rt, world, path, max_spans)
     } else if low.ends_with(".tflite") || is_tflite_magic(&bytes) {
         Ok(extract_tflite_spans(&bytes, logical_size, path, max_spans))
+    } else if low.ends_with(".mlmodel") || is_coreml_mlmodel_magic(&bytes) {
+        Ok(extract_coreml_mlmodel_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".dpx")
+        || low.ends_with(".cin")
+        || is_dpx_or_cineon_magic(&bytes)
+    {
+        Ok(extract_cinema_dpx_cineon_spans(&bytes, logical_size, path))
+    } else if low.ends_with(".uf2")
+        || low.ends_with(".hex")
+        || low.ends_with(".srec")
+        || is_uf2_ihex_srec_magic(&bytes)
+    {
+        Ok(extract_intel_hex_srec_uf2_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".rrd")
+        || low.ends_with(".wsp")
+        || is_rrd_or_whisper_magic(&bytes, logical_size)
+    {
+        Ok(extract_rrd_whisper_tsdb_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".capnp")
+        || low.ends_with(".fb")
+        || low.ends_with(".binfb")
+        || is_capnp_or_flatbuf_magic(&bytes, logical_size)
+    {
+        Ok(extract_capnp_flatbuf_wire_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if is_duckdb_magic(&bytes) {
+        extract_duckdb_database_sparse(world_rt, world, path, max_spans)
+    } else if is_lance_eof_magic_in_buf(&bytes, logical_size) {
+        extract_lance_columnar_sparse(world_rt, world, path, max_spans)
     } else if low.ends_with(".shp")
         || low.ends_with(".fgb")
         || is_shapefile_or_fgb_magic(&bytes)
@@ -12786,4 +12873,1290 @@ fn extract_vortex_file_sparse(
         });
     }
     Ok(out)
+}
+
+/// Inspect indexed zero-tag binary CAS spans for a world file (focused on lakehouse, firmware,
+/// embedded OLAP, cinema HDR, Wire IPC, Core ML, 3MF/IFC BIM, and TSDB artifacts).
+pub fn inspect_lakehouse_firmware_bim_spans(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<JsonValue, QueryErrorResponse> {
+    if !world_rt.has_world(world) {
+        return Err(QueryErrorResponse::execution_error(&format!(
+            "world '{world}' not found"
+        )));
+    }
+    let norm_path = if path.trim().starts_with('/') {
+        path.trim().to_string()
+    } else {
+        format!("/{}", path.trim())
+    };
+    let cap = max_spans.clamp(1, 512);
+    let raw_spans = extract_spans_for_world_file(world_rt, world, &norm_path, 1_000, cap)?;
+    let detected_format = raw_spans
+        .first()
+        .map(|s| s.format)
+        .unwrap_or("unrecognized");
+    let items: Vec<JsonValue> = raw_spans
+        .into_iter()
+        .map(|s| {
+            let citation_uri = format_seekable_dav_uri(
+                world,
+                &norm_path,
+                s.byte_start,
+                s.byte_end,
+                s.t_start_ms,
+                s.t_end_ms,
+            );
+            serde_json::json!({
+                "format": s.format,
+                "modality": s.modality_label,
+                "label": s.label,
+                "byte_start": s.byte_start,
+                "byte_end": s.byte_end,
+                "byte_len": s.byte_end.saturating_sub(s.byte_start),
+                "spatial_xyz": s.spatial_xyz,
+                "features": if !s.visual.is_empty() { s.visual } else { s.sensor },
+                "summary_text": s.summary_text,
+                "citation_uri": citation_uri,
+            })
+        })
+        .collect();
+    Ok(serde_json::json!({
+        "ok": true,
+        "world": world,
+        "path": norm_path,
+        "detected_format": detected_format,
+        "supported_format_catalog_count": 83,
+        "span_count": items.len(),
+        "spans": items,
+    }))
+}
+
+// ── 76. Lance Multimodal AI Columnar Lakehouse File (`.lance`) ──
+
+fn is_lance_eof_magic_in_buf(bytes: &[u8], logical_size: u64) -> bool {
+    bytes.len() >= 40
+        && (bytes.len() as u64) == logical_size
+        && &bytes[bytes.len() - 4..] == b"LANC"
+}
+
+fn extract_lance_columnar_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((_, logical_size)) = world_rt.read_effective_range(world, path, 0, 8)? else {
+        return Ok(Vec::new());
+    };
+    if logical_size < 40 || max_spans == 0 {
+        return Ok(Vec::new());
+    }
+    let Some((tail, _)) =
+        world_rt.read_effective_range(world, path, logical_size - 40, 40)?
+    else {
+        return Ok(Vec::new());
+    };
+    if tail.len() < 40 || &tail[36..40] != b"LANC" {
+        return Ok(Vec::new());
+    }
+
+    let read_u64 = |off: usize| -> u64 {
+        u64::from_le_bytes([
+            tail[off],
+            tail[off + 1],
+            tail[off + 2],
+            tail[off + 3],
+            tail[off + 4],
+            tail[off + 5],
+            tail[off + 6],
+            tail[off + 7],
+        ])
+    };
+    let read_u32 = |off: usize| -> u32 {
+        u32::from_le_bytes([tail[off], tail[off + 1], tail[off + 2], tail[off + 3]])
+    };
+    let col_meta_start = read_u64(0);
+    let col_meta_pos_start = read_u64(8);
+    let _global_buf_pos_start = read_u64(16);
+    let num_global_buffers = read_u32(24);
+    let num_columns = read_u32(28);
+    let major_ver = u16::from_le_bytes([tail[32], tail[33]]);
+    let minor_ver = u16::from_le_bytes([tail[34], tail[35]]);
+
+    let footer_anchor = if col_meta_start > 0 && col_meta_start <= logical_size - 40 {
+        col_meta_start
+    } else if col_meta_pos_start > 0 && col_meta_pos_start <= logical_size - 40 {
+        col_meta_pos_start
+    } else {
+        logical_size - 40
+    };
+
+    let mut out = Vec::new();
+    if footer_anchor > 0 {
+        out.push(RawExtractedSpan {
+            format: "lance_columnar",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "lance_data_pages",
+            label: format!("lance:v{major_ver}.{minor_ver}:column_pages"),
+            summary_text: format!(
+                "Lance v{major_ver}.{minor_ver} multimodal columnar data pages ({footer_anchor} B, cols={num_columns}, global_bufs={num_global_buffers}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: footer_anchor,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![
+                footer_anchor as f32,
+                num_columns as f32,
+                num_global_buffers as f32,
+            ],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:lance_columnar".to_string(),
+                "lakehouse:lance".to_string(),
+            ],
+        });
+    }
+    if out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "lance_columnar",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "lance_eof_footer",
+            label: format!("lance:footer:{num_columns}cols"),
+            summary_text: format!(
+                "Lance column metadata + 40B LANC EOF footer ({} B @ {footer_anchor}, cols={num_columns}) in {path}",
+                logical_size - footer_anchor
+            ),
+            byte_start: footer_anchor,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![num_columns as f32, (logical_size - footer_anchor) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:lance_columnar".to_string()],
+        });
+    }
+    Ok(out)
+}
+
+// ── 77. DuckDB Embedded Analytical OLAP Database (`.duckdb`) ──
+
+fn is_duckdb_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 20 && &bytes[8..12] == b"DUCK"
+}
+
+fn extract_duckdb_database_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((head, logical_size)) = world_rt.read_effective_range(world, path, 0, 12_288)? else {
+        return Ok(Vec::new());
+    };
+    if !is_duckdb_magic(&head) || max_spans == 0 {
+        return Ok(Vec::new());
+    }
+    let storage_ver = u64::from_le_bytes([
+        head[12], head[13], head[14], head[15], head[16], head[17], head[18], head[19],
+    ]);
+    let hdr_bytes = 12_288u64.min(logical_size);
+    let block_count_est = logical_size.saturating_sub(hdr_bytes) / 262_144;
+    let mut out = vec![RawExtractedSpan {
+        format: "duckdb_database",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "duckdb_main_header",
+        label: format!("duckdb:v{storage_ver}:dual_headers"),
+        summary_text: format!(
+            "DuckDB storage v{storage_ver} MainHeader + alternating DatabaseHeader slots ({hdr_bytes} B, est_256k_blocks={block_count_est}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: hdr_bytes,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![storage_ver as f32, block_count_est as f32, logical_size as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:duckdb_database".to_string(),
+            format!("duckdb_version:{storage_ver}"),
+        ],
+    }];
+    if logical_size > hdr_bytes && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "duckdb_database",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "duckdb_block_arena",
+            label: "duckdb:columnar_rowgroup_blocks".to_string(),
+            summary_text: format!(
+                "DuckDB 256 KiB compressed columnar row-group & catalog block arena ({} B) in {path}",
+                logical_size - hdr_bytes
+            ),
+            byte_start: hdr_bytes,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(logical_size - hdr_bytes) as f32, block_count_est as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:duckdb_database".to_string()],
+        });
+    }
+    Ok(out)
+}
+
+// ── 78. Apple Neural Engine / Core ML Protobuf Model (`.mlmodel`) ──
+
+fn read_pb_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut acc = 0u64;
+    let mut shift = 0u32;
+    for _ in 0..10 {
+        let b = *bytes.get(*pos)?;
+        *pos += 1;
+        acc |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some(acc);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn is_coreml_mlmodel_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 8 || bytes[0] != 0x08 {
+        return false;
+    }
+    let mut pos = 1usize;
+    let Some(spec_ver) = read_pb_varint(bytes, &mut pos) else {
+        return false;
+    };
+    if !(1..=15).contains(&spec_ver) {
+        return false;
+    }
+    let Some(tag2) = read_pb_varint(bytes, &mut pos) else {
+        return false;
+    };
+    // Core ML `Model.proto`: field 2 (`0x12`) is `ModelDescription description` (length-delimited)!
+    if tag2 != 0x12 {
+        return false;
+    }
+    let Some(desc_len) = read_pb_varint(bytes, &mut pos) else {
+        return false;
+    };
+    desc_len > 0 && pos.saturating_add(desc_len as usize) <= bytes.len()
+}
+
+fn extract_coreml_mlmodel_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 4 || max_spans == 0 {
+        return Vec::new();
+    }
+    let mut pos = 0usize;
+    let mut spec_ver = 0u64;
+    let mut desc_span: Option<(u64, u64)> = None;
+    let mut arch_spans: Vec<(u64, u64, u64)> = Vec::new();
+
+    while pos < bytes.len() {
+        let field_start = pos as u64;
+        let Some(tag_wire) = read_pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field_no = tag_wire >> 3;
+        let wire_type = tag_wire & 0x07;
+        match wire_type {
+            0 => {
+                let Some(v) = read_pb_varint(bytes, &mut pos) else {
+                    break;
+                };
+                if field_no == 1 {
+                    spec_ver = v;
+                }
+            }
+            1 => {
+                if pos + 8 > bytes.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some(len) = read_pb_varint(bytes, &mut pos) else {
+                    break;
+                };
+                let end = pos.saturating_add(len as usize);
+                if end > bytes.len() {
+                    if field_no >= 200 {
+                        arch_spans.push((field_no, field_start, logical_size));
+                    }
+                    break;
+                }
+                if field_no == 2 {
+                    desc_span = Some((field_start, end as u64));
+                } else if field_no >= 200 {
+                    arch_spans.push((field_no, field_start, end as u64));
+                }
+                pos = end;
+            }
+            5 => {
+                if pos + 4 > bytes.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+
+    if spec_ver == 0 || desc_span.is_none() {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    if let Some((ds, de)) = desc_span {
+        out.push(RawExtractedSpan {
+            format: "coreml_mlmodel",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "coreml_model_description",
+            label: format!("coreml:spec_v{spec_ver}:description"),
+            summary_text: format!(
+                "Core ML spec v{spec_ver} ModelDescription I/O tensor signatures & metadata ({} B) in {path}",
+                de.saturating_sub(ds)
+            ),
+            byte_start: 0,
+            byte_end: de.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![spec_ver as f32, de as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:coreml_mlmodel".to_string(),
+                format!("coreml_spec:{spec_ver}"),
+            ],
+        });
+    }
+    for (fno, s_off, e_off) in arch_spans {
+        if out.len() >= max_spans {
+            break;
+        }
+        let kind = match fno {
+            502 => "mlProgram_mil",
+            500 | 403 | 303 | 200 => "neuralNetwork",
+            201..=203 => "pipeline",
+            _ => "compute_graph",
+        };
+        out.push(RawExtractedSpan {
+            format: "coreml_mlmodel",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "coreml_compute_payload",
+            label: format!("coreml:{kind}:tag{fno}"),
+            summary_text: format!(
+                "Core ML {kind} (field #{fno}) ANE/GPU compute graph & weights ({} B) in {path}",
+                e_off.saturating_sub(s_off)
+            ),
+            byte_start: s_off.min(logical_size),
+            byte_end: e_off.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![fno as f32, e_off.saturating_sub(s_off) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:coreml_mlmodel".to_string()],
+        });
+    }
+    out
+}
+
+// ── 79. SMPTE 268M Cinema DPX & Kodak Cineon HDR Film Scans (`.dpx`, `.cin`) ──
+
+fn is_dpx_or_cineon_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 {
+        return false;
+    }
+    matches!(
+        &bytes[0..4],
+        b"SDPX"
+            | b"XPDS"
+            | [0x80, 0x2A, 0x5F, 0xD7]
+            | [0xD7, 0x5F, 0x2A, 0x80]
+    )
+}
+
+fn extract_cinema_dpx_cineon_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+) -> Vec<RawExtractedSpan> {
+    if !is_dpx_or_cineon_magic(bytes) {
+        return Vec::new();
+    }
+    let is_dpx = matches!(&bytes[0..4], b"SDPX" | b"XPDS");
+    let big_endian = matches!(&bytes[0..4], b"SDPX" | [0x80, 0x2A, 0x5F, 0xD7]);
+    let read_u32 = |off: usize| -> u32 {
+        if off + 4 > bytes.len() {
+            return 0;
+        }
+        let b = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+        if big_endian {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
+    };
+
+    let data_offset = (read_u32(4) as u64).clamp(24, logical_size);
+    let (width, height, bit_depth, kind_label) = if is_dpx {
+        let w = if bytes.len() >= 776 { read_u32(772) } else { 0 };
+        let h = if bytes.len() >= 780 { read_u32(776) } else { 0 };
+        let bd = bytes.get(803).copied().unwrap_or(10);
+        (w, h, bd, "SMPTE-268M-DPX")
+    } else {
+        let w = if bytes.len() >= 204 { read_u32(200) } else { 0 };
+        let h = if bytes.len() >= 208 { read_u32(204) } else { 0 };
+        let bd = bytes.get(213).copied().unwrap_or(10);
+        (w, h, bd, "Kodak-Cineon")
+    };
+
+    let mut out = vec![RawExtractedSpan {
+        format: "cinema_dpx_cineon",
+        modality: MorphicModality::Image,
+        modality_label: "cinema_colorimetric_header",
+        label: format!("dpx:{kind_label}:header"),
+        summary_text: format!(
+            "{kind_label} film header ({width}x{height} @ {bit_depth}-bit, data_offset={data_offset}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: data_offset,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![width as f32, height as f32, bit_depth as f32],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:cinema_dpx_cineon".to_string(),
+            format!("cinema_container:{kind_label}"),
+        ],
+    }];
+    if logical_size > data_offset {
+        out.push(RawExtractedSpan {
+            format: "cinema_dpx_cineon",
+            modality: MorphicModality::Image,
+            modality_label: "cinema_hdr_raster",
+            label: format!("dpx:{width}x{height}:{bit_depth}bit_raster"),
+            summary_text: format!(
+                "{kind_label} uncompressed {bit_depth}-bit log/HDR image elements ({} B) in {path}",
+                logical_size - data_offset
+            ),
+            byte_start: data_offset,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![
+                width as f32,
+                height as f32,
+                bit_depth as f32,
+                (logical_size - data_offset) as f32,
+            ],
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: vec!["medium:cinema_dpx_cineon".to_string()],
+        });
+    }
+    out
+}
+
+// ── 80. 3D Manufacturing Format & BuildingSMART IFC BIM (`.3mf`, `.ifc`) ──
+
+fn is_3mf_or_ifc_bim_magic(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(4096)];
+    if head.starts_with(b"PK\x03\x04") {
+        let s = String::from_utf8_lossy(head);
+        if s.contains("3D/3dmodel.model") || s.contains("3dmodel.model") {
+            return true;
+        }
+    }
+    if head.starts_with(b"ISO-10303-21;") {
+        let up = String::from_utf8_lossy(head).to_ascii_uppercase();
+        if up.contains("FILE_SCHEMA") && up.contains("'IFC") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_threemf_ifc_bim_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    // 80a. 3MF OPC ZIP package (`PK\x03\x04` local file headers containing `3D/3dmodel.model`)
+    if bytes.starts_with(b"PK\x03\x04") {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        while pos + 30 <= bytes.len() && out.len() < max_spans {
+            if &bytes[pos..pos + 4] != b"PK\x03\x04" {
+                break;
+            }
+            let comp_size = u32::from_le_bytes([
+                bytes[pos + 18],
+                bytes[pos + 19],
+                bytes[pos + 20],
+                bytes[pos + 21],
+            ]) as usize;
+            let uncomp_size = u32::from_le_bytes([
+                bytes[pos + 22],
+                bytes[pos + 23],
+                bytes[pos + 24],
+                bytes[pos + 25],
+            ]);
+            let name_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+            let hdr_end = pos.saturating_add(30).saturating_add(name_len).saturating_add(extra_len);
+            if hdr_end > bytes.len() {
+                break;
+            }
+            let entry_name =
+                String::from_utf8_lossy(&bytes[pos + 30..pos + 30 + name_len]).to_string();
+            let entry_end = hdr_end.saturating_add(comp_size).min(bytes.len());
+            out.push(RawExtractedSpan {
+                format: "threemf_ifc_bim",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "threemf_opc_part",
+                label: format!("3mf:{entry_name}"),
+                summary_text: format!(
+                    "3MF Additive Manufacturing OPC part '{entry_name}' (comp={comp_size} B, uncomp={uncomp_size} B) in {path}"
+                ),
+                byte_start: pos as u64,
+                byte_end: (entry_end as u64).min(logical_size),
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![comp_size as f32, uncomp_size as f32],
+                spatial_xyz: Some([0.0, 0.0, 0.0]),
+                matter_tags: vec![
+                    "medium:threemf_ifc_bim".to_string(),
+                    "bim_cad:3mf".to_string(),
+                ],
+            });
+            if entry_end <= pos {
+                break;
+            }
+            pos = entry_end;
+        }
+        return out;
+    }
+
+    // 80b. BuildingSMART IFC (`ISO-10303-21;` + `FILE_SCHEMA(('IFC...'))` + `DATA;`)
+    if bytes.starts_with(b"ISO-10303-21;") {
+        let text = String::from_utf8_lossy(bytes);
+        let upper = text.to_ascii_uppercase();
+        let schema_tag = if upper.contains("IFC4X3") {
+            "IFC4X3"
+        } else if upper.contains("IFC4") {
+            "IFC4"
+        } else {
+            "IFC2X3"
+        };
+        let data_off = upper.find("DATA;").unwrap_or(bytes.len().min(256));
+        let mut wall_cnt = 0usize;
+        let mut slab_cnt = 0usize;
+        let mut storey_cnt = 0usize;
+        let mut cx = 0.0f32;
+        let mut cy = 0.0f32;
+        let mut cz = 0.0f32;
+        let mut pt_cnt = 0usize;
+
+        for line in upper[data_off..].lines() {
+            if line.contains("IFCWALL") {
+                wall_cnt += 1;
+            } else if line.contains("IFCSLAB") {
+                slab_cnt += 1;
+            } else if line.contains("IFCBUILDINGSTOREY") {
+                storey_cnt += 1;
+            } else if let Some(p_idx) = line.find("IFCCARTESIANPOINT((") {
+                let rest = &line[p_idx + 19..];
+                if let Some(close) = rest.find("))") {
+                    let mut nums = rest[..close]
+                        .split(',')
+                        .filter_map(|t| t.trim().parse::<f32>().ok());
+                    if let (Some(x), Some(y)) = (nums.next(), nums.next()) {
+                        let z = nums.next().unwrap_or(0.0);
+                        if x.is_finite() && y.is_finite() && z.is_finite() {
+                            cx += x;
+                            cy += y;
+                            cz += z;
+                            pt_cnt += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let centroid = if pt_cnt > 0 {
+            [
+                cx / (pt_cnt as f32),
+                cy / (pt_cnt as f32),
+                cz / (pt_cnt as f32),
+            ]
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        let hdr_end = (data_off as u64).max(13).min(logical_size);
+        let mut out = vec![RawExtractedSpan {
+            format: "threemf_ifc_bim",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "ifc_bim_header",
+            label: format!("ifc:{schema_tag}:header"),
+            summary_text: format!(
+                "BuildingSMART {schema_tag} BIM STEP header ({hdr_end} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: hdr_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![hdr_end as f32],
+            spatial_xyz: Some(centroid),
+            matter_tags: vec![
+                "medium:threemf_ifc_bim".to_string(),
+                format!("ifc_schema:{schema_tag}"),
+            ],
+        }];
+        if logical_size > hdr_end && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "threemf_ifc_bim",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "ifc_bim_entities",
+                label: format!("ifc:{schema_tag}:spatial_hierarchy"),
+                summary_text: format!(
+                    "IFC {schema_tag} BIM entity graph (storeys={storey_cnt}, walls={wall_cnt}, slabs={slab_cnt}, pts={pt_cnt}) in {path}"
+                ),
+                byte_start: hdr_end,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![
+                    storey_cnt as f32,
+                    wall_cnt as f32,
+                    slab_cnt as f32,
+                    pt_cnt as f32,
+                ],
+                spatial_xyz: Some(centroid),
+                matter_tags: vec!["medium:threemf_ifc_bim".to_string()],
+            });
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+// ── 81. Cap'n Proto & FlatBuffers Zero-Copy Wire Buffers (`.capnp`, `.fb`, `.binfb`) ──
+
+fn parse_capnp_segment_table(bytes: &[u8], logical_size: u64) -> Option<(usize, Vec<u64>)> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    let seg_minus_one = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if seg_minus_one > 63 {
+        return None;
+    }
+    let num_segs = seg_minus_one + 1;
+    let hdr_u32s = 1 + num_segs;
+    let padded_u32s = if hdr_u32s.is_multiple_of(2) {
+        hdr_u32s
+    } else {
+        hdr_u32s + 1
+    };
+    let hdr_bytes = padded_u32s * 4;
+    if hdr_bytes + 8 > bytes.len() {
+        return None;
+    }
+    let mut seg_byte_lens = Vec::with_capacity(num_segs);
+    let mut sum_bytes = hdr_bytes as u64;
+    for i in 0..num_segs {
+        let off = 4 + i * 4;
+        let words = u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as u64;
+        if words == 0 || words > (1 << 28) {
+            return None;
+        }
+        let sb = words * 8;
+        seg_byte_lens.push(sb);
+        sum_bytes = sum_bytes.saturating_add(sb);
+    }
+    if sum_bytes != logical_size {
+        return None;
+    }
+    // Root pointer word at `bytes[hdr_bytes..hdr_bytes+8]` must be a valid Cap'n Proto struct (0) or list (1) pointer
+    let ptr_lo = u32::from_le_bytes([
+        bytes[hdr_bytes],
+        bytes[hdr_bytes + 1],
+        bytes[hdr_bytes + 2],
+        bytes[hdr_bytes + 3],
+    ]);
+    if (ptr_lo & 0x03) > 1 {
+        return None;
+    }
+    Some((hdr_bytes, seg_byte_lens))
+}
+
+fn parse_flatbuffer_header(bytes: &[u8]) -> Option<(usize, String, u16, u16)> {
+    if bytes.len() < 16 || is_tflite_magic(bytes) {
+        return None;
+    }
+    let root_off = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if root_off < 8 || root_off + 4 > bytes.len() {
+        return None;
+    }
+    let id_slice = &bytes[4..8];
+    if !id_slice
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    let vtable_rel = i32::from_le_bytes([
+        bytes[root_off],
+        bytes[root_off + 1],
+        bytes[root_off + 2],
+        bytes[root_off + 3],
+    ]);
+    let vtable_pos = (root_off as isize) - (vtable_rel as isize);
+    if vtable_pos < 4 || (vtable_pos as usize) + 4 > bytes.len() {
+        return None;
+    }
+    let vp = vtable_pos as usize;
+    let vt_len = u16::from_le_bytes([bytes[vp], bytes[vp + 1]]);
+    let obj_len = u16::from_le_bytes([bytes[vp + 2], bytes[vp + 3]]);
+    if vt_len < 4 || !vt_len.is_multiple_of(2) || obj_len < 4 || vp + (vt_len as usize) > bytes.len()
+    {
+        return None;
+    }
+    Some((
+        root_off,
+        String::from_utf8_lossy(id_slice).to_string(),
+        vt_len,
+        obj_len,
+    ))
+}
+
+fn is_capnp_or_flatbuf_magic(bytes: &[u8], logical_size: u64) -> bool {
+    parse_capnp_segment_table(bytes, logical_size).is_some()
+        || parse_flatbuffer_header(bytes).is_some()
+}
+
+fn extract_capnp_flatbuf_wire_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 {
+        return Vec::new();
+    }
+    if let Some((hdr_bytes, seg_lens)) = parse_capnp_segment_table(bytes, logical_size) {
+        let mut out = vec![RawExtractedSpan {
+            format: "capnp_flatbuf_wire",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "capnp_segment_table",
+            label: format!("capnp:segment_table:{}segs", seg_lens.len()),
+            summary_text: format!(
+                "Cap'n Proto zero-copy framing header ({} segments, {hdr_bytes} B) in {path}",
+                seg_lens.len()
+            ),
+            byte_start: 0,
+            byte_end: hdr_bytes as u64,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![seg_lens.len() as f32, hdr_bytes as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:capnp_flatbuf_wire".to_string(),
+                "wire_codec:capnproto".to_string(),
+            ],
+        }];
+        let mut cur = hdr_bytes as u64;
+        for (idx, sb) in seg_lens.into_iter().enumerate() {
+            if out.len() >= max_spans {
+                break;
+            }
+            let next = (cur + sb).min(logical_size);
+            out.push(RawExtractedSpan {
+                format: "capnp_flatbuf_wire",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "capnp_arena_segment",
+                label: format!("capnp:segment_{idx}"),
+                summary_text: format!(
+                    "Cap'n Proto 64-bit word-aligned arena segment #{idx} ({sb} B) in {path}"
+                ),
+                byte_start: cur,
+                byte_end: next,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![idx as f32, sb as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:capnp_flatbuf_wire".to_string()],
+            });
+            cur = next;
+        }
+        return out;
+    }
+
+    if let Some((root_off, ident, vt_len, obj_len)) = parse_flatbuffer_header(bytes) {
+        let split = (root_off as u64).min(logical_size);
+        let mut out = vec![RawExtractedSpan {
+            format: "capnp_flatbuf_wire",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "flatbuffers_vtable_header",
+            label: format!("flatbuf:{ident}:vtable"),
+            summary_text: format!(
+                "FlatBuffers '{ident}' root pointer + vtable descriptor (vtable={vt_len} B, inline_obj={obj_len} B, root@{root_off}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: split,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![vt_len as f32, obj_len as f32, root_off as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:capnp_flatbuf_wire".to_string(),
+                format!("flatbuf_id:{ident}"),
+            ],
+        }];
+        if logical_size > split && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "capnp_flatbuf_wire",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "flatbuffers_table_arena",
+                label: format!("flatbuf:{ident}:root_table"),
+                summary_text: format!(
+                    "FlatBuffers '{ident}' zero-copy root table & vector arena ({} B) in {path}",
+                    logical_size - split
+                ),
+                byte_start: split,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - split) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:capnp_flatbuf_wire".to_string()],
+            });
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+// ── 82. MCU Bootloader Firmware: UF2, Intel HEX, & Motorola S-Record (`.uf2`, `.hex`, `.srec`) ──
+
+fn is_uf2_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 512
+        && &bytes[0..4] == b"UF2\n"
+        && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) == 0x9E5D_5157
+        && u32::from_le_bytes([bytes[508], bytes[509], bytes[510], bytes[511]]) == 0x0AB1_6F30
+}
+
+fn is_intel_hex_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 11 || bytes[0] != b':' {
+        return false;
+    }
+    bytes[1..9].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_srec_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 10
+        && bytes[0] == b'S'
+        && matches!(bytes[1], b'0'..=b'3' | b'7'..=b'9')
+        && bytes[2..8].iter().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_uf2_ihex_srec_magic(bytes: &[u8]) -> bool {
+    is_uf2_magic(bytes) || is_intel_hex_magic(bytes) || is_srec_magic(bytes)
+}
+
+fn extract_intel_hex_srec_uf2_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    // 82a. Microsoft / RP2040 / STM32 UF2 512-byte flash blocks
+    if is_uf2_magic(bytes) {
+        let mut out = Vec::new();
+        let num_blocks_buf = bytes.len() / 512;
+        let family_id = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
+        let first_addr = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let declared_blocks = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
+        let mut total_flash_payload = 0u64;
+        for bi in 0..num_blocks_buf {
+            let off = bi * 512;
+            if &bytes[off..off + 4] != b"UF2\n" {
+                break;
+            }
+            let payload_sz = u32::from_le_bytes([
+                bytes[off + 16],
+                bytes[off + 17],
+                bytes[off + 18],
+                bytes[off + 19],
+            ]) as u64;
+            total_flash_payload += payload_sz.min(476);
+        }
+        out.push(RawExtractedSpan {
+            format: "intel_hex_srec_uf2",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "uf2_firmware_image",
+            label: format!("uf2:family_0x{family_id:08x}:addr_0x{first_addr:08x}"),
+            summary_text: format!(
+                "UF2 MCU flash image (base=0x{first_addr:08x}, family=0x{family_id:08x}, blocks={declared_blocks}, payload={total_flash_payload} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![
+                first_addr as f32,
+                declared_blocks as f32,
+                total_flash_payload as f32,
+            ],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:intel_hex_srec_uf2".to_string(),
+                "firmware:uf2".to_string(),
+            ],
+        });
+        return out;
+    }
+
+    // 82b. Intel HEX (`:LLAAAATT...CC`) or Motorola S-Record (`S0..S9`)
+    let text = String::from_utf8_lossy(bytes);
+    let is_ihex = is_intel_hex_magic(bytes);
+    let mut rec_count = 0usize;
+    let mut payload_bytes = 0u64;
+    let mut base_upper = 0u32;
+    let mut min_addr = u32::MAX;
+    let mut max_addr = 0u32;
+
+    for line in text.lines() {
+        let t = line.trim();
+        if is_ihex && t.starts_with(':') && t.len() >= 11 {
+            let Ok(ll) = u8::from_str_radix(&t[1..3], 16) else {
+                continue;
+            };
+            let Ok(aaaa) = u16::from_str_radix(&t[3..7], 16) else {
+                continue;
+            };
+            let Ok(rtype) = u8::from_str_radix(&t[7..9], 16) else {
+                continue;
+            };
+            rec_count += 1;
+            match rtype {
+                0x00 => {
+                    let full = (base_upper << 16) | u32::from(aaaa);
+                    min_addr = min_addr.min(full);
+                    max_addr = max_addr.max(full.saturating_add(u32::from(ll)));
+                    payload_bytes += u64::from(ll);
+                }
+                0x04 if t.len() >= 13 => {
+                    if let Ok(hi16) = u16::from_str_radix(&t[9..13], 16) {
+                        base_upper = u32::from(hi16);
+                    }
+                }
+                _ => {}
+            }
+        } else if !is_ihex && t.starts_with('S') && t.len() >= 10 {
+            let rtype = t.as_bytes()[1];
+            let Ok(byte_cnt) = u8::from_str_radix(&t[2..4], 16) else {
+                continue;
+            };
+            rec_count += 1;
+            let addr_bytes = match rtype {
+                b'1' => 2u8,
+                b'2' => 3u8,
+                b'3' => 4u8,
+                _ => 0u8,
+            };
+            if addr_bytes > 0 && byte_cnt > addr_bytes + 1 {
+                let data_len = byte_cnt - addr_bytes - 1;
+                payload_bytes += u64::from(data_len);
+                let hex_end = 4 + (addr_bytes as usize) * 2;
+                if hex_end <= t.len()
+                    && let Ok(addr) = u32::from_str_radix(&t[4..hex_end], 16)
+                {
+                    min_addr = min_addr.min(addr);
+                    max_addr = max_addr.max(addr.saturating_add(u32::from(data_len)));
+                }
+            }
+        }
+    }
+    if rec_count == 0 {
+        return Vec::new();
+    }
+    let kind = if is_ihex { "ihex" } else { "srec" };
+    let lo_a = if min_addr == u32::MAX { 0 } else { min_addr };
+    vec![RawExtractedSpan {
+        format: "intel_hex_srec_uf2",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "mcu_firmware_records",
+        label: format!("{kind}:0x{lo_a:08x}..0x{max_addr:08x}"),
+        summary_text: format!(
+            "MCU {kind} firmware stream (records={rec_count}, flash=[0x{lo_a:08x}..0x{max_addr:08x}], payload={payload_bytes} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: logical_size,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![rec_count as f32, payload_bytes as f32, lo_a as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:intel_hex_srec_uf2".to_string(),
+            format!("firmware:{kind}"),
+        ],
+    }]
+}
+
+// ── 83. RRDtool & Graphite Whisper Ring-Buffer TSDB (`.rrd`, `.wsp`) ──
+
+fn parse_whisper_archives(bytes: &[u8], logical_size: u64) -> Option<(u32, u32, f32, Vec<(u32, u32, u32)>)> {
+    if bytes.len() < 28 {
+        return None;
+    }
+    let agg_type = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let max_ret = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let xff = f32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let arc_cnt = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if !(1..=5).contains(&agg_type)
+        || max_ret == 0
+        || !xff.is_finite()
+        || !(0.0..=1.0).contains(&xff)
+        || !(1..=64).contains(&arc_cnt)
+    {
+        return None;
+    }
+    let hdr_bytes = 16 + arc_cnt * 12;
+    if hdr_bytes > bytes.len() {
+        return None;
+    }
+    let mut arcs = Vec::with_capacity(arc_cnt);
+    let mut expected_off = hdr_bytes as u64;
+    for i in 0..arc_cnt {
+        let p = 16 + i * 12;
+        let off = u32::from_be_bytes([bytes[p], bytes[p + 1], bytes[p + 2], bytes[p + 3]]);
+        let spp = u32::from_be_bytes([bytes[p + 4], bytes[p + 5], bytes[p + 6], bytes[p + 7]]);
+        let pts = u32::from_be_bytes([bytes[p + 8], bytes[p + 9], bytes[p + 10], bytes[p + 11]]);
+        if u64::from(off) != expected_off || spp == 0 || pts == 0 {
+            return None;
+        }
+        expected_off = expected_off.saturating_add(u64::from(pts) * 12);
+        arcs.push((off, spp, pts));
+    }
+    if expected_off != logical_size {
+        return None;
+    }
+    Some((agg_type, max_ret, xff, arcs))
+}
+
+fn is_rrd_or_whisper_magic(bytes: &[u8], logical_size: u64) -> bool {
+    (bytes.len() >= 16 && &bytes[0..4] == b"RRD\0")
+        || parse_whisper_archives(bytes, logical_size).is_some()
+}
+
+fn extract_rrd_whisper_tsdb_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    // 83a. RRDtool (`RRD\0` + ASCII version `0003`/`0004` + float_cookie `8.642135e130`)
+    if bytes.len() >= 16 && &bytes[0..4] == b"RRD\0" {
+        let ver = String::from_utf8_lossy(&bytes[4..8])
+            .trim_matches('\0')
+            .to_string();
+        let ds_cnt = if bytes.len() >= 32 {
+            u64::from_le_bytes([
+                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
+                bytes[31],
+            ])
+        } else {
+            0
+        };
+        let rra_cnt = if bytes.len() >= 40 {
+            u64::from_le_bytes([
+                bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38],
+                bytes[39],
+            ])
+        } else {
+            0
+        };
+        let pdp_step = if bytes.len() >= 48 {
+            u64::from_le_bytes([
+                bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46],
+                bytes[47],
+            ])
+        } else {
+            0
+        };
+        let hdr_end = 128u64.min(logical_size);
+        let mut out = vec![RawExtractedSpan {
+            format: "rrd_whisper_tsdb",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "rrd_static_header",
+            label: format!("rrd:v{ver}:ds{ds_cnt}_rra{rra_cnt}"),
+            summary_text: format!(
+                "RRDtool v{ver} round-robin TSDB header (ds_cnt={ds_cnt}, rra_cnt={rra_cnt}, step={pdp_step}s) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: hdr_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![ds_cnt as f32, rra_cnt as f32, pdp_step as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:rrd_whisper_tsdb".to_string(),
+                "tsdb:rrdtool".to_string(),
+            ],
+        }];
+        if logical_size > hdr_end && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "rrd_whisper_tsdb",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "rrd_ring_archives",
+                label: "rrd:cdp_rra_ring_buffers".to_string(),
+                summary_text: format!(
+                    "RRDtool consolidated data point ring-buffer archives ({} B) in {path}",
+                    logical_size - hdr_end
+                ),
+                byte_start: hdr_end,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - hdr_end) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:rrd_whisper_tsdb".to_string()],
+            });
+        }
+        return out;
+    }
+
+    // 83b. Graphite Whisper (`.wsp`) fixed-retention ring-buffer archives
+    if let Some((agg_type, max_ret, xff, arcs)) = parse_whisper_archives(bytes, logical_size) {
+        let hdr_end = (16 + arcs.len() * 12) as u64;
+        let mut out = vec![RawExtractedSpan {
+            format: "rrd_whisper_tsdb",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "whisper_metadata_header",
+            label: format!("whisper:agg{agg_type}:{}archives", arcs.len()),
+            summary_text: format!(
+                "Graphite Whisper TSDB header (agg={agg_type}, max_retention={max_ret}s, xff={xff:.2}, archives={}) in {path}",
+                arcs.len()
+            ),
+            byte_start: 0,
+            byte_end: hdr_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![agg_type as f32, max_ret as f32, arcs.len() as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:rrd_whisper_tsdb".to_string(),
+                "tsdb:whisper".to_string(),
+            ],
+        }];
+        for (idx, (off, spp, pts)) in arcs.into_iter().enumerate() {
+            if out.len() >= max_spans {
+                break;
+            }
+            let start = u64::from(off);
+            let end = (start + u64::from(pts) * 12).min(logical_size);
+            out.push(RawExtractedSpan {
+                format: "rrd_whisper_tsdb",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "whisper_retention_archive",
+                label: format!("whisper:archive_{idx}:{spp}s_x_{pts}"),
+                summary_text: format!(
+                    "Whisper retention archive #{idx} ({spp}s/pt × {pts} pts, {} B) in {path}",
+                    end - start
+                ),
+                byte_start: start,
+                byte_end: end,
+                t_start_ms: 0,
+                t_end_ms: u64::from(spp).saturating_mul(u64::from(pts)).saturating_mul(1000),
+                media_duration_ms: u64::from(max_ret).saturating_mul(1000),
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![spp as f32, pts as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:rrd_whisper_tsdb".to_string()],
+            });
+        }
+        return out;
+    }
+    Vec::new()
 }

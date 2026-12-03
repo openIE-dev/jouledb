@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.41.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.42.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.41.0";
+    public static final String VERSION = "0.42.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -340,6 +340,27 @@ public final class JouleDbClient {
     public String dbspMultiJoinRestoreRawJson(String session) throws IOException, InterruptedException {
         String body = "{\"session\":\"" + escapeJson(session) + "\"}";
         return postJson("/api/v1/dbsp/multi-join/restore", body);
+    }
+
+    public String dynamicPgmMutateRawJson(String name, String op, int epsilon, String pairsJsonArray, String keysJsonArray) throws IOException, InterruptedException {
+        String mode = (op == null || op.isEmpty()) ? "upsert" : op;
+        int eps = epsilon > 0 ? epsilon : 32;
+        String pairs = (pairsJsonArray == null || pairsJsonArray.isEmpty()) ? "[]" : pairsJsonArray;
+        String keys = (keysJsonArray == null || keysJsonArray.isEmpty()) ? "[]" : keysJsonArray;
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"op\":\"" + escapeJson(mode) + "\",\"epsilon\":" + eps + ",\"pairs\":" + pairs + ",\"keys\":" + keys + "}";
+        return postJson("/api/v1/index/dynamic-pgm/mutate", body);
+    }
+
+    public String dynamicPgmQueryRawJson(String name, long lo, long hi) throws IOException, InterruptedException {
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/dynamic-pgm/query", body);
+    }
+
+    public String dbspMultiJoinDeltaCheckpointRawJson(String session, String action, int maxDeltaFrames, boolean forceCompact) throws IOException, InterruptedException {
+        String act = (action == null || action.isEmpty()) ? "append" : action;
+        int mdf = maxDeltaFrames > 0 ? maxDeltaFrames : 16;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"action\":\"" + escapeJson(act) + "\",\"max_delta_frames\":" + mdf + ",\"force_compact\":" + forceCompact + "}";
+        return postJson("/api/v1/dbsp/multi-join/delta-checkpoint", body);
     }
 
     private static String escapeJson(String s) {

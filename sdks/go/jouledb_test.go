@@ -32,8 +32,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live ListWorldBinaryFormats failed: %v", err)
 		}
-		if fc, _ := fmts["format_count"].(float64); int(fc) != 75 {
-			t.Fatalf("expected format_count=75, got %v", fmts["format_count"])
+		if fc, _ := fmts["format_count"].(float64); int(fc) != 83 {
+			t.Fatalf("expected format_count=83, got %v", fmts["format_count"])
 		}
 		if _, err := c.PgmBuild(ctx, "go_pgm_live", 8, []int64{10, 20, 30, 40}, "", ""); err != nil {
 			t.Fatalf("live PgmBuild failed: %v", err)
@@ -45,6 +45,20 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		resMap, _ := pq["result"].(map[string]any)
 		if mr, _ := resMap["matched_rows"].(float64); int(mr) != 2 {
 			t.Fatalf("expected matched_rows=2, got %v", pq)
+		}
+		if _, err := c.DynamicPgmMutate(ctx, "go_dpgm_live", "seed", 8, [][2]float64{{10, 1.5}, {20, 2.5}, {30, 3.5}}, nil); err != nil {
+			t.Fatalf("live DynamicPgmMutate seed failed: %v", err)
+		}
+		if _, err := c.DynamicPgmMutate(ctx, "go_dpgm_live", "delete", 8, nil, []int64{20}); err != nil {
+			t.Fatalf("live DynamicPgmMutate delete failed: %v", err)
+		}
+		dpq, err := c.DynamicPgmQuery(ctx, "go_dpgm_live", 10, 35)
+		if err != nil {
+			t.Fatalf("live DynamicPgmQuery failed: %v", err)
+		}
+		dresMap, _ := dpq["result"].(map[string]any)
+		if mr, _ := dresMap["matched_rows"].(float64); int(mr) != 2 {
+			t.Fatalf("expected DynamicPGM matched_rows=2, got %v", dpq)
 		}
 		return
 	}
@@ -79,7 +93,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":75}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":83}`))
 		case "/api/v1/dbsp/cdc-watchers/stats":
 			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
 		case "/api/v1/index/range-filter/build":
@@ -87,7 +101,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/range-filter/probe":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
 		case "/api/v1/world/binary-cas/domain-summary":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":75,"domain_count":24}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":83,"domain_count":27}`))
 		case "/api/v1/index/fastlanes/encode":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"compression_ratio_vs_i64":6.4}}`))
 		case "/api/v1/index/fastlanes/scan":
@@ -102,6 +116,12 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"rows_scanned_from_sql":0}}`))
 		case "/api/v1/dbsp/multi-join/restore":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"rows_scanned_from_sql":0}}`))
+		case "/api/v1/index/dynamic-pgm/mutate":
+			_, _ = w.Write([]byte(`{"ok":true,"stats":{"live_rows":3,"occupied_levels":1}}`))
+		case "/api/v1/index/dynamic-pgm/query":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"matched_rows":2,"sum_values":40.0}}`))
+		case "/api/v1/dbsp/multi-join/delta-checkpoint":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"mode":"delta_append","rows_scanned_from_sql":0}}`))
 		case "/api/v1/sql/reg-vm/eval":
 			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
 		case "/api/v1/dbsp/join-delta/init":
@@ -138,8 +158,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.41.0" {
-		t.Fatalf("expected Version 0.41.0, got %s", Version)
+	if Version != "0.42.0" {
+		t.Fatalf("expected Version 0.42.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -304,6 +324,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	drs, err := c.DbspMultiJoinRestore(ctx, "mjs1", "")
 	if err != nil || drs["ok"] != true {
 		t.Fatalf("dbsp multi join restore error: %v", err)
+	}
+	dpm, err := c.DynamicPgmMutate(ctx, "dpgm_go", "upsert", 16, [][2]float64{{10, 15.0}, {20, 25.0}}, nil)
+	if err != nil || dpm["ok"] != true {
+		t.Fatalf("dynamic pgm mutate error: %v", err)
+	}
+	dpq, err := c.DynamicPgmQuery(ctx, "dpgm_go", 10, 25)
+	if err != nil || dpq["ok"] != true {
+		t.Fatalf("dynamic pgm query error: %v", err)
+	}
+	dld, err := c.DbspMultiJoinDeltaCheckpoint(ctx, "mjs1", "append", "", "", 16, false)
+	if err != nil || dld["ok"] != true {
+		t.Fatalf("dbsp multi join delta checkpoint error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

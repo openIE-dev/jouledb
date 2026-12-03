@@ -307,6 +307,53 @@ impl PgmIndex {
         Self::build_with_values(&pairs, epsilon)
     }
 
+    /// Build a pure rank-predictor `PgmIndex` over already-sorted strictly increasing keys.
+    /// Used by `DynamicPgmIndex` level runs, which store signed Z-set prefix arrays externally.
+    pub fn build_key_locator(sorted_unique_keys: Vec<i64>, epsilon: usize) -> Self {
+        let eps = epsilon.clamp(1, 4096);
+        let u = sorted_unique_keys.len();
+        if u == 0 {
+            return Self {
+                epsilon: eps,
+                total_rows: 0,
+                unique_keys: Vec::new(),
+                prefix_counts: vec![0],
+                prefix_sums: vec![0.0],
+                levels: Vec::new(),
+                max_observed_leaf_error: 0,
+            };
+        }
+        let (leaf_level, max_leaf_err) = build_pla_level(&sorted_unique_keys, eps);
+        let mut levels = vec![leaf_level];
+        let internal_eps = 8usize;
+        while let Some(top) = levels.last() {
+            if top.segments.len() <= 8 {
+                break;
+            }
+            let anchors: Vec<i64> = top.segments.iter().map(|s| s.key).collect();
+            let (next_lvl, _) = build_pla_level(&anchors, internal_eps);
+            if next_lvl.segments.len() >= top.segments.len() {
+                break;
+            }
+            levels.push(next_lvl);
+        }
+        Self {
+            epsilon: eps,
+            total_rows: u,
+            unique_keys: sorted_unique_keys,
+            prefix_counts: Vec::new(),
+            prefix_sums: Vec::new(),
+            levels,
+            max_observed_leaf_error: max_leaf_err,
+        }
+    }
+
+    /// Return `(predicted_pos, lower_bound_pos, levels_traversed, local_probes)` for `target`.
+    #[inline]
+    pub fn lower_bound_index(&self, target: i64) -> (usize, usize, usize, usize) {
+        self.locate_lower_bound(target)
+    }
+
     /// Model-only byte footprint (`20` bytes per `PgmSegment` + `24`-byte level header).
     pub fn model_bytes(&self) -> usize {
         let segs: usize = self.levels.iter().map(|l| l.segments.len()).sum();
@@ -702,6 +749,899 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
+// ═════════════════════════════════════════════════════════════════════════════
+// `DynamicPgmIndex` — Logarithmic LSM Learned Index (`VLDB 2020 §4`, `DPG1`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const DPGM_MAGIC: &[u8; 4] = b"DPG1";
+const DYNAMIC_PGM_B0_CAP: usize = 64;
+
+/// Signed $\mathbb{Z}$-set entry in `DynamicPgmIndex` (`net_rows` + `net_sum` for `key`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPgmEntry {
+    pub key: i64,
+    pub net_rows: i64,
+    pub net_sum: f64,
+}
+
+/// One logarithmic level run $L_i$ (capacity $64 \cdot 2^i$ distinct keys) backed by a `PgmIndex`
+/// rank locator and exact signed $\mathbb{Z}$-set prefix arrays (`prefix_net_rows`, `prefix_net_sums`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPgmLevelRun {
+    pub level_idx: usize,
+    pub pgm: PgmIndex,
+    pub net_rows: Vec<i64>,
+    pub net_sums: Vec<f64>,
+    pub prefix_net_rows: Vec<i64>,
+    pub prefix_net_sums: Vec<f64>,
+}
+
+impl DynamicPgmLevelRun {
+    fn from_sorted_entries(level_idx: usize, entries: Vec<DynamicPgmEntry>, epsilon: usize) -> Self {
+        let u = entries.len();
+        let mut unique_keys = Vec::with_capacity(u);
+        let mut net_rows = Vec::with_capacity(u);
+        let mut net_sums = Vec::with_capacity(u);
+        let mut prefix_net_rows = Vec::with_capacity(u + 1);
+        let mut prefix_net_sums = Vec::with_capacity(u + 1);
+        prefix_net_rows.push(0);
+        prefix_net_sums.push(0.0);
+
+        let mut acc_rows = 0i64;
+        let mut acc_sum = 0.0f64;
+        let mut acc_comp = 0.0f64;
+        for e in entries {
+            unique_keys.push(e.key);
+            net_rows.push(e.net_rows);
+            net_sums.push(e.net_sum);
+            acc_rows += e.net_rows;
+            let t = acc_sum + e.net_sum;
+            if acc_sum.abs() >= e.net_sum.abs() {
+                acc_comp += (acc_sum - t) + e.net_sum;
+            } else {
+                acc_comp += (e.net_sum - t) + acc_sum;
+            }
+            acc_sum = t;
+            prefix_net_rows.push(acc_rows);
+            prefix_net_sums.push(acc_sum + acc_comp);
+        }
+
+        let pgm = PgmIndex::build_key_locator(unique_keys, epsilon);
+        Self {
+            level_idx,
+            pgm,
+            net_rows,
+            net_sums,
+            prefix_net_rows,
+            prefix_net_sums,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.pgm.unique_keys.len()
+    }
+
+    fn into_entries(self) -> Vec<DynamicPgmEntry> {
+        let mut out = Vec::with_capacity(self.pgm.unique_keys.len());
+        for ((k, r), s) in self
+            .pgm
+            .unique_keys
+            .into_iter()
+            .zip(self.net_rows)
+            .zip(self.net_sums)
+        {
+            out.push(DynamicPgmEntry {
+                key: k,
+                net_rows: r,
+                net_sum: s,
+            });
+        }
+        out
+    }
+
+    #[inline]
+    fn point_lookup(&self, key: i64) -> (i64, f64, usize) {
+        let (_, idx, _, probes) = self.pgm.lower_bound_index(key);
+        if idx < self.pgm.unique_keys.len() && self.pgm.unique_keys[idx] == key {
+            (self.net_rows[idx], self.net_sums[idx], probes)
+        } else {
+            (0, 0.0, probes)
+        }
+    }
+}
+
+/// Statistics for a `DynamicPgmIndex`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPgmStats {
+    pub epsilon: usize,
+    pub live_rows: u64,
+    pub b0_entries: usize,
+    pub num_level_slots: usize,
+    pub occupied_levels: usize,
+    pub total_indexed_entries: usize,
+    pub total_pla_segments: usize,
+    pub total_inserts: u64,
+    pub total_deletes: u64,
+    pub cascade_merges: u64,
+    pub model_bytes: usize,
+    pub min_live_key: Option<i64>,
+    pub max_live_key: Option<i64>,
+}
+
+/// Result of an exact `[lo, hi]` range query over a `DynamicPgmIndex`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPgmRangeResult {
+    pub lo: i64,
+    pub hi: i64,
+    pub matched_rows: u64,
+    pub sum_values: f64,
+    pub min_matched_key: Option<i64>,
+    pub max_matched_key: Option<i64>,
+    pub levels_probed: usize,
+    pub b0_entries_scanned: usize,
+    pub total_window_probes: usize,
+    pub level_spans_matched: usize,
+}
+
+/// Ferragina & Vinciguerra (`VLDB 2020 §4`) `DynamicPGM-Index` with signed $\mathbb{Z}$-set
+/// prefix weights so live `insert`, `upsert_batch`, and `delete_key` run in $O(\log N)$ amortized
+/// time while `[lo, hi]` `COUNT` + `SUM` range queries remain $O(\log N \cdot \log_\varepsilon N)$!
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DynamicPgmIndex {
+    pub epsilon: usize,
+    pub live_rows: u64,
+    pub total_inserts: u64,
+    pub total_deletes: u64,
+    pub cascade_merges: u64,
+    b0: Vec<DynamicPgmEntry>,
+    levels: Vec<Option<DynamicPgmLevelRun>>,
+}
+
+fn merge_sorted_z_entries(
+    left: &[DynamicPgmEntry],
+    right: &[DynamicPgmEntry],
+    drop_zero_rows_unconditionally: bool,
+) -> Vec<DynamicPgmEntry> {
+    let mut out = Vec::with_capacity(left.len() + right.len());
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < left.len() && j < right.len() {
+        let a = left[i];
+        let b = right[j];
+        if a.key < b.key {
+            if !(a.net_rows == 0 && (drop_zero_rows_unconditionally || a.net_sum == 0.0)) {
+                out.push(a);
+            }
+            i += 1;
+        } else if b.key < a.key {
+            if !(b.net_rows == 0 && (drop_zero_rows_unconditionally || b.net_sum == 0.0)) {
+                out.push(b);
+            }
+            j += 1;
+        } else {
+            let r = a.net_rows + b.net_rows;
+            let s = if drop_zero_rows_unconditionally && r == 0 {
+                0.0
+            } else {
+                a.net_sum + b.net_sum
+            };
+            if !(r == 0 && s == 0.0) {
+                out.push(DynamicPgmEntry {
+                    key: a.key,
+                    net_rows: r,
+                    net_sum: s,
+                });
+            }
+            i += 1;
+            j += 1;
+        }
+    }
+    for &a in &left[i..] {
+        if !(a.net_rows == 0 && (drop_zero_rows_unconditionally || a.net_sum == 0.0)) {
+            out.push(a);
+        }
+    }
+    for &b in &right[j..] {
+        if !(b.net_rows == 0 && (drop_zero_rows_unconditionally || b.net_sum == 0.0)) {
+            out.push(b);
+        }
+    }
+    out
+}
+
+fn coalesce_pairs_to_entries(pairs: &[(i64, f64)]) -> Vec<DynamicPgmEntry> {
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let already_sorted = pairs.windows(2).all(|w| w[0].0 <= w[1].0);
+    let sorted_cow: std::borrow::Cow<'_, [(i64, f64)]> = if already_sorted {
+        std::borrow::Cow::Borrowed(pairs)
+    } else {
+        let mut v = pairs.to_vec();
+        v.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        std::borrow::Cow::Owned(v)
+    };
+    let mut out: Vec<DynamicPgmEntry> = Vec::new();
+    let mut cur_k = sorted_cow[0].0;
+    let mut cur_r = 0i64;
+    let mut cur_s = 0.0f64;
+    let mut cur_comp = 0.0f64;
+    for &(k, v) in sorted_cow.iter() {
+        if k != cur_k {
+            out.push(DynamicPgmEntry {
+                key: cur_k,
+                net_rows: cur_r,
+                net_sum: cur_s + cur_comp,
+            });
+            cur_k = k;
+            cur_r = 0;
+            cur_s = 0.0;
+            cur_comp = 0.0;
+        }
+        cur_r += 1;
+        let t = cur_s + v;
+        if cur_s.abs() >= v.abs() {
+            cur_comp += (cur_s - t) + v;
+        } else {
+            cur_comp += (v - t) + cur_s;
+        }
+        cur_s = t;
+    }
+    out.push(DynamicPgmEntry {
+        key: cur_k,
+        net_rows: cur_r,
+        net_sum: cur_s + cur_comp,
+    });
+    out
+}
+
+#[inline]
+fn level_capacity(level_idx: usize) -> usize {
+    1usize
+        .checked_shl(level_idx.min(48) as u32)
+        .map_or(usize::MAX, |mul| DYNAMIC_PGM_B0_CAP.saturating_mul(mul))
+}
+
+#[inline]
+fn target_level_for_len(len: usize) -> usize {
+    let mut lvl = 0usize;
+    while level_capacity(lvl) < len && lvl < 48 {
+        lvl += 1;
+    }
+    lvl
+}
+
+impl DynamicPgmIndex {
+    /// Construct an empty `DynamicPgmIndex` with PLA error bound `epsilon`.
+    pub fn new(epsilon: usize) -> Self {
+        Self {
+            epsilon: epsilon.clamp(1, 4096),
+            live_rows: 0,
+            total_inserts: 0,
+            total_deletes: 0,
+            cascade_merges: 0,
+            b0: Vec::with_capacity(DYNAMIC_PGM_B0_CAP + 1),
+            levels: Vec::new(),
+        }
+    }
+
+    /// Bulk-initialize a `DynamicPgmIndex` in $O(N \log N)$ (or $O(N)$ if sorted) directly into its
+    /// natural logarithmic level run without cascading item-by-item.
+    pub fn from_initial_pairs(pairs: &[(i64, f64)], epsilon: usize) -> Self {
+        let eps = epsilon.clamp(1, 4096);
+        if pairs.is_empty() {
+            return Self::new(eps);
+        }
+        let entries = coalesce_pairs_to_entries(pairs);
+        let n_rows = pairs.len() as u64;
+        if entries.len() <= DYNAMIC_PGM_B0_CAP {
+            return Self {
+                epsilon: eps,
+                live_rows: n_rows,
+                total_inserts: n_rows,
+                total_deletes: 0,
+                cascade_merges: 0,
+                b0: entries,
+                levels: Vec::new(),
+            };
+        }
+        let lvl = target_level_for_len(entries.len());
+        let mut levels = vec![None; lvl + 1];
+        levels[lvl] = Some(DynamicPgmLevelRun::from_sorted_entries(lvl, entries, eps));
+        Self {
+            epsilon: eps,
+            live_rows: n_rows,
+            total_inserts: n_rows,
+            total_deletes: 0,
+            cascade_merges: 0,
+            b0: Vec::with_capacity(DYNAMIC_PGM_B0_CAP + 1),
+            levels,
+        }
+    }
+
+    #[inline]
+    fn has_occupied_level_above(&self, lvl: usize) -> bool {
+        self.levels
+            .iter()
+            .skip(lvl + 1)
+            .any(|slot| slot.is_some())
+    }
+
+    fn apply_z_delta_to_b0(&mut self, key: i64, d_rows: i64, d_sum: f64) {
+        if d_rows == 0 && d_sum == 0.0 {
+            return;
+        }
+        match self.b0.binary_search_by_key(&key, |e| e.key) {
+            Ok(pos) => {
+                let nr = self.b0[pos].net_rows + d_rows;
+                let ns = self.b0[pos].net_sum + d_sum;
+                let no_older = !self.levels.iter().any(|s| s.is_some());
+                if nr == 0 && (ns == 0.0 || no_older) {
+                    self.b0.remove(pos);
+                } else {
+                    self.b0[pos].net_rows = nr;
+                    self.b0[pos].net_sum = ns;
+                }
+            }
+            Err(pos) => {
+                self.b0.insert(
+                    pos,
+                    DynamicPgmEntry {
+                        key,
+                        net_rows: d_rows,
+                        net_sum: d_sum,
+                    },
+                );
+            }
+        }
+        if self.b0.len() > DYNAMIC_PGM_B0_CAP {
+            let carry = std::mem::replace(
+                &mut self.b0,
+                Vec::with_capacity(DYNAMIC_PGM_B0_CAP + 1),
+            );
+            self.cascade_sorted_entries_from(0, carry);
+        }
+    }
+
+    fn cascade_sorted_entries_from(&mut self, start_lvl: usize, mut carry: Vec<DynamicPgmEntry>) {
+        if carry.is_empty() {
+            return;
+        }
+        let mut lvl = start_lvl;
+        loop {
+            while self.levels.len() <= lvl {
+                self.levels.push(None);
+            }
+            if let Some(existing_run) = self.levels[lvl].take() {
+                let existing_entries = existing_run.into_entries();
+                let drop_zero = !self.has_occupied_level_above(lvl);
+                carry = merge_sorted_z_entries(&existing_entries, &carry, drop_zero);
+                self.cascade_merges += 1;
+                if carry.is_empty() {
+                    return;
+                }
+                if carry.len() <= level_capacity(lvl) {
+                    self.levels[lvl] =
+                        Some(DynamicPgmLevelRun::from_sorted_entries(lvl, carry, self.epsilon));
+                    return;
+                }
+                lvl += 1;
+            } else if carry.len() <= level_capacity(lvl) {
+                self.levels[lvl] =
+                    Some(DynamicPgmLevelRun::from_sorted_entries(lvl, carry, self.epsilon));
+                return;
+            } else {
+                lvl += 1;
+            }
+        }
+    }
+
+    /// Insert a single `(key, value)` observation in $O(\log N)$ amortized time.
+    pub fn insert(&mut self, key: i64, value: f64) {
+        self.live_rows = self.live_rows.saturating_add(1);
+        self.total_inserts = self.total_inserts.saturating_add(1);
+        self.apply_z_delta_to_b0(key, 1, value);
+    }
+
+    /// Insert a streaming batch of `(key, value)` pairs, coalescing and injecting at the matching
+    /// logarithmic level $L_j$ (`VLDB 2020 §4` batch carry-cascade).
+    pub fn upsert_batch(&mut self, pairs: &[(i64, f64)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        if pairs.len() <= DYNAMIC_PGM_B0_CAP / 2 {
+            for &(k, v) in pairs {
+                self.insert(k, v);
+            }
+            return;
+        }
+        let n_new = pairs.len() as u64;
+        self.live_rows = self.live_rows.saturating_add(n_new);
+        self.total_inserts = self.total_inserts.saturating_add(n_new);
+
+        let mut carry = coalesce_pairs_to_entries(pairs);
+        let target_lvl = target_level_for_len(carry.len());
+        // Fold `b0` and any younger levels `0..target_lvl` into `carry` first so younger-overrides-older
+        // Z-set invariants and level capacities stay clean!
+        if !self.b0.is_empty() {
+            let b0_taken = std::mem::replace(
+                &mut self.b0,
+                Vec::with_capacity(DYNAMIC_PGM_B0_CAP + 1),
+            );
+            carry = merge_sorted_z_entries(&b0_taken, &carry, false);
+        }
+        let upper_fold = target_lvl.min(self.levels.len());
+        for lvl in 0..upper_fold {
+            if let Some(run) = self.levels[lvl].take() {
+                let run_entries = run.into_entries();
+                carry = merge_sorted_z_entries(&run_entries, &carry, false);
+                self.cascade_merges += 1;
+            }
+        }
+        let drop_lvl = target_level_for_len(carry.len());
+        self.cascade_sorted_entries_from(drop_lvl, carry);
+    }
+
+    /// Query exact `(net_rows, net_sum)` for a single `key` across $B_0$ and all occupied `PgmIndex` runs.
+    pub fn point_query(&self, key: i64) -> (i64, f64) {
+        let mut rows = 0i64;
+        let mut sum = 0.0f64;
+        if let Ok(pos) = self.b0.binary_search_by_key(&key, |e| e.key) {
+            rows += self.b0[pos].net_rows;
+            sum += self.b0[pos].net_sum;
+        }
+        for run in self.levels.iter().flatten() {
+            let (r, s, _) = run.point_lookup(key);
+            rows += r;
+            sum += s;
+        }
+        if rows <= 0 {
+            (0, 0.0)
+        } else {
+            (rows, sum)
+        }
+    }
+
+    /// Delete all live occurrences of `key` in $O(\log N \cdot \log_\varepsilon N)$ time by inserting
+    /// a signed $\mathbb{Z}$-set retraction `(-cur_rows, -cur_sum)`, returning the deleted row count.
+    pub fn delete_key(&mut self, key: i64) -> u64 {
+        let (cur_rows, cur_sum) = self.point_query(key);
+        if cur_rows <= 0 {
+            return 0;
+        }
+        let removed = cur_rows as u64;
+        self.live_rows = self.live_rows.saturating_sub(removed);
+        self.total_deletes = self.total_deletes.saturating_add(removed);
+        self.apply_z_delta_to_b0(key, -cur_rows, -cur_sum);
+        removed
+    }
+
+    /// Compact $B_0$ and all occupied levels into a single zero-tombstone `PgmIndex` level run!
+    pub fn compact(&mut self) {
+        let mut acc: Vec<DynamicPgmEntry> = std::mem::replace(
+            &mut self.b0,
+            Vec::with_capacity(DYNAMIC_PGM_B0_CAP + 1),
+        );
+        let old_levels = std::mem::take(&mut self.levels);
+        let mut merges = 0u64;
+        for slot in old_levels {
+            if let Some(run) = slot {
+                let entries = run.into_entries();
+                if acc.is_empty() {
+                    acc = entries;
+                } else {
+                    acc = merge_sorted_z_entries(&entries, &acc, false);
+                    merges += 1;
+                }
+            }
+        }
+        acc.retain(|e| e.net_rows > 0);
+        self.cascade_merges = self.cascade_merges.saturating_add(merges);
+        if acc.is_empty() {
+            self.live_rows = 0;
+            return;
+        }
+        self.live_rows = acc.iter().map(|e| e.net_rows.max(0) as u64).sum();
+        let lvl = target_level_for_len(acc.len());
+        self.levels = vec![None; lvl + 1];
+        self.levels[lvl] = Some(DynamicPgmLevelRun::from_sorted_entries(
+            lvl,
+            acc,
+            self.epsilon,
+        ));
+    }
+
+    fn find_min_live_key_in_range(&self, mut cur_lo: i64, hi: i64) -> Option<i64> {
+        loop {
+            if cur_lo > hi {
+                return None;
+            }
+            let mut best: Option<i64> = None;
+            let b0_idx = self.b0.partition_point(|e| e.key < cur_lo);
+            if let Some(e) = self.b0.get(b0_idx)
+                && e.key <= hi
+            {
+                best = Some(e.key);
+            }
+            for run in self.levels.iter().flatten() {
+                let (_, idx, _, _) = run.pgm.lower_bound_index(cur_lo);
+                if let Some(&k) = run.pgm.unique_keys.get(idx)
+                    && k <= hi
+                {
+                    best = Some(best.map_or(k, |b| b.min(k)));
+                }
+            }
+            let cand = best?;
+            if self.total_deletes == 0 || self.point_query(cand).0 > 0 {
+                return Some(cand);
+            }
+            if cand == i64::MAX {
+                return None;
+            }
+            cur_lo = cand + 1;
+        }
+    }
+
+    fn find_max_live_key_in_range(&self, lo: i64, mut cur_hi: i64) -> Option<i64> {
+        loop {
+            if cur_hi < lo {
+                return None;
+            }
+            let mut best: Option<i64> = None;
+            let b0_end = self.b0.partition_point(|e| e.key <= cur_hi);
+            if b0_end > 0 {
+                let k = self.b0[b0_end - 1].key;
+                if k >= lo {
+                    best = Some(k);
+                }
+            }
+            for run in self.levels.iter().flatten() {
+                let end_u = if cur_hi == i64::MAX {
+                    run.len()
+                } else {
+                    let (_, ub, _, _) = run.pgm.lower_bound_index(cur_hi + 1);
+                    ub
+                };
+                if end_u > 0 {
+                    let k = run.pgm.unique_keys[end_u - 1];
+                    if k >= lo {
+                        best = Some(best.map_or(k, |b| b.max(k)));
+                    }
+                }
+            }
+            let cand = best?;
+            if self.total_deletes == 0 || self.point_query(cand).0 > 0 {
+                return Some(cand);
+            }
+            if cand == i64::MIN {
+                return None;
+            }
+            cur_hi = cand - 1;
+        }
+    }
+
+    /// Execute an exact `[lo, hi]` inclusive range `COUNT + SUM` query in $O(\log N \cdot \log_\varepsilon N)$!
+    pub fn query_range(&self, lo: i64, hi: i64) -> DynamicPgmRangeResult {
+        if hi < lo || (self.b0.is_empty() && self.levels.iter().all(|s| s.is_none())) {
+            return DynamicPgmRangeResult {
+                lo,
+                hi,
+                matched_rows: 0,
+                sum_values: 0.0,
+                min_matched_key: None,
+                max_matched_key: None,
+                levels_probed: 0,
+                b0_entries_scanned: 0,
+                total_window_probes: 0,
+                level_spans_matched: 0,
+            };
+        }
+
+        let mut net_rows = 0i64;
+        let mut net_sum = 0.0f64;
+        let mut net_comp = 0.0f64;
+        let mut add_comp = |val: f64| {
+            let t = net_sum + val;
+            if net_sum.abs() >= val.abs() {
+                net_comp += (net_sum - t) + val;
+            } else {
+                net_comp += (val - t) + net_sum;
+            }
+            net_sum = t;
+        };
+
+        let b0_start = self.b0.partition_point(|e| e.key < lo);
+        let b0_end = self.b0.partition_point(|e| e.key <= hi);
+        let b0_scanned = b0_end.saturating_sub(b0_start);
+        let mut spans_matched = b0_scanned;
+        for e in &self.b0[b0_start..b0_end] {
+            net_rows += e.net_rows;
+            add_comp(e.net_sum);
+        }
+
+        let mut levels_probed = 0usize;
+        let mut total_probes = 0usize;
+        for run in self.levels.iter().flatten() {
+            levels_probed += 1;
+            let (_, start_u, _, p_lo) = run.pgm.lower_bound_index(lo);
+            let (end_u, p_hi) = if hi == i64::MAX {
+                (run.len(), 0usize)
+            } else {
+                let (_, ub, _, p) = run.pgm.lower_bound_index(hi + 1);
+                (ub, p)
+            };
+            total_probes += p_lo + p_hi;
+            if start_u < end_u {
+                spans_matched += end_u - start_u;
+                net_rows += run.prefix_net_rows[end_u] - run.prefix_net_rows[start_u];
+                add_comp(run.prefix_net_sums[end_u] - run.prefix_net_sums[start_u]);
+            }
+        }
+
+        if net_rows <= 0 {
+            return DynamicPgmRangeResult {
+                lo,
+                hi,
+                matched_rows: 0,
+                sum_values: 0.0,
+                min_matched_key: None,
+                max_matched_key: None,
+                levels_probed,
+                b0_entries_scanned: b0_scanned,
+                total_window_probes: total_probes,
+                level_spans_matched: 0,
+            };
+        }
+
+        let min_k = self.find_min_live_key_in_range(lo, hi);
+        let max_k = self.find_max_live_key_in_range(lo, hi);
+
+        DynamicPgmRangeResult {
+            lo,
+            hi,
+            matched_rows: net_rows as u64,
+            sum_values: net_sum + net_comp,
+            min_matched_key: min_k,
+            max_matched_key: max_k,
+            levels_probed,
+            b0_entries_scanned: b0_scanned,
+            total_window_probes: total_probes,
+            level_spans_matched: spans_matched,
+        }
+    }
+
+    pub fn stats(&self) -> DynamicPgmStats {
+        let mut occupied_levels = 0usize;
+        let mut total_indexed_entries = self.b0.len();
+        let mut total_pla_segments = 0usize;
+        let mut model_bytes = 32 + self.b0.len() * 24;
+        for run in self.levels.iter().flatten() {
+            occupied_levels += 1;
+            total_indexed_entries += run.len();
+            let segs: usize = run.pgm.levels.iter().map(|l| l.segments.len()).sum();
+            total_pla_segments += segs;
+            model_bytes += run.pgm.model_bytes();
+        }
+        let (min_live_key, max_live_key) = if self.live_rows == 0 {
+            (None, None)
+        } else {
+            (
+                self.find_min_live_key_in_range(i64::MIN, i64::MAX),
+                self.find_max_live_key_in_range(i64::MIN, i64::MAX),
+            )
+        };
+        DynamicPgmStats {
+            epsilon: self.epsilon,
+            live_rows: self.live_rows,
+            b0_entries: self.b0.len(),
+            num_level_slots: self.levels.len(),
+            occupied_levels,
+            total_indexed_entries,
+            total_pla_segments,
+            total_inserts: self.total_inserts,
+            total_deletes: self.total_deletes,
+            cascade_merges: self.cascade_merges,
+            model_bytes,
+            min_live_key,
+            max_live_key,
+        }
+    }
+
+    /// Serialize `DynamicPgmIndex` into a bit-exact `DPG1` + `CRC-32` binary envelope.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(self.epsilon as u64).to_le_bytes());
+        body.extend_from_slice(&self.live_rows.to_le_bytes());
+        body.extend_from_slice(&self.total_inserts.to_le_bytes());
+        body.extend_from_slice(&self.total_deletes.to_le_bytes());
+        body.extend_from_slice(&self.cascade_merges.to_le_bytes());
+
+        body.extend_from_slice(&(self.b0.len() as u64).to_le_bytes());
+        for e in &self.b0 {
+            body.extend_from_slice(&e.key.to_le_bytes());
+            body.extend_from_slice(&e.net_rows.to_le_bytes());
+            body.extend_from_slice(&e.net_sum.to_bits().to_le_bytes());
+        }
+
+        body.extend_from_slice(&(self.levels.len() as u64).to_le_bytes());
+        for slot in &self.levels {
+            match slot {
+                None => body.push(0u8),
+                Some(run) => {
+                    body.push(1u8);
+                    body.extend_from_slice(&(run.level_idx as u64).to_le_bytes());
+                    let pgm_bytes = run.pgm.to_bytes()?;
+                    body.extend_from_slice(&(pgm_bytes.len() as u64).to_le_bytes());
+                    body.extend_from_slice(&pgm_bytes);
+                    body.extend_from_slice(&(run.net_rows.len() as u64).to_le_bytes());
+                    for &r in &run.net_rows {
+                        body.extend_from_slice(&r.to_le_bytes());
+                    }
+                    for &s in &run.net_sums {
+                        body.extend_from_slice(&s.to_bits().to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        let body_len_u32 = u32::try_from(body.len())
+            .map_err(|_| "DPG1 payload exceeds 4 GiB envelope".to_string())?;
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(DPGM_MAGIC);
+        out.extend_from_slice(&body_len_u32.to_le_bytes());
+        out.extend_from_slice(&body);
+        let crc = crc32_ieee(&out);
+        out.extend_from_slice(&crc.to_le_bytes());
+        Ok(out)
+    }
+
+    /// Deserialize and verify a bit-exact `DPG1` + `CRC-32` binary envelope.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 12 || &bytes[0..4] != DPGM_MAGIC {
+            return Err("invalid DPG1 magic header".to_string());
+        }
+        let body_len = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if bytes.len() != 12 + body_len {
+            return Err("truncated or trailing DPG1 payload".to_string());
+        }
+        let expected_crc = u32::from_le_bytes([
+            bytes[8 + body_len],
+            bytes[9 + body_len],
+            bytes[10 + body_len],
+            bytes[11 + body_len],
+        ]);
+        let actual_crc = crc32_ieee(&bytes[..8 + body_len]);
+        if expected_crc != actual_crc {
+            return Err("DPG1 CRC-32 checksum mismatch".to_string());
+        }
+
+        let body = &bytes[8..8 + body_len];
+        let mut pos = 0usize;
+        let read_u8 = |buf: &[u8], p: &mut usize| -> Result<u8, String> {
+            let b = *buf
+                .get(*p)
+                .ok_or_else(|| "unexpected EOF reading u8 in DPG1".to_string())?;
+            *p += 1;
+            Ok(b)
+        };
+        let read_u64 = |buf: &[u8], p: &mut usize| -> Result<u64, String> {
+            let end = p
+                .checked_add(8)
+                .ok_or_else(|| "DPG1 cursor overflow".to_string())?;
+            let s = buf
+                .get(*p..end)
+                .ok_or_else(|| "unexpected EOF reading u64 in DPG1".to_string())?;
+            *p = end;
+            Ok(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        };
+
+        let epsilon = read_u64(body, &mut pos)? as usize;
+        let live_rows = read_u64(body, &mut pos)?;
+        let total_inserts = read_u64(body, &mut pos)?;
+        let total_deletes = read_u64(body, &mut pos)?;
+        let cascade_merges = read_u64(body, &mut pos)?;
+
+        let b0_len = read_u64(body, &mut pos)? as usize;
+        if b0_len.saturating_mul(24) > body.len().saturating_sub(pos) {
+            return Err("corrupt B0 length in DPG1".to_string());
+        }
+        let mut b0 = Vec::with_capacity(b0_len.max(DYNAMIC_PGM_B0_CAP + 1));
+        for _ in 0..b0_len {
+            let key = read_u64(body, &mut pos)? as i64;
+            let net_rows = read_u64(body, &mut pos)? as i64;
+            let net_sum = f64::from_bits(read_u64(body, &mut pos)?);
+            b0.push(DynamicPgmEntry {
+                key,
+                net_rows,
+                net_sum,
+            });
+        }
+
+        let lvl_slots = read_u64(body, &mut pos)? as usize;
+        if lvl_slots > body.len().saturating_sub(pos) {
+            return Err("corrupt level slot count in DPG1".to_string());
+        }
+        let mut levels = Vec::with_capacity(lvl_slots);
+        for _ in 0..lvl_slots {
+            let tag = read_u8(body, &mut pos)?;
+            match tag {
+                0 => levels.push(None),
+                1 => {
+                    let level_idx = read_u64(body, &mut pos)? as usize;
+                    let pgm_len = read_u64(body, &mut pos)? as usize;
+                    let pgm_end = pos
+                        .checked_add(pgm_len)
+                        .ok_or_else(|| "DPG1 PGM slice overflow".to_string())?;
+                    let pgm_slice = body
+                        .get(pos..pgm_end)
+                        .ok_or_else(|| "unexpected EOF reading embedded PGM1 in DPG1".to_string())?;
+                    pos = pgm_end;
+                    let pgm = PgmIndex::from_bytes(pgm_slice)?;
+                    let u = read_u64(body, &mut pos)? as usize;
+                    if u != pgm.unique_keys.len()
+                        || u.saturating_mul(16) > body.len().saturating_sub(pos)
+                    {
+                        return Err("corrupt run entry count in DPG1".to_string());
+                    }
+                    let mut net_rows = Vec::with_capacity(u);
+                    for _ in 0..u {
+                        net_rows.push(read_u64(body, &mut pos)? as i64);
+                    }
+                    let mut net_sums = Vec::with_capacity(u);
+                    for _ in 0..u {
+                        net_sums.push(f64::from_bits(read_u64(body, &mut pos)?));
+                    }
+                    let mut prefix_net_rows = Vec::with_capacity(u + 1);
+                    let mut prefix_net_sums = Vec::with_capacity(u + 1);
+                    prefix_net_rows.push(0);
+                    prefix_net_sums.push(0.0);
+                    let mut acc_r = 0i64;
+                    let mut acc_s = 0.0f64;
+                    let mut acc_c = 0.0f64;
+                    for (&r, &s) in net_rows.iter().zip(&net_sums) {
+                        acc_r += r;
+                        let t = acc_s + s;
+                        if acc_s.abs() >= s.abs() {
+                            acc_c += (acc_s - t) + s;
+                        } else {
+                            acc_c += (s - t) + acc_s;
+                        }
+                        acc_s = t;
+                        prefix_net_rows.push(acc_r);
+                        prefix_net_sums.push(acc_s + acc_c);
+                    }
+                    levels.push(Some(DynamicPgmLevelRun {
+                        level_idx,
+                        pgm,
+                        net_rows,
+                        net_sums,
+                        prefix_net_rows,
+                        prefix_net_sums,
+                    }));
+                }
+                _ => return Err(format!("invalid level slot tag {tag} in DPG1")),
+            }
+        }
+
+        if pos != body.len() {
+            return Err("trailing unparsed bytes in DPG1 body".to_string());
+        }
+
+        Ok(Self {
+            epsilon,
+            live_rows,
+            total_inserts,
+            total_deletes,
+            cascade_merges,
+            b0,
+            levels,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +1696,116 @@ mod tests {
         let encoded = idx.to_bytes().unwrap_or_default();
         let restored = PgmIndex::from_bytes(&encoded).ok();
         assert_eq!(restored.as_ref(), Some(&idx));
+    }
+
+    #[test]
+    fn test_dynamic_pgm_lsm_cascade_inserts_updates_deletes_and_dpg1_roundtrip() {
+        use std::collections::BTreeMap;
+
+        let mut oracle: BTreeMap<i64, (i64, f64)> = BTreeMap::new();
+        let mut init_pairs = Vec::with_capacity(20_000);
+        for i in 0..20_000i64 {
+            let k = 10_000 + i * 11;
+            let v = ((i % 113) as f64) * 0.75 + 1.0;
+            init_pairs.push((k, v));
+            let e = oracle.entry(k).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += v;
+        }
+
+        let mut dyn_idx = DynamicPgmIndex::from_initial_pairs(&init_pairs, 32);
+
+        // Stream 3,500 out-of-order point inserts (including duplicate keys & negative keys)
+        for j in 0..3_500i64 {
+            let k = if j % 3 == 0 {
+                10_000 + (j * 7) * 11 // duplicate of initial keys!
+            } else if j % 3 == 1 {
+                -50_000 + j * 19
+            } else {
+                500_000 + (3_500 - j) * 23
+            };
+            let v = ((j % 53) as f64) * 2.5;
+            dyn_idx.insert(k, v);
+            let e = oracle.entry(k).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += v;
+        }
+
+        // Batch-upsert 2,000 rows
+        let mut batch = Vec::with_capacity(2_000);
+        for b in 0..2_000i64 {
+            let k = 50_000 + b * 5;
+            let v = 12.25;
+            batch.push((k, v));
+            let e = oracle.entry(k).or_insert((0, 0.0));
+            e.0 += 1;
+            e.1 += v;
+        }
+        dyn_idx.upsert_batch(&batch);
+
+        // Delete 400 keys (some from initial L_k, some from batch, some with duplicates, then re-insert 50!)
+        for d in 0..400i64 {
+            let k = 10_000 + (d * 13) * 11;
+            let removed = dyn_idx.delete_key(k);
+            let expected_removed = oracle.remove(&k).map_or(0, |(c, _)| c as u64);
+            assert_eq!(removed, expected_removed, "delete_key mismatch on {k}");
+            if d < 50 {
+                dyn_idx.insert(k, 99.5);
+                oracle.insert(k, (1, 99.5));
+            }
+        }
+
+        let verify_ranges = |idx: &DynamicPgmIndex| {
+            for &(lo, hi) in &[
+                (-100_000i64, 1_000_000i64),
+                (10_000, 10_000 + 50 * 11),
+                (49_995, 60_005),
+                (-50_000, -1),
+                (900_000, 999_999),
+            ] {
+                let got = idx.query_range(lo, hi);
+                let mut ref_rows = 0u64;
+                let mut ref_sum = 0.0f64;
+                let mut ref_min: Option<i64> = None;
+                let mut ref_max: Option<i64> = None;
+                for (&k, &(c, s)) in oracle.range(lo..=hi) {
+                    if c > 0 {
+                        ref_rows += c as u64;
+                        ref_sum += s;
+                        ref_min = Some(ref_min.map_or(k, |m| m.min(k)));
+                        ref_max = Some(ref_max.map_or(k, |m| m.max(k)));
+                    }
+                }
+                assert_eq!(got.matched_rows, ref_rows, "rows mismatch on [{lo}, {hi}]");
+                assert!(
+                    (got.sum_values - ref_sum).abs() <= 1e-5,
+                    "sum mismatch on [{lo}, {hi}]: got {} vs {}",
+                    got.sum_values,
+                    ref_sum
+                );
+                assert_eq!(got.min_matched_key, ref_min, "min_key mismatch on [{lo}, {hi}]");
+                assert_eq!(got.max_matched_key, ref_max, "max_key mismatch on [{lo}, {hi}]");
+            }
+        };
+
+        // Exact BEFORE compaction (multi-level + B0 + tombstones + re-inserts!)
+        verify_ranges(&dyn_idx);
+
+        // Bit-exact DPG1 round-trip + tamper rejection
+        let mut wire = dyn_idx.to_bytes().expect("DPG1 encode");
+        let restored = DynamicPgmIndex::from_bytes(&wire).expect("DPG1 decode");
+        assert_eq!(restored, dyn_idx);
+        verify_ranges(&restored);
+
+        let mid = wire.len() / 2;
+        wire[mid] ^= 0xA5;
+        assert!(DynamicPgmIndex::from_bytes(&wire).is_err());
+
+        // Exact AFTER full compaction (`occupied_levels == 1`, `b0_entries == 0`)
+        dyn_idx.compact();
+        let st = dyn_idx.stats();
+        assert_eq!(st.b0_entries, 0);
+        assert_eq!(st.occupied_levels, 1);
+        verify_ranges(&dyn_idx);
     }
 }

@@ -7788,6 +7788,51 @@ pub fn execute_segmented(
     let count_star_only = nagg == 1 && agg_defs[0].1 == AggKind::CountStar;
     const SHARDS: usize = 128;
 
+    // Pre-analyze `Q01`-class raw `u8` text-dictionary `GROUP BY` + optional raw text `WHERE` (`l_shipdate`)
+    // so `59.2M`-row high-selectivity grouped scans never allocate `1 MB`/seg `sel: Vec<u32>` or
+    // `2 × 1 MB`/seg `Col::Text` `Vec<u32>` + `Arc<str>` arrays!
+    let raw_u8_dict_plan_owned: Option<(String, Option<String>, Vec<String>)> = if !count_star_only
+        && non_raw_where_cols.is_empty()
+        && raw_text_cmp_only_cols.len() <= 1
+        && where_needed_later_vec.is_empty()
+    {
+        let text_phys_col = |e: &Expression| -> Option<String> {
+            let cn = column(e)?;
+            matches!(proto_tc.cols.get(cn), Some(Col::Text(..))).then(|| cn.to_string())
+        };
+        let gk_pair = match key_exprs.as_slice() {
+            [e0] => text_phys_col(e0).map(|c0| (c0, None)),
+            [e0, e1] => text_phys_col(e0)
+                .zip(text_phys_col(e1))
+                .map(|(c0, c1)| (c0, Some(c1))),
+            _ => None,
+        };
+        if let Some((gk0, gk1_opt)) = gk_pair {
+            let mut agg_cset = HashSet::new();
+            for &(ae, _, _, _, _) in &agg_defs {
+                collect_expr_cols(ae, &dt.col_index, &mut agg_cset);
+            }
+            if !agg_cset.contains(gk0.as_str())
+                && gk1_opt
+                    .as_deref()
+                    .is_none_or(|gk1| !agg_cset.contains(gk1))
+            {
+                let mut agg_cols: Vec<String> = agg_cset.into_iter().collect();
+                agg_cols.sort_unstable();
+                Some((gk0, gk1_opt, agg_cols))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let raw_u8_dict_plan: Option<(&str, Option<&str>, Vec<&str>)> = raw_u8_dict_plan_owned
+        .as_ref()
+        .map(|(g0, g1, ac)| (g0.as_str(), g1.as_deref(), ac.iter().map(String::as_str).collect()));
+
     // Helper that scans one segment and emits `(hash, GKey, first_ord, count_or_accs)`
     // Either using segment-local `HKey` pre-aggregation or direct row scatter (`bypass_local`).
     let scan_one_seg = |(si, verdict): (usize, SegVerdict),
@@ -7795,6 +7840,669 @@ pub fn execute_segmented(
                         hash_mask: u64,
                         hash_target: u64|
      -> Option<(usize, Vec<(u64, GKey, u64, u64, Vec<Acc>)>)> {
+        if !bypass_local
+            && hash_mask == 0
+            && let Some((gk0, gk1_opt, ref agg_only_cols)) = raw_u8_dict_plan
+            && let Some(fast_out) = (|| -> Option<(usize, Vec<(u64, GKey, u64, u64, Vec<Acc>)>)> {
+                let seg_len = dt.segments[si].len as usize;
+                if seg_len == 0 {
+                    return Some((0, Vec::new()));
+                }
+                let ts0 = dt.read_raw_text_slice(si, gk0).ok()??;
+                if ts0.code_width != 1 {
+                    return None;
+                }
+                let ts1_opt = if let Some(gk1) = gk1_opt {
+                    let t1 = dt.read_raw_text_slice(si, gk1).ok()??;
+                    if t1.code_width != 1 {
+                        return None;
+                    }
+                    Some(t1)
+                } else {
+                    None
+                };
+                let s0 = ts0.dict_len + 1;
+                let s1 = ts1_opt.as_ref().map_or(1, |t| t.dict_len + 1);
+                let nslots = s0.saturating_mul(s1);
+                if !(1..=16).contains(&nslots) {
+                    return None;
+                }
+
+                // Evaluate optional `raw_text_cmp_only_cols` (`l_shipdate <= ...`) into a 32 KB L1 bitmask!
+                let mask_words_opt: Option<Vec<u64>> =
+                    if verdict == SegVerdict::AllMatch || raw_preds.is_empty() {
+                        None
+                    } else if let Some(&wcol) = raw_text_cmp_only_cols.iter().next() {
+                        let wts = dt.read_raw_text_slice(si, wcol).ok()??;
+                        if wts.dict_len == 0 {
+                            return Some((0, Vec::new()));
+                        }
+                        let mut ok_u8 = vec![1u8; wts.dict_len];
+                        for p in &raw_preds {
+                            if let Pred::Cmp {
+                                col,
+                                op,
+                                lit: Lit::S(lit_s),
+                            } = p
+                                && *col == wcol
+                            {
+                                let lb = lit_s.as_bytes();
+                                for (di, slot) in ok_u8.iter_mut().enumerate() {
+                                    if *slot != 0 {
+                                        let db = wts.dict_bytes(di);
+                                        let pass = match op {
+                                            Operator::Eq => db == lb,
+                                            Operator::Ne => db != lb,
+                                            Operator::Lt => db < lb,
+                                            Operator::Le => db <= lb,
+                                            Operator::Gt => db > lb,
+                                            Operator::Ge => db >= lb,
+                                            _ => false,
+                                        };
+                                        if !pass {
+                                            *slot = 0;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !ok_u8.iter().any(|&v| v != 0) {
+                            return Some((0, Vec::new()));
+                        }
+                        let no_nulls = dt
+                            .col_index
+                            .get(wcol)
+                            .is_some_and(|&ci| dt.segments[si].cols[ci].null_count == 0);
+                        if no_nulls && ok_u8.iter().all(|&v| v != 0) {
+                            None
+                        } else {
+                            let nwords = seg_len.div_ceil(64);
+                            let mut words = vec![0u64; nwords];
+                            let mut popcnt = 0usize;
+                            let wcodes = &wts.raw[wts.codes_off..];
+                            let ok_len = ok_u8.len();
+                            match wts.code_width {
+                                1 => {
+                                    for (wi, chunk) in
+                                        wcodes[..seg_len].chunks(64).enumerate()
+                                    {
+                                        let mut w = 0u64;
+                                        for (bit, &b) in chunk.iter().enumerate() {
+                                            if b != 0xFF && (b as usize) < ok_len {
+                                                w |= u64::from(ok_u8[b as usize]) << bit;
+                                            }
+                                        }
+                                        popcnt += w.count_ones() as usize;
+                                        words[wi] = w;
+                                    }
+                                }
+                                2 => {
+                                    for (wi, chunk) in
+                                        wcodes[..seg_len * 2].chunks(128).enumerate()
+                                    {
+                                        let mut w = 0u64;
+                                        for (bit, ch) in chunk.chunks_exact(2).enumerate() {
+                                            let u = u16::from_le_bytes([ch[0], ch[1]]);
+                                            if u != 0xFFFF && (u as usize) < ok_len {
+                                                w |= u64::from(ok_u8[u as usize]) << bit;
+                                            }
+                                        }
+                                        popcnt += w.count_ones() as usize;
+                                        words[wi] = w;
+                                    }
+                                }
+                                4 => {
+                                    for (wi, chunk) in
+                                        wcodes[..seg_len * 4].chunks(256).enumerate()
+                                    {
+                                        let mut w = 0u64;
+                                        for (bit, ch) in chunk.chunks_exact(4).enumerate() {
+                                            let u = u32::from_le_bytes([
+                                                ch[0], ch[1], ch[2], ch[3],
+                                            ]);
+                                            if u != NULL_CODE && (u as usize) < ok_len {
+                                                w |= u64::from(ok_u8[u as usize]) << bit;
+                                            }
+                                        }
+                                        popcnt += w.count_ones() as usize;
+                                        words[wi] = w;
+                                    }
+                                }
+                                _ => return None,
+                            }
+                            if popcnt == 0 {
+                                return Some((0, Vec::new()));
+                            }
+                            if popcnt * 2 < seg_len {
+                                // Low selectivity (< 50%): let sparse `sel` skip non-matching `.jcol` blocks!
+                                return None;
+                            }
+                            Some(words)
+                        }
+                    } else {
+                        return None;
+                    };
+
+                let seg_tc = dt.load_segment_columns(si, agg_only_cols).ok()?;
+                let seg_aggs: Vec<(AggKind, Option<VCol>)> = agg_defs
+                    .iter()
+                    .map(|(ae, _, _, _, _)| {
+                        let (k, vc, _, _) = parse_agg_expr(&seg_tc, ae)?;
+                        Some((k, vc))
+                    })
+                    .collect::<Option<_>>()?;
+                if !seg_aggs.iter().all(|(k, vc)| match k {
+                    AggKind::CountStar => true,
+                    AggKind::Sum | AggKind::Avg => vc.as_ref().is_some_and(VCol::is_numeric),
+                    _ => false,
+                }) {
+                    return None;
+                }
+
+                enum RawTileSpec<'v> {
+                    CountStar,
+                    IntCol(&'v Ints),
+                    FloatCol(&'v [f64]),
+                    MulOneMinus(&'v [f64], &'v [f64]),
+                    CseMulOnePlus(usize, &'v [f64]),
+                    Prog(FlatVColF64Prog<'v>),
+                    Dup(usize),
+                }
+                let mut rspecs: Vec<RawTileSpec> = Vec::with_capacity(nagg);
+                let mut arg_exprs: Vec<Option<&Expression>> = Vec::with_capacity(nagg);
+                for (oi, &(kind, ref vc_opt)) in seg_aggs.iter().enumerate() {
+                    let arg_e = match agg_defs[oi].0 {
+                        Expression::Function { args, .. } => args.first(),
+                        _ => None,
+                    };
+                    if matches!(kind, AggKind::Sum | AggKind::Avg)
+                        && let Some(ae) = arg_e
+                        && let Some(prev_oi) = (0..oi).find(|&pj| {
+                            matches!(seg_aggs[pj].0, AggKind::Sum | AggKind::Avg)
+                                && arg_exprs[pj] == Some(ae)
+                        })
+                    {
+                        rspecs.push(RawTileSpec::Dup(prev_oi));
+                        arg_exprs.push(Some(ae));
+                        continue;
+                    }
+                    arg_exprs.push(arg_e);
+                    match (kind, vc_opt.as_ref()) {
+                        (AggKind::CountStar, _) => rspecs.push(RawTileSpec::CountStar),
+                        (
+                            AggKind::Sum | AggKind::Avg,
+                            Some(VCol::Phys(Col::Int(ints, nulls))),
+                        ) if nulls.is_empty() => rspecs.push(RawTileSpec::IntCol(ints)),
+                        (
+                            AggKind::Sum | AggKind::Avg,
+                            Some(VCol::Phys(Col::Float(fvals, nulls))),
+                        ) if nulls.is_empty() => {
+                            rspecs.push(RawTileSpec::FloatCol(fvals.as_slice()))
+                        }
+                        (AggKind::Sum | AggKind::Avg, Some(vc)) if !vc.is_int_like() => {
+                            let prog = FlatVColF64Prog::compile(vc)?;
+                            if prog.len == 1 {
+                                match prog.ops[0] {
+                                    FlatVColOp::F64Col(c) => {
+                                        rspecs.push(RawTileSpec::FloatCol(prog.fcols[c as usize]));
+                                    }
+                                    FlatVColOp::MulOneMinus(ca, cb) => {
+                                        rspecs.push(RawTileSpec::MulOneMinus(
+                                            prog.fcols[ca as usize],
+                                            prog.fcols[cb as usize],
+                                        ));
+                                    }
+                                    _ => rspecs.push(RawTileSpec::Prog(prog)),
+                                }
+                            } else if prog.len == 2
+                                && let (
+                                    FlatVColOp::MulOneMinus(ca, cb),
+                                    FlatVColOp::MulOnePlusTop(cc),
+                                ) = (prog.ops[0], prog.ops[1])
+                            {
+                                let ptr_a = prog.fcols[ca as usize].as_ptr();
+                                let ptr_b = prog.fcols[cb as usize].as_ptr();
+                                if let Some(prod_oi) = (0..oi).find(|&pi| {
+                                    matches!(
+                                        rspecs[pi],
+                                        RawTileSpec::MulOneMinus(sa, sb)
+                                            if sa.as_ptr() == ptr_a && sb.as_ptr() == ptr_b
+                                    )
+                                }) {
+                                    rspecs.push(RawTileSpec::CseMulOnePlus(
+                                        prod_oi,
+                                        prog.fcols[cc as usize],
+                                    ));
+                                } else {
+                                    rspecs.push(RawTileSpec::Prog(prog));
+                                }
+                            } else {
+                                rspecs.push(RawTileSpec::Prog(prog));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+
+                let mut is_cse_prod = vec![false; nagg];
+                for sp in &rspecs {
+                    if let RawTileSpec::CseMulOnePlus(prod_oi, _) = *sp {
+                        is_cse_prod[prod_oi] = true;
+                    }
+                }
+
+                let raw0 = &ts0.raw[ts0.codes_off..ts0.codes_off + seg_len];
+                let raw1_opt = ts1_opt
+                    .as_ref()
+                    .map(|t1| &t1.raw[t1.codes_off..t1.codes_off + seg_len]);
+                let d0_len = ts0.dict_len;
+                let d1_len = ts1_opt.as_ref().map_or(0, |t1| t1.dict_len);
+
+                let mut slot_first = [u32::MAX; 16];
+                let mut slot_cnt = [0u64; 16];
+                let mut spec_fsums = vec![0.0f64; nagg * 16];
+                let mut spec_fcomps = vec![0.0f64; nagg * 16];
+                let mut spec_isums = vec![0i128; nagg * 16];
+                let mut regs = [[0.0f64; 512]; 10];
+                let mut dp_cache = [0.0f64; 512];
+                let mut tile_grp = [0u8; 512];
+                let mut tile_rel = [0u16; 512];
+                let mut tile_abs = [0u32; 512];
+
+                let mut off = 0usize;
+                while off < seg_len {
+                    let blk = (seg_len - off).min(512);
+                    let w_start = off >> 6;
+                    let w_cnt = blk.div_ceil(64);
+                    let tile_dense = match &mask_words_opt {
+                        None => true,
+                        Some(mw) => {
+                            let wslice = &mw[w_start..w_start + w_cnt];
+                            if blk == 512 {
+                                wslice.iter().all(|&w| w == u64::MAX)
+                            } else {
+                                let rem = blk & 63;
+                                let last_full = if rem == 0 {
+                                    u64::MAX
+                                } else {
+                                    (1u64 << rem) - 1
+                                };
+                                wslice[..w_cnt - 1].iter().all(|&w| w == u64::MAX)
+                                    && wslice[w_cnt - 1] == last_full
+                            }
+                        }
+                    };
+
+                    if tile_dense {
+                        let mut tile_cnt = [0u32; 16];
+                        let s_r0 = &raw0[off..off + blk];
+                        if let Some(r1) = raw1_opt {
+                            let s_r1 = &r1[off..off + blk];
+                            for k in 0..blk {
+                                let b0 = s_r0[k];
+                                let i0 = if b0 == 0xFF || (b0 as usize) >= d0_len {
+                                    s0 - 1
+                                } else {
+                                    b0 as usize
+                                };
+                                let b1 = s_r1[k];
+                                let i1 = if b1 == 0xFF || (b1 as usize) >= d1_len {
+                                    s1 - 1
+                                } else {
+                                    b1 as usize
+                                };
+                                let slot = i0 * s1 + i1;
+                                if slot_first[slot] == u32::MAX {
+                                    slot_first[slot] = (off + k) as u32;
+                                }
+                                tile_cnt[slot] += 1;
+                                tile_grp[k] = slot as u8;
+                            }
+                        } else {
+                            for k in 0..blk {
+                                let b0 = s_r0[k];
+                                let slot = if b0 == 0xFF || (b0 as usize) >= d0_len {
+                                    s0 - 1
+                                } else {
+                                    b0 as usize
+                                };
+                                if slot_first[slot] == u32::MAX {
+                                    slot_first[slot] = (off + k) as u32;
+                                }
+                                tile_cnt[slot] += 1;
+                                tile_grp[k] = slot as u8;
+                            }
+                        }
+                        for s in 0..nslots {
+                            slot_cnt[s] += u64::from(tile_cnt[s]);
+                        }
+                        let gslice = &tile_grp[..blk];
+                        for (oi, sp) in rspecs.iter().enumerate() {
+                            let base = oi * 16;
+                            match sp {
+                                RawTileSpec::CountStar | RawTileSpec::Dup(_) => {}
+                                RawTileSpec::IntCol(ints) => {
+                                    let mut tsums = [0i64; 16];
+                                    for (k, &g) in gslice.iter().enumerate() {
+                                        tsums[g as usize] += ints.at(off + k);
+                                    }
+                                    for s in 0..nslots {
+                                        spec_isums[base + s] += i128::from(tsums[s]);
+                                    }
+                                }
+                                RawTileSpec::FloatCol(fcol) => {
+                                    let mut tsums = [0.0f64; 16];
+                                    for (&g, &v) in gslice.iter().zip(fcol[off..off + blk].iter()) {
+                                        tsums[g as usize] += v;
+                                    }
+                                    for s in 0..nslots {
+                                        let ts = tsums[s];
+                                        if ts != 0.0 {
+                                            neumaier(
+                                                &mut spec_fsums[base + s],
+                                                &mut spec_fcomps[base + s],
+                                                ts,
+                                            );
+                                        }
+                                    }
+                                }
+                                RawTileSpec::MulOneMinus(sa, sb) => {
+                                    let mut tsums = [0.0f64; 16];
+                                    let wa = &sa[off..off + blk];
+                                    let wb = &sb[off..off + blk];
+                                    if is_cse_prod[oi] {
+                                        for (((&g, &a), &b), dpc) in gslice
+                                            .iter()
+                                            .zip(wa.iter())
+                                            .zip(wb.iter())
+                                            .zip(dp_cache[..blk].iter_mut())
+                                        {
+                                            let dp = a * (1.0 - b);
+                                            *dpc = dp;
+                                            tsums[g as usize] += dp;
+                                        }
+                                    } else {
+                                        for ((&g, &a), &b) in
+                                            gslice.iter().zip(wa.iter()).zip(wb.iter())
+                                        {
+                                            tsums[g as usize] += a * (1.0 - b);
+                                        }
+                                    }
+                                    for s in 0..nslots {
+                                        let ts = tsums[s];
+                                        if ts != 0.0 {
+                                            neumaier(
+                                                &mut spec_fsums[base + s],
+                                                &mut spec_fcomps[base + s],
+                                                ts,
+                                            );
+                                        }
+                                    }
+                                }
+                                RawTileSpec::CseMulOnePlus(_, tax_col) => {
+                                    let mut tsums = [0.0f64; 16];
+                                    let wt = &tax_col[off..off + blk];
+                                    for ((&g, &dp), &tx) in gslice
+                                        .iter()
+                                        .zip(dp_cache[..blk].iter())
+                                        .zip(wt.iter())
+                                    {
+                                        tsums[g as usize] += dp * (1.0 + tx);
+                                    }
+                                    for s in 0..nslots {
+                                        let ts = tsums[s];
+                                        if ts != 0.0 {
+                                            neumaier(
+                                                &mut spec_fsums[base + s],
+                                                &mut spec_fcomps[base + s],
+                                                ts,
+                                            );
+                                        }
+                                    }
+                                }
+                                RawTileSpec::Prog(prog) => {
+                                    prog.eval_block_dense(off, blk, &mut regs);
+                                    let mut tsums = [0.0f64; 16];
+                                    for (&g, &v) in gslice.iter().zip(regs[0][..blk].iter()) {
+                                        tsums[g as usize] += v;
+                                    }
+                                    for s in 0..nslots {
+                                        let ts = tsums[s];
+                                        if ts != 0.0 {
+                                            neumaier(
+                                                &mut spec_fsums[base + s],
+                                                &mut spec_fcomps[base + s],
+                                                ts,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(ref mw) = mask_words_opt {
+                        let mut m_len = 0usize;
+                        let mut tile_cnt = [0u32; 16];
+                        let s_r0 = &raw0[off..off + blk];
+                        for (wi, &word_raw) in mw[w_start..w_start + w_cnt].iter().enumerate() {
+                            let mut w = word_raw;
+                            let base_k = wi << 6;
+                            while w != 0 {
+                                let bit = w.trailing_zeros() as usize;
+                                w &= w - 1;
+                                let k = base_k + bit;
+                                if k >= blk {
+                                    break;
+                                }
+                                let b0 = s_r0[k];
+                                let i0 = if b0 == 0xFF || (b0 as usize) >= d0_len {
+                                    s0 - 1
+                                } else {
+                                    b0 as usize
+                                };
+                                let slot = if let Some(r1) = raw1_opt {
+                                    let b1 = r1[off + k];
+                                    let i1 = if b1 == 0xFF || (b1 as usize) >= d1_len {
+                                        s1 - 1
+                                    } else {
+                                        b1 as usize
+                                    };
+                                    i0 * s1 + i1
+                                } else {
+                                    i0
+                                };
+                                let abs_r = (off + k) as u32;
+                                if slot_first[slot] == u32::MAX {
+                                    slot_first[slot] = abs_r;
+                                }
+                                tile_cnt[slot] += 1;
+                                tile_grp[m_len] = slot as u8;
+                                tile_rel[m_len] = k as u16;
+                                m_len += 1;
+                            }
+                        }
+                        if m_len > 0 {
+                            for s in 0..nslots {
+                                slot_cnt[s] += u64::from(tile_cnt[s]);
+                            }
+                            let gslice = &tile_grp[..m_len];
+                            let rel_slice = &tile_rel[..m_len];
+                            for (oi, sp) in rspecs.iter().enumerate() {
+                                let base = oi * 16;
+                                match sp {
+                                    RawTileSpec::CountStar | RawTileSpec::Dup(_) => {}
+                                    RawTileSpec::IntCol(ints) => {
+                                        let mut tsums = [0i64; 16];
+                                        for (&rk, &g) in rel_slice.iter().zip(gslice.iter()) {
+                                            tsums[g as usize] += ints.at(off + (rk as usize));
+                                        }
+                                        for s in 0..nslots {
+                                            spec_isums[base + s] += i128::from(tsums[s]);
+                                        }
+                                    }
+                                    RawTileSpec::FloatCol(fcol) => {
+                                        let mut tsums = [0.0f64; 16];
+                                        let win = &fcol[off..off + blk];
+                                        for (&rk, &g) in rel_slice.iter().zip(gslice.iter()) {
+                                            tsums[g as usize] += win[rk as usize];
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tsums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    RawTileSpec::MulOneMinus(sa, sb) => {
+                                        let mut tsums = [0.0f64; 16];
+                                        let wa = &sa[off..off + blk];
+                                        let wb = &sb[off..off + blk];
+                                        if is_cse_prod[oi] {
+                                            for ((&rk, &g), dpc) in rel_slice
+                                                .iter()
+                                                .zip(gslice.iter())
+                                                .zip(dp_cache[..m_len].iter_mut())
+                                            {
+                                                let ku = rk as usize;
+                                                let dp = wa[ku] * (1.0 - wb[ku]);
+                                                *dpc = dp;
+                                                tsums[g as usize] += dp;
+                                            }
+                                        } else {
+                                            for (&rk, &g) in rel_slice.iter().zip(gslice.iter()) {
+                                                let ku = rk as usize;
+                                                tsums[g as usize] += wa[ku] * (1.0 - wb[ku]);
+                                            }
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tsums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    RawTileSpec::CseMulOnePlus(_, tax_col) => {
+                                        let mut tsums = [0.0f64; 16];
+                                        let wt = &tax_col[off..off + blk];
+                                        for ((&rk, &g), &dp) in rel_slice
+                                            .iter()
+                                            .zip(gslice.iter())
+                                            .zip(dp_cache[..m_len].iter())
+                                        {
+                                            tsums[g as usize] += dp * (1.0 + wt[rk as usize]);
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tsums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    RawTileSpec::Prog(prog) => {
+                                        for (idx, &rk) in rel_slice.iter().enumerate() {
+                                            tile_abs[idx] = (off + (rk as usize)) as u32;
+                                        }
+                                        prog.eval_block_sel(&tile_abs[..m_len], &mut regs);
+                                        let mut tsums = [0.0f64; 16];
+                                        for (&g, &v) in gslice.iter().zip(regs[0][..m_len].iter()) {
+                                            tsums[g as usize] += v;
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tsums[s];
+                                            if ts != 0.0 {
+                                                neumaier(
+                                                    &mut spec_fsums[base + s],
+                                                    &mut spec_fcomps[base + s],
+                                                    ts,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    off += blk;
+                }
+
+                let dict_arc = |ts: &crate::disk_col_segments::RawTextSlice,
+                                di: usize|
+                 -> Option<Option<Arc<str>>> {
+                    if di >= ts.dict_len {
+                        return Some(None);
+                    }
+                    let s = std::str::from_utf8(ts.dict_bytes(di)).ok()?;
+                    if s.is_empty() {
+                        Some(Some(empty_arc_str()))
+                    } else {
+                        Some(Some(Arc::from(s)))
+                    }
+                };
+
+                let seg_base_ord = (si as u64) << 32;
+                let mut out = Vec::with_capacity(nslots);
+                let mut ng = 0usize;
+                for slot in 0..nslots {
+                    let first_ri = slot_first[slot];
+                    if first_ri == u32::MAX {
+                        continue;
+                    }
+                    ng += 1;
+                    let cnt = slot_cnt[slot];
+                    let mut group_accs = Vec::with_capacity(nagg);
+                    for (oi, sp) in rspecs.iter().enumerate() {
+                        let src_oi = match *sp {
+                            RawTileSpec::Dup(src) => src,
+                            _ => oi,
+                        };
+                        let mut a = Acc::default();
+                        a.count = cnt;
+                        match rspecs[src_oi] {
+                            RawTileSpec::IntCol(_) => {
+                                a.isum = spec_isums[src_oi * 16 + slot];
+                            }
+                            RawTileSpec::FloatCol(_)
+                            | RawTileSpec::MulOneMinus(_, _)
+                            | RawTileSpec::CseMulOnePlus(_, _)
+                            | RawTileSpec::Prog(_) => {
+                                a.fsum = spec_fsums[src_oi * 16 + slot];
+                                a.fcomp = spec_fcomps[src_oi * 16 + slot];
+                            }
+                            _ => {}
+                        }
+                        group_accs.push(a);
+                    }
+                    let gk = if let Some(ref t1) = ts1_opt {
+                        let i0 = slot / s1;
+                        let i1 = slot % s1;
+                        let gv0 = dict_arc(&ts0, i0)?.map_or(GVal::Null, GVal::S);
+                        let gv1 = dict_arc(t1, i1)?.map_or(GVal::Null, GVal::S);
+                        GKey::Many(Box::new([gv0, gv1]))
+                    } else {
+                        GKey::S1(dict_arc(&ts0, slot)?)
+                    };
+                    let h = gk.canonical_hash();
+                    let ord = seg_base_ord | u64::from(first_ri);
+                    out.push((h, gk, ord, 0, group_accs));
+                }
+                Some((ng, out))
+            })()
+        {
+            return Some(fast_out);
+        }
+
         let (mut seg_tc, sel) = load_and_eval_where_seg(si, verdict)?;
         if let Some(ref v) = sel
             && v.is_empty()
@@ -10220,39 +10928,53 @@ pub fn execute_segmented_to_table_columns(
                                 continue;
                             }
                             let codes_raw = &ts.raw[ts.codes_off..];
-                            let code_ok = |ri: usize| -> bool {
-                                match ts.code_width {
-                                    1 => {
-                                        let b = codes_raw[ri];
-                                        b != 0xFF && (b as usize) < ok.len() && ok[b as usize]
-                                    }
-                                    2 => {
-                                        let u = u16::from_le_bytes([
-                                            codes_raw[ri * 2],
-                                            codes_raw[ri * 2 + 1],
-                                        ]);
-                                        u != 0xFFFF && (u as usize) < ok.len() && ok[u as usize]
-                                    }
-                                    4 => {
-                                        let base = ri * 4;
-                                        let u = u32::from_le_bytes([
-                                            codes_raw[base],
-                                            codes_raw[base + 1],
-                                            codes_raw[base + 2],
-                                            codes_raw[base + 3],
-                                        ]);
-                                        u != NULL_CODE && (u as usize) < ok.len() && ok[u as usize]
-                                    }
-                                    _ => false,
-                                }
-                            };
+                            let ok_len = ok.len();
                             cur_sel = match cur_sel {
                                 Some(prev) => {
                                     let mut next = Vec::with_capacity(prev.len());
-                                    for r in prev {
-                                        if code_ok(r as usize) {
-                                            next.push(r);
+                                    match ts.code_width {
+                                        1 => {
+                                            for r in prev {
+                                                let b = codes_raw[r as usize];
+                                                if b != 0xFF && (b as usize) < ok_len && ok[b as usize]
+                                                {
+                                                    next.push(r);
+                                                }
+                                            }
                                         }
+                                        2 => {
+                                            for r in prev {
+                                                let base = (r as usize) << 1;
+                                                let u = u16::from_le_bytes([
+                                                    codes_raw[base],
+                                                    codes_raw[base + 1],
+                                                ]);
+                                                if u != 0xFFFF
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next.push(r);
+                                                }
+                                            }
+                                        }
+                                        4 => {
+                                            for r in prev {
+                                                let base = (r as usize) << 2;
+                                                let u = u32::from_le_bytes([
+                                                    codes_raw[base],
+                                                    codes_raw[base + 1],
+                                                    codes_raw[base + 2],
+                                                    codes_raw[base + 3],
+                                                ]);
+                                                if u != NULL_CODE
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next.push(r);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     if next.is_empty() {
                                         return Some((seg_tc, Some(next)));
@@ -10261,10 +10983,45 @@ pub fn execute_segmented_to_table_columns(
                                 }
                                 None => {
                                     let mut next = Vec::with_capacity(ts.seg_len);
-                                    for ri in 0..ts.seg_len {
-                                        if code_ok(ri) {
-                                            next.push(ri as u32);
+                                    match ts.code_width {
+                                        1 => {
+                                            for (ri, &b) in codes_raw[..ts.seg_len].iter().enumerate()
+                                            {
+                                                if b != 0xFF && (b as usize) < ok_len && ok[b as usize]
+                                                {
+                                                    next.push(ri as u32);
+                                                }
+                                            }
                                         }
+                                        2 => {
+                                            for (ri, ch) in
+                                                codes_raw[..ts.seg_len * 2].chunks_exact(2).enumerate()
+                                            {
+                                                let u = u16::from_le_bytes([ch[0], ch[1]]);
+                                                if u != 0xFFFF
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next.push(ri as u32);
+                                                }
+                                            }
+                                        }
+                                        4 => {
+                                            for (ri, ch) in
+                                                codes_raw[..ts.seg_len * 4].chunks_exact(4).enumerate()
+                                            {
+                                                let u = u32::from_le_bytes([
+                                                    ch[0], ch[1], ch[2], ch[3],
+                                                ]);
+                                                if u != NULL_CODE
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next.push(ri as u32);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
                                     }
                                     if next.is_empty() {
                                         return Some((seg_tc, Some(next)));
@@ -10311,6 +11068,45 @@ pub fn execute_segmented_to_table_columns(
                     }
                     let flat_prog = FlatVColF64Prog::compile(&vc);
                     match (&sel, flat_prog) {
+                        (None, Some(prog))
+                            if prog.len == 1
+                                && matches!(prog.ops[0], FlatVColOp::MulOneMinus(_, _)) =>
+                        {
+                            let FlatVColOp::MulOneMinus(ca, cb) = prog.ops[0] else {
+                                unreachable!()
+                            };
+                            let sa = &prog.fcols[ca as usize][..seg_tc.len];
+                            let sb = &prog.fcols[cb as usize][..seg_tc.len];
+                            with_ints!(k_ints, |ks| {
+                                for ri in 0..seg_tc.len {
+                                    let idx = ((ks[ri] as i64) - lo_i) as usize;
+                                    let entry = &mut slots[idx];
+                                    entry.seen = true;
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, sa[ri] * (1.0 - sb[ri]));
+                                }
+                            });
+                        }
+                        (Some(rows), Some(prog))
+                            if prog.len == 1
+                                && matches!(prog.ops[0], FlatVColOp::MulOneMinus(_, _)) =>
+                        {
+                            let FlatVColOp::MulOneMinus(ca, cb) = prog.ops[0] else {
+                                unreachable!()
+                            };
+                            let sa = prog.fcols[ca as usize];
+                            let sb = prog.fcols[cb as usize];
+                            with_ints!(k_ints, |ks| {
+                                for &r in rows {
+                                    let ri = r as usize;
+                                    let idx = ((ks[ri] as i64) - lo_i) as usize;
+                                    let entry = &mut slots[idx];
+                                    entry.seen = true;
+                                    entry.cnt += 1;
+                                    neumaier(&mut entry.sum, &mut entry.comp, sa[ri] * (1.0 - sb[ri]));
+                                }
+                            });
+                        }
                         (None, Some(prog)) => {
                             let mut regs = [[0.0f64; 512]; 10];
                             let mut off = 0usize;
