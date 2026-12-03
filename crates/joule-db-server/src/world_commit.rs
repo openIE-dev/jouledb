@@ -6989,6 +6989,38 @@ struct RangeFilterProbeHttpReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct FastLanesEncodeHttpReq {
+    handle: String,
+    #[serde(default)]
+    values: Vec<i64>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FastLanesScanHttpReq {
+    handle: String,
+    lo: i64,
+    hi: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct DbspMultiJoinSyncHttpReq {
+    session: String,
+    specs: Vec<joule_db_query::dbsp_join_ivm::DbspMultiTableSpec>,
+    #[serde(default)]
+    group_table_idx: usize,
+    #[serde(default)]
+    measure_op: Option<String>,
+    #[serde(default)]
+    verify_exact: Option<bool>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
     #[serde(default)]
@@ -8637,6 +8669,113 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                 )
                     .into_response()
             }),
+        )
+        .route(
+            "/api/v1/index/fastlanes/encode",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<FastLanesEncodeHttpReq>| async move {
+                    if let (Some(tbl), Some(col)) = (req.table.as_deref(), req.column.as_deref()) {
+                        return match st.executor.encode_fastlanes_from_table(
+                            &req.handle,
+                            tbl,
+                            col,
+                            None,
+                        ) {
+                            Ok(receipt) => (
+                                StatusCode::OK,
+                                Json(serde_json::json!({
+                                    "ok": true,
+                                    "receipt": receipt,
+                                })),
+                            )
+                                .into_response(),
+                            Err(e) => lore_err_resp(e),
+                        };
+                    }
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let (fl_col, receipt) =
+                        joule_db_query::fastlanes_bitpack::FastLanesColumn::encode(
+                            &req.handle,
+                            &req.values,
+                        );
+                    let mut wmap = rt.fastlanes_cols.write().unwrap_or_else(|p| p.into_inner());
+                    wmap.insert(req.handle.clone(), fl_col);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/fastlanes/scan",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<FastLanesScanHttpReq>| async move {
+                    let Some(rt) = st.executor.sota_frontier_runtime() else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(
+                            "SotaFrontierRuntime unavailable",
+                        ));
+                    };
+                    let rmap = rt.fastlanes_cols.read().unwrap_or_else(|p| p.into_inner());
+                    let Some(fl) = rmap.get(&req.handle) else {
+                        return lore_err_resp(QueryErrorResponse::execution_error(&format!(
+                            "FastLanesColumn '{}' not found",
+                            req.handle
+                        )));
+                    };
+                    let receipt = fl.scan_between(req.lo, req.hi);
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "ok": true,
+                            "receipt": receipt,
+                        })),
+                    )
+                        .into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/dbsp/multi-join/sync",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<DbspMultiJoinSyncHttpReq>| async move {
+                    let mop = req
+                        .measure_op
+                        .as_deref()
+                        .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+                        .unwrap_or_default();
+                    match st.executor.sync_dbsp_multi_join_tables(
+                        &req.session,
+                        &req.specs,
+                        req.group_table_idx,
+                        mop,
+                        req.verify_exact,
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(receipt) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "session": req.session,
+                                "receipt": receipt,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
         )
         .with_state(state)
 }

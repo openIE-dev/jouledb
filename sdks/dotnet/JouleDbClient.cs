@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.39.0.
+/// Official async .NET client for JouleDB v0.40.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.39.0";
+    public const string SdkVersion = "0.40.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -155,6 +155,15 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> BinaryCasDomainSummaryAsync(CancellationToken ct = default)
         => await GetJsonAsync("api/v1/world/binary-cas/domain-summary", ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FastLanesEncodeAsync(string handle, long[]? values = null, string? spec = null, string? table = null, string? column = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/fastlanes/encode", new { handle, values = values ?? Array.Empty<long>(), spec, table, column }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FastLanesScanAsync(string handle, long lo, long hi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/fastlanes/scan", new { handle, lo, hi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> DbspMultiJoinSyncAsync(string session, object specs, int groupTableIdx = 0, string measureOp = "product", bool verifyExact = true, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/dbsp/multi-join/sync", new { session, specs, group_table_idx = groupTableIdx, measure_op = measureOp, verify_exact = verifyExact }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

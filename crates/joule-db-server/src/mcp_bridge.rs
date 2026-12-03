@@ -864,6 +864,12 @@ impl DatabaseToolHandler {
             "world.inspect_creative_vm_pkg_spans" => {
                 self.handle_world_inspect_binary_header(&request)
             }
+            "index.fastlanes_encode" => self.handle_index_fastlanes_encode(&request),
+            "index.fastlanes_scan" => self.handle_index_fastlanes_scan(&request),
+            "dbsp.multi_join_sync" => self.handle_dbsp_multi_join_sync(&request),
+            "world.inspect_ebml_sstable_vm_spans" => {
+                self.handle_world_inspect_binary_header(&request)
+            }
             other if other.starts_with("ontology_action__") => {
                 let act_id = other["ontology_action__".len()..].to_string();
                 self.handle_ontology_execute_action(&request, Some(act_id))
@@ -4031,6 +4037,130 @@ impl DatabaseToolHandler {
             }),
         )
         .with_energy(0.00002)
+    }
+
+    fn handle_index_fastlanes_encode(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(handle) = request.arguments.get("handle").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `handle`");
+        };
+        if let (Some(tbl), Some(col)) = (
+            request.arguments.get("table").and_then(|v| v.as_str()),
+            request.arguments.get("column").and_then(|v| v.as_str()),
+        ) {
+            return match self
+                .query_executor
+                .encode_fastlanes_from_table(handle, tbl, col, None)
+            {
+                Ok(receipt) => ToolCallResponse::success(
+                    request.id.clone(),
+                    serde_json::json!({
+                        "ok": true,
+                        "receipt": receipt,
+                    }),
+                )
+                .with_energy(0.00005),
+                Err(e) => Self::missing(&request.id, &e.message),
+            };
+        }
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let values: Vec<i64> = request
+            .arguments
+            .get("values")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let (fl_col, receipt) =
+            joule_db_query::fastlanes_bitpack::FastLanesColumn::encode(handle, &values);
+        let mut wmap = rt.fastlanes_cols.write().unwrap_or_else(|p| p.into_inner());
+        wmap.insert(handle.to_string(), fl_col);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.00004)
+    }
+
+    fn handle_index_fastlanes_scan(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(handle) = request.arguments.get("handle").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `handle`");
+        };
+        let Some(lo) = request.arguments.get("lo").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `lo`");
+        };
+        let Some(hi) = request.arguments.get("hi").and_then(|v| v.as_i64()) else {
+            return Self::missing(&request.id, "missing required integer `hi`");
+        };
+        let Some(rt) = self.query_executor.sota_frontier_runtime() else {
+            return Self::missing(&request.id, "SotaFrontierRuntime unavailable");
+        };
+        let rmap = rt.fastlanes_cols.read().unwrap_or_else(|p| p.into_inner());
+        let Some(fl) = rmap.get(handle) else {
+            return Self::missing(
+                &request.id,
+                &format!("FastLanesColumn '{handle}' not found"),
+            );
+        };
+        let receipt = fl.scan_between(lo, hi);
+        ToolCallResponse::success(
+            request.id.clone(),
+            serde_json::json!({
+                "ok": true,
+                "receipt": receipt,
+            }),
+        )
+        .with_energy(0.00003)
+    }
+
+    fn handle_dbsp_multi_join_sync(&self, request: &ToolCallRequest) -> ToolCallResponse {
+        let Some(session) = request.arguments.get("session").and_then(|v| v.as_str()) else {
+            return Self::missing(&request.id, "missing required string `session`");
+        };
+        let specs: Vec<joule_db_query::dbsp_join_ivm::DbspMultiTableSpec> = request
+            .arguments
+            .get("specs")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if specs.len() < 2 {
+            return Self::missing(&request.id, "require `specs` array with 2..=6 relations");
+        }
+        let grp_idx = request
+            .arguments
+            .get("group_table_idx")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let mop = request
+            .arguments
+            .get("measure_op")
+            .and_then(|v| v.as_str())
+            .map(joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp::parse_str)
+            .unwrap_or_default();
+        let verify_exact = request
+            .arguments
+            .get("verify_exact")
+            .and_then(|v| v.as_bool());
+        match self.query_executor.sync_dbsp_multi_join_tables(
+            session,
+            &specs,
+            grp_idx,
+            mop,
+            verify_exact,
+            None,
+        ) {
+            Ok(receipt) => ToolCallResponse::success(
+                request.id.clone(),
+                serde_json::json!({
+                    "ok": true,
+                    "session": session,
+                    "receipt": receipt,
+                }),
+            )
+            .with_energy(0.00006),
+            Err(e) => Self::missing(&request.id, &e.message),
+        }
     }
 
     fn handle_index_roaring_upsert(&self, request: &ToolCallRequest) -> ToolCallResponse {

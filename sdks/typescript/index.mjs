@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.39.0
+ * @openie/jouledb v0.40.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.39.0";
+export const VERSION = "0.40.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -716,9 +716,40 @@ export class JouleDBClient {
     });
   }
 
-  /** Return the 59-format zero-tag Binary CAS catalog grouped by software domain. */
+  /** Return the 67-format zero-tag Binary CAS catalog grouped by software domain. */
   async binaryCasDomainSummary() {
     return this._request("GET", "/api/v1/world/binary-cas/domain-summary");
+  }
+
+  /** Encode an i64 column or slice into SIGMOD 2023 FastLanes-1024 16-lane transposed bit-planes. */
+  async fastlanesEncode(handle, options = {}) {
+    return this._request("POST", "/api/v1/index/fastlanes/encode", {
+      handle,
+      values: options.values ?? [],
+      spec: options.spec ?? null,
+      table: options.table ?? null,
+      column: options.column ?? null,
+    });
+  }
+
+  /** Execute a fused WHERE val BETWEEN lo AND hi + exact i128 SUM scan over a FastLanes-1024 column. */
+  async fastlanesScan(handle, lo, hi) {
+    return this._request("POST", "/api/v1/index/fastlanes/scan", {
+      handle,
+      lo,
+      hi,
+    });
+  }
+
+  /** Synchronize a multi-way (2..=6 tables) telescoping zero-scan CDC DBSP Z-Set join + GROUP BY IVM session. */
+  async dbspMultiJoinSync(session, specs, options = {}) {
+    return this._request("POST", "/api/v1/dbsp/multi-join/sync", {
+      session,
+      specs,
+      group_table_idx: options.groupTableIdx ?? options.group_table_idx ?? 0,
+      measure_op: options.measureOp ?? options.measure_op ?? "product",
+      verify_exact: options.verifyExact ?? options.verify_exact ?? true,
+    });
   }
 }
 

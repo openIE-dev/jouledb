@@ -1543,6 +1543,210 @@ impl AmorphicTableStorage {
         Some((log.next_seq, out))
     }
 
+    fn extract_dbsp_multi_tuple_from_field_map(
+        m: &std::collections::HashMap<String, AmorphicValue>,
+        spec: &joule_db_query::dbsp_join_ivm::DbspMultiTableSpec,
+    ) -> joule_db_query::dbsp_join_ivm::DbspMultiZTuple {
+        let get_ci = |col: &str| -> Option<&AmorphicValue> {
+            if col.is_empty() {
+                return None;
+            }
+            m.get(col).or_else(|| {
+                m.iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col))
+                    .map(|(_, v)| v)
+            })
+        };
+        let measure = if spec.measure_col.is_empty() {
+            1.0
+        } else {
+            Self::amorphic_val_to_dbsp_measure(get_ci(&spec.measure_col))
+        };
+        joule_db_query::dbsp_join_ivm::DbspMultiZTuple {
+            row_id: Self::amorphic_val_to_dbsp_str(get_ci(&spec.id_col)),
+            in_key: if spec.in_join_col.is_empty() {
+                String::new()
+            } else {
+                Self::amorphic_val_to_dbsp_str(get_ci(&spec.in_join_col))
+            },
+            out_key: if spec.out_join_col.is_empty() {
+                String::new()
+            } else {
+                Self::amorphic_val_to_dbsp_str(get_ci(&spec.out_join_col))
+            },
+            group_key: if spec.group_col.is_empty() {
+                String::new()
+            } else {
+                Self::amorphic_val_to_dbsp_str(get_ci(&spec.group_col))
+            },
+            measure,
+            weight: 1,
+        }
+    }
+
+    /// Seed CDC watcher for a relation in a multi-way (`2..=6`-table) `DBSP_MULTI_JOIN_SYNC` session
+    /// and return `(initial_tuples, (epoch, next_seq))`.
+    pub fn seed_dbsp_multi_watch_and_tuples(
+        &self,
+        spec: &joule_db_query::dbsp_join_ivm::DbspMultiTableSpec,
+    ) -> QueryResult<(Vec<joule_db_query::dbsp_join_ivm::DbspMultiZTuple>, (u64, u64))> {
+        let table = spec.table.as_str();
+        if let Ok(mut wmap) = self.dbsp_cdc_watchers.write()
+            && !wmap.contains_key(table)
+        {
+            wmap.insert(table.to_string(), TableCdcLog::default());
+            self.dbsp_watched_table_count
+                .store(wmap.len(), std::sync::atomic::Ordering::Release);
+        }
+
+        let store = self
+            .store
+            .read_for_table(table)
+            .map_err(conversions::lock_error)?;
+        let columns = self.get_schema_columns(&store, table)?;
+        let resolve_opt = |raw: &str| -> QueryResult<Option<(usize, String)>> {
+            if raw.is_empty() {
+                return Ok(None);
+            }
+            columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.eq_ignore_ascii_case(raw))
+                .map(|(idx, c)| Some((idx, c.clone())))
+                .ok_or_else(|| {
+                    QueryError::ExecutionError(format!(
+                        "Column '{raw}' does not exist in table '{table}'"
+                    ))
+                })
+        };
+        let Some((id_idx, c_id)) = resolve_opt(&spec.id_col)? else {
+            return Err(QueryError::ExecutionError(format!(
+                "id_col cannot be empty for table '{table}'"
+            )));
+        };
+        let in_resolved = resolve_opt(&spec.in_join_col)?;
+        let out_resolved = resolve_opt(&spec.out_join_col)?;
+        let grp_resolved = resolve_opt(&spec.group_col)?;
+        let mc_resolved = resolve_opt(&spec.measure_col)?;
+
+        let (epoch, next_seq) = self
+            .dbsp_cdc_watchers
+            .read()
+            .ok()
+            .and_then(|rmap| rmap.get(table).map(|l| (l.epoch, l.next_seq)))
+            .unwrap_or((1, 0));
+
+        let recs = store.records_equal(TABLE_FIELD, &AmorphicValue::String(table.to_string()));
+        let mut tuples = Vec::with_capacity(recs.len());
+        for rec in recs {
+            tuples.push(joule_db_query::dbsp_join_ivm::DbspMultiZTuple {
+                row_id: Self::amorphic_val_to_dbsp_str(rec.get(&c_id)),
+                in_key: in_resolved
+                    .as_ref()
+                    .map_or_else(String::new, |(_, c)| Self::amorphic_val_to_dbsp_str(rec.get(c))),
+                out_key: out_resolved
+                    .as_ref()
+                    .map_or_else(String::new, |(_, c)| Self::amorphic_val_to_dbsp_str(rec.get(c))),
+                group_key: grp_resolved
+                    .as_ref()
+                    .map_or_else(String::new, |(_, c)| Self::amorphic_val_to_dbsp_str(rec.get(c))),
+                measure: mc_resolved.as_ref().map_or(1.0, |(_, c)| {
+                    Self::amorphic_val_to_dbsp_measure(rec.get(c))
+                }),
+                weight: 1,
+            });
+        }
+        drop(store);
+
+        if let Some(dt) = self.disk_column_table(table) {
+            let disk_rows = dt.scan_rows(&columns).map_err(|e| {
+                QueryError::ExecutionError(format!("disk segment scan failed: {e}"))
+            })?;
+            let ast_to_str = |v: &AstValue| -> String {
+                match v {
+                    AstValue::String(s) => s.clone(),
+                    AstValue::Int(i) => i.to_string(),
+                    AstValue::Float(f) => serde_json::Number::from_f64(*f)
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "NULL".to_string()),
+                    AstValue::Bool(b) => b.to_string(),
+                    AstValue::Null => "NULL".to_string(),
+                    other => conversions::ast_to_json(other).to_string(),
+                }
+            };
+            let ast_to_m = |v: &AstValue| -> f64 {
+                match v {
+                    AstValue::Float(f) => *f,
+                    AstValue::Int(i) => *i as f64,
+                    AstValue::String(s) => s.parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                }
+            };
+            tuples.reserve(disk_rows.len());
+            for r in &disk_rows {
+                tuples.push(joule_db_query::dbsp_join_ivm::DbspMultiZTuple {
+                    row_id: r.values.get(id_idx).map_or_else(|| "NULL".into(), ast_to_str),
+                    in_key: in_resolved.as_ref().map_or_else(String::new, |(i, _)| {
+                        r.values.get(*i).map_or_else(|| "NULL".into(), ast_to_str)
+                    }),
+                    out_key: out_resolved.as_ref().map_or_else(String::new, |(i, _)| {
+                        r.values.get(*i).map_or_else(|| "NULL".into(), ast_to_str)
+                    }),
+                    group_key: grp_resolved.as_ref().map_or_else(String::new, |(i, _)| {
+                        r.values.get(*i).map_or_else(|| "NULL".into(), ast_to_str)
+                    }),
+                    measure: mc_resolved
+                        .as_ref()
+                        .map_or(1.0, |(i, _)| r.values.get(*i).map_or(0.0, ast_to_m)),
+                    weight: 1,
+                });
+            }
+        }
+        Ok((tuples, (epoch, next_seq)))
+    }
+
+    /// Drain $O(|\Delta R_i|)$ CDC mutations for a multi-way relation since `(expected_epoch, from_seq)`.
+    pub fn drain_dbsp_multi_cdc_transitions(
+        &self,
+        spec: &joule_db_query::dbsp_join_ivm::DbspMultiTableSpec,
+        expected_epoch: u64,
+        from_seq: u64,
+    ) -> Option<(
+        (u64, u64),
+        Vec<(
+            Option<joule_db_query::dbsp_join_ivm::DbspMultiZTuple>,
+            Option<joule_db_query::dbsp_join_ivm::DbspMultiZTuple>,
+        )>,
+    )> {
+        self.store.settle_if_cols_pending();
+        let mut wmap = self.dbsp_cdc_watchers.write().ok()?;
+        let log = wmap.get_mut(&spec.table)?;
+        if log.epoch != expected_epoch || from_seq < log.min_seq || from_seq > log.next_seq {
+            return None;
+        }
+        if from_seq == log.next_seq {
+            return Some(((log.epoch, log.next_seq), Vec::new()));
+        }
+        let offset = (from_seq - log.min_seq) as usize;
+        if offset > log.events.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(log.events.len().saturating_sub(offset));
+        for ev in log.events.iter().skip(offset) {
+            let old_t = ev
+                .old_fields
+                .as_ref()
+                .map(|m| Self::extract_dbsp_multi_tuple_from_field_map(m, spec));
+            let new_t = ev
+                .new_fields
+                .as_ref()
+                .map(|m| Self::extract_dbsp_multi_tuple_from_field_map(m, spec));
+            out.push((old_t, new_t));
+        }
+        log.total_events_drained = log.total_events_drained.saturating_add(out.len() as u64);
+        Some(((log.epoch, log.next_seq), out))
+    }
+
     pub fn dbsp_cdc_watcher_stats(&self) -> Vec<DbspCdcTableStats> {
         let Ok(rmap) = self.dbsp_cdc_watchers.read() else {
             return Vec::new();

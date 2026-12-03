@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.39.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.40.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.39.0";
+    public static final String VERSION = "0.40.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -300,6 +300,24 @@ public final class JouleDbClient {
 
     public String binaryCasDomainSummaryRawJson() throws IOException, InterruptedException {
         return getJson("/api/v1/world/binary-cas/domain-summary");
+    }
+
+    public String fastlanesEncodeRawJson(String handle, String spec) throws IOException, InterruptedException {
+        String sp = spec == null ? "" : spec;
+        String body = "{\"handle\":\"" + escapeJson(handle) + "\",\"spec\":\"" + escapeJson(sp) + "\"}";
+        return postJson("/api/v1/index/fastlanes/encode", body);
+    }
+
+    public String fastlanesScanRawJson(String handle, long lo, long hi) throws IOException, InterruptedException {
+        String body = "{\"handle\":\"" + escapeJson(handle) + "\",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/fastlanes/scan", body);
+    }
+
+    public String dbspMultiJoinSyncRawJson(String session, String specsJsonArray, int groupTableIdx, String measureOp, boolean verifyExact) throws IOException, InterruptedException {
+        String specs = (specsJsonArray == null || specsJsonArray.isEmpty()) ? "[]" : specsJsonArray;
+        String mop = (measureOp == null || measureOp.isEmpty()) ? "product" : measureOp;
+        String body = "{\"session\":\"" + escapeJson(session) + "\",\"specs\":" + specs + ",\"group_table_idx\":" + Math.max(0, groupTableIdx) + ",\"measure_op\":\"" + escapeJson(mop) + "\",\"verify_exact\":" + verifyExact + "}";
+        return postJson("/api/v1/dbsp/multi-join/sync", body);
     }
 
     private static String escapeJson(String s) {

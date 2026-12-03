@@ -52,7 +52,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;" />
-<title>JouleDB Studio — MCP App (v0.39.0)</title>
+<title>JouleDB Studio — MCP App (v0.40.0)</title>
 <style>
   :root {
     --bg-primary: var(--color-background-primary, #0d1117);
@@ -360,7 +360,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
     <div class="brand">
       <span class="brand-dot"></span>
       <span>JouleDB Studio</span>
-      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.39.0 &middot; 128 Tools</span>
+      <span style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary)">MCP App &middot; v0.40.0 &middot; 132 Tools</span>
     </div>
     <div class="badges">
       <span class="badge" id="badge-rows">0 rows</span>
@@ -449,11 +449,11 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
       <button class="btn" id="btn-world-fragments">CAS Fragments</button>
       <button class="btn" id="btn-world-locks">Successor Locks</button>
       <button class="btn" id="btn-world-media-spans">Media Spans</button>
-      <button class="btn" id="btn-world-bin-formats">59 Formats</button>
+      <button class="btn" id="btn-world-bin-formats">67 Formats</button>
       <button class="btn" id="btn-world-dir-stats">Dir Index</button>
     </div>
     <div style="font-size:11.5px;color:var(--text-secondary)">
-      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Binary-first <code>FastCDC</code> + Sparse <code>Hole</code> CAS across 59 formats (<code>.psd</code>/<code>.psb</code>, <code>.ttf</code>/<code>.otf</code>/<code>.woff2</code>, <code>.mp3</code>, <code>.7z</code>/<code>.xz</code>, <code>.qcow2</code>, <code>.dwg</code>, <code>.bson</code>, <code>.deb</code>/<code>.rpm</code>, <code>.onnx</code>, <code>.fbx</code>, <code>.blend</code>, <code>.orc</code>, <code>.zst</code>, <code>.ogg</code>/<code>.opus</code>, <code>.webp</code>, <code>.class</code>/<code>.dex</code>, <code>.mcap</code>, <code>.las</code>, <code>.ply</code> 3DGS, <code>.ktx2</code>, <code>.usdc</code> OpenUSD, <code>.bam</code>/<code>.bcf</code>, <code>.vcd</code>, <code>.macho</code>, <code>.exe</code>/<code>.dll</code>, <code>.h5</code>/<code>.hdf5</code>, <code>.nc</code>, <code>.pcap</code>/<code>.pcapng</code>, <code>.exr</code>, <code>.avro</code>, <code>.mid</code>, <code>.gguf</code>, <code>.safetensors</code>, <code>.npy</code>, <code>.fits</code>, <code>.nii</code>, <code>.dcm</code>, <code>.gds</code>, <code>.parquet</code>, <code>.arrow</code>, <code>.stl</code>, <code>.step</code>, <code>.glb</code>, <code>.mp4</code>, <code>.flac</code>, <code>.jpg</code>, <code>.tiff</code>, <code>.pdf</code>, <code>.sqlite</code>, <code>.wasm</code>, <code>.elf</code>, <code>.zip</code>/<code>.usdz</code>, <code>.tar</code>), <code>FlatDirIndex</code>, causal <code>SuccessorLock</code>s, Zero-Scan CDC <code>DBSP_JOIN_SYNC</code>, <code>RANGE_FILTER_PROBE</code>, <code>ROARING_INTERSECT</code>, <code>REG_VM_EVAL</code>, <code>DBSP_JOIN_DELTA</code>, <code>ABACUS_CALIBRATE</code>, <code>Free Join COLT</code>, <code>Palimpzest SEM_PLAN</code>, <code>ACORN-RaBitQ</code> (1/2/4/8-bit), <code>GRAPH_PPR_DELTA</code>, <code>LOTUS SEM_CASCADE</code>, <code>JMS1\x01</code> mitotic attractors, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
+      Segregated channels: <code>measured_j &perp; reported_j &perp; est_j &perp; unmetered</code>. Binary-first <code>FastCDC</code> + Sparse <code>Hole</code> CAS across 67 formats (<code>.mkv</code>/<code>.webm</code>, <code>.avif</code>/<code>.heic</code>, <code>.icc</code>, <code>.vmdk</code>/<code>.vhdx</code>, <code>.sqfs</code>/<code>.snap</code>, <code>.sst</code>/<code>.ldb</code>, <code>.blosc</code>/<code>.b2nd</code>, <code>.cbor</code>/<code>.msgpack</code>, <code>.psd</code>/<code>.psb</code>, <code>.ttf</code>/<code>.otf</code>/<code>.woff2</code>, <code>.mp3</code>, <code>.7z</code>/<code>.xz</code>, <code>.qcow2</code>, <code>.dwg</code>, <code>.bson</code>, <code>.deb</code>/<code>.rpm</code>, <code>.onnx</code>, <code>.fbx</code>, <code>.blend</code>, <code>.orc</code>, <code>.zst</code>, <code>.ogg</code>/<code>.opus</code>, <code>.webp</code>, <code>.class</code>/<code>.dex</code>, <code>.mcap</code>, <code>.las</code>, <code>.ply</code> 3DGS, <code>.ktx2</code>, <code>.usdc</code> OpenUSD, <code>.bam</code>/<code>.bcf</code>, <code>.vcd</code>, <code>.macho</code>, <code>.exe</code>/<code>.dll</code>, <code>.h5</code>/<code>.hdf5</code>, <code>.nc</code>, <code>.pcap</code>/<code>.pcapng</code>, <code>.exr</code>, <code>.avro</code>, <code>.mid</code>, <code>.gguf</code>, <code>.safetensors</code>, <code>.npy</code>, <code>.fits</code>, <code>.nii</code>, <code>.dcm</code>, <code>.gds</code>, <code>.parquet</code>, <code>.arrow</code>, <code>.stl</code>, <code>.step</code>, <code>.glb</code>, <code>.mp4</code>, <code>.flac</code>, <code>.jpg</code>, <code>.tiff</code>, <code>.pdf</code>, <code>.sqlite</code>, <code>.wasm</code>, <code>.elf</code>, <code>.zip</code>/<code>.usdz</code>, <code>.tar</code>), <code>FlatDirIndex</code>, causal <code>SuccessorLock</code>s, <code>FASTLANES_SCAN</code>, Multi-Way &amp; Binary Zero-Scan CDC <code>DBSP_MULTI_JOIN_SYNC</code> / <code>DBSP_JOIN_SYNC</code>, <code>RANGE_FILTER_PROBE</code>, <code>ROARING_INTERSECT</code>, <code>REG_VM_EVAL</code>, <code>DBSP_JOIN_DELTA</code>, <code>ABACUS_CALIBRATE</code>, <code>Free Join COLT</code>, <code>Palimpzest SEM_PLAN</code>, <code>ACORN-RaBitQ</code> (1/2/4/8-bit), <code>GRAPH_PPR_DELTA</code>, <code>LOTUS SEM_CASCADE</code>, <code>JMS1\x01</code> mitotic attractors, and 5-sort <code>WorldCommit</code> roots preserve opposing stances side-by-side in <code>ContradictionDipole</code>s without suppression.
     </div>
   </div>
 
@@ -1029,7 +1029,7 @@ const STUDIO_HTML: &str = r#"<!DOCTYPE html>
   // Perform `ui/initialize` handshake
   sendRequest("ui/initialize", {
     protocolVersion: "2026-01-26",
-    appInfo: { name: "JouleDB Studio", version: "0.39.0" },
+    appInfo: { name: "JouleDB Studio", version: "0.40.0" },
     appCapabilities: {}
   }).then(function(initRes) {
     if (initRes) {

@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.39.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.40.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.39.0"
+    public static let version = "0.40.0"
     private let baseURL: URL
     private let token: String?
 
@@ -314,6 +314,28 @@ public actor JouleDBClient {
 
     public func binaryCasDomainSummary() async throws -> [String: Any] {
         try await getJSON(path: "/api/v1/world/binary-cas/domain-summary")
+    }
+
+    public func fastLanesEncode(handle: String, values: [Int64] = [], spec: String? = nil) async throws -> [String: Any] {
+        var payload: [String: Any] = ["handle": handle, "values": values]
+        if let spec = spec {
+            payload["spec"] = spec
+        }
+        return try await postJSON(path: "/api/v1/index/fastlanes/encode", body: payload)
+    }
+
+    public func fastLanesScan(handle: String, lo: Int64, hi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/fastlanes/scan", body: ["handle": handle, "lo": lo, "hi": hi])
+    }
+
+    public func dbspMultiJoinSync(session: String, specs: [[String: Any]], groupTableIdx: Int = 0, measureOp: String = "product", verifyExact: Bool = true) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/dbsp/multi-join/sync", body: [
+            "session": session,
+            "specs": specs,
+            "group_table_idx": groupTableIdx,
+            "measure_op": measureOp,
+            "verify_exact": verifyExact,
+        ])
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

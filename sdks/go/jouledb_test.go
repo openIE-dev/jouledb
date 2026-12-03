@@ -59,7 +59,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":59}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":67}`))
 		case "/api/v1/dbsp/cdc-watchers/stats":
 			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
 		case "/api/v1/index/range-filter/build":
@@ -67,7 +67,13 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/range-filter/probe":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
 		case "/api/v1/world/binary-cas/domain-summary":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":59,"domain_count":16}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":67,"domain_count":16}`))
+		case "/api/v1/index/fastlanes/encode":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"compression_ratio_vs_i64":6.4}}`))
+		case "/api/v1/index/fastlanes/scan":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"match_count":128}}`))
+		case "/api/v1/dbsp/multi-join/sync":
+			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"sync_mode":"cdc_zero_scan","max_abs_error_vs_full_join":0.0}}`))
 		case "/api/v1/sql/reg-vm/eval":
 			_, _ = w.Write([]byte(`{"ok":true,"summary":{"cse_hits":1}}`))
 		case "/api/v1/dbsp/join-delta/init":
@@ -104,8 +110,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.39.0" {
-		t.Fatalf("expected Version 0.39.0, got %s", Version)
+	if Version != "0.40.0" {
+		t.Fatalf("expected Version 0.40.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -242,6 +248,18 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	dom, err := c.BinaryCasDomainSummary(ctx)
 	if err != nil || dom["ok"] != true {
 		t.Fatalf("binary cas domain summary error: %v", err)
+	}
+	fle, err := c.FastLanesEncode(ctx, "fl_qty", nil, "1..2048:1")
+	if err != nil || fle["ok"] != true {
+		t.Fatalf("fastlanes encode error: %v", err)
+	}
+	fls, err := c.FastLanesScan(ctx, "fl_qty", 100, 227)
+	if err != nil || fls["ok"] != true {
+		t.Fatalf("fastlanes scan error: %v", err)
+	}
+	dms, err := c.DbspMultiJoinSync(ctx, "mjs1", []map[string]any{{"table": "customers"}, {"table": "orders"}}, 0, "product", true)
+	if err != nil || dms["ok"] != true {
+		t.Fatalf("dbsp multi join sync error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

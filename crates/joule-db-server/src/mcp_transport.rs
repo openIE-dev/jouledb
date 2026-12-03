@@ -1434,7 +1434,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     }
     tools.push(plain_tool(
         "world.inspect_binary_header",
-        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 59 formats (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst/.zstd, .ogg/.opus/.oga, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
+        "Zero-ETL sparse magic/header/span inspector for any file in a WorldCommit branch across 67 formats (.mkv/.webm, .avif/.heic, .icc/.icm, .vmdk/.vhdx, .sqfs/.snap, .sst/.ldb, .blosc/.b2nd, .cbor/.msgpack, .psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst/.zstd, .ogg/.opus/.oga, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam, .bcf, .vcd, .macho/.dylib/.bundle, .exe/.dll/.sys, .h5/.hdf5/.nc4, .nc/.cdf, .pcap/.pcapng, .exr, .avro, .mid/.midi, .gguf, .safetensors, .npy, .fits, .nii, .dcm, .gds/.gds2, .parquet, .arrow, .stl, .step, .glb, .obj, .mp4, .wav, .flac, .png, .jpg/.jpeg, .tiff, .bmp, .ppm, .pdf, .sqlite, .wasm, .elf, .zip/.whl/.jar/.apk/.mcpb/.usdz/.epub/.docx, .tar), reading only header/footer chunks without full reassembly",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1802,7 +1802,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_dcc_ml_spans",
-        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for 3D DCC, ML inference, lakehouse, audio, raster, and bytecode formats (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex) across all 59 supported Binary CAS formats",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for 3D DCC, ML inference, lakehouse, audio, raster, and bytecode formats (.onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex) across all 67 supported Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -1852,7 +1852,65 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_creative_vm_pkg_spans",
-        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for creative studio, typography, cloud VM disk, CAD, document, and OS package formats (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm) across all 59 supported Binary CAS formats",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for creative studio, typography, cloud VM disk, CAD, document, and OS package formats (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm) across all 67 supported Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.fastlanes_encode",
+        "Encode a SQL integer column or explicit i64 slice into SIGMOD 2023 FastLanes-1024 16-lane transposed sub-byte bit-planes (0..=64 bits/val with O(1) constant-block elision)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["handle"],
+            "properties": {
+                "handle": { "type": "string", "description": "Registered FastLanes-1024 column handle" },
+                "values": { "type": "array", "description": "Optional explicit i64 array", "items": { "type": "integer" } },
+                "table": { "type": "string", "description": "Optional SQL base table name" },
+                "column": { "type": "string", "description": "Optional SQL integer column name when `table` is provided" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.fastlanes_scan",
+        "Execute a fused WHERE val BETWEEN lo AND hi + exact i128 SUM scan over a FastLanes-1024 transposed integer column with O(1) disjoint-block skip and O(1) full-cover block SUM",
+        serde_json::json!({
+            "type": "object",
+            "required": ["handle", "lo", "hi"],
+            "properties": {
+                "handle": { "type": "string", "description": "Registered FastLanes-1024 column handle" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "dbsp.multi_join_sync",
+        "Synchronize a multi-way (2..=6 tables) telescoping zero-scan CDC DBSP Z-Set chain/star equi-join + GROUP BY IVM session (0.0 drift vs full multi-table SQL JOIN)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["session", "specs"],
+            "properties": {
+                "session": { "type": "string", "description": "Multi-way DBSP IVM session name" },
+                "specs": {
+                    "type": "array",
+                    "description": "Ordered 2..=6 relation specs {table, id_col, in_join_col, out_join_col, group_col, measure_col}",
+                    "items": { "type": "object" }
+                },
+                "group_table_idx": { "type": "integer", "description": "0-based relation index supplying GROUP BY key (default 0)" },
+                "measure_op": { "type": "string", "description": "product | sum | left | right (default product)" },
+                "verify_exact": { "type": "boolean", "description": "Verify exact 0.0 drift against full N-way join" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_ebml_sstable_vm_spans",
+        "Inspect zero-ETL binary headers and seekable sub-chunk byte spans for Matroska/WebM EBML (.mkv/.webm), AVIF/HEIC HDR (.avif/.heic), ICC color profiles (.icc/.icm), VMware/Hyper-V VM disks (.vmdk/.vhdx), SquashFS rootfs (.sqfs/.snap), RocksDB/LevelDB SSTables (.sst/.ldb), Blosc/Zarr arrays (.blosc/.b2nd), and CBOR/MessagePack (.cbor/.msgpack) across all 67 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],

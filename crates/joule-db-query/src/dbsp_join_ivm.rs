@@ -687,6 +687,628 @@ impl DbspJoinIvmSession {
     }
 }
 
+// ============================================================================
+// Multi-Way (`2..=6` Relations) Telescoping Zero-Scan CDC `DBSP` Z-Set Join IVM
+// ============================================================================
+
+/// Schema binding for one relation $R_i$ in a multi-way chain/star equi-join
+/// $R_0 \bowtie_{R_0.\text{out} = R_1.\text{in}} R_1 \bowtie \dots \bowtie R_{k-1}$.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbspMultiTableSpec {
+    pub table: String,
+    pub id_col: String,
+    #[serde(default)]
+    pub in_join_col: String,
+    #[serde(default)]
+    pub out_join_col: String,
+    #[serde(default)]
+    pub group_col: String,
+    #[serde(default)]
+    pub measure_col: String,
+}
+
+/// Signed Z-set tuple for a multi-way join relation $R_i$.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DbspMultiZTuple {
+    pub row_id: String,
+    pub in_key: String,
+    pub out_key: String,
+    pub group_key: String,
+    pub measure: f64,
+    #[serde(default = "default_weight_one")]
+    pub weight: i64,
+}
+
+#[derive(Debug, Clone)]
+struct MultiStoredRow {
+    in_key: String,
+    out_key: String,
+    group_key: String,
+    measure: f64,
+    weight: i64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct MultiRelState {
+    /// Ground truth by `row_id` for snapshot diffing and exact verification.
+    by_row_id: BTreeMap<String, MultiStoredRow>,
+    /// Indexed by `in_key -> (row_id -> MultiStoredRow)` for forward expansion ($i > 0$).
+    by_in_key: BTreeMap<String, BTreeMap<String, MultiStoredRow>>,
+    /// Indexed by `out_key -> (row_id -> MultiStoredRow)` for backward expansion ($i + 1 < k$).
+    by_out_key: BTreeMap<String, BTreeMap<String, MultiStoredRow>>,
+}
+
+impl MultiRelState {
+    fn apply_tuple(&mut self, t: &DbspMultiZTuple, index_in: bool, index_out: bool) {
+        if t.weight == 0 {
+            return;
+        }
+        // Remove previous `in_key`/`out_key` index entries if `row_id` already existed
+        let next_opt = if let Some(prev) = self.by_row_id.remove(&t.row_id) {
+            if index_in
+                && let Some(bucket) = self.by_in_key.get_mut(&prev.in_key)
+            {
+                bucket.remove(&t.row_id);
+                if bucket.is_empty() {
+                    self.by_in_key.remove(&prev.in_key);
+                }
+            }
+            if index_out
+                && let Some(bucket) = self.by_out_key.get_mut(&prev.out_key)
+            {
+                bucket.remove(&t.row_id);
+                if bucket.is_empty() {
+                    self.by_out_key.remove(&prev.out_key);
+                }
+            }
+            if prev.in_key == t.in_key
+                && prev.out_key == t.out_key
+                && prev.group_key == t.group_key
+                && (prev.measure - t.measure).abs() <= 1e-12
+            {
+                let nw = prev.weight + t.weight;
+                if nw != 0 {
+                    Some(MultiStoredRow {
+                        in_key: prev.in_key,
+                        out_key: prev.out_key,
+                        group_key: prev.group_key,
+                        measure: prev.measure,
+                        weight: nw,
+                    })
+                } else {
+                    None
+                }
+            } else if t.weight > 0 {
+                Some(MultiStoredRow {
+                    in_key: t.in_key.clone(),
+                    out_key: t.out_key.clone(),
+                    group_key: t.group_key.clone(),
+                    measure: t.measure,
+                    weight: t.weight,
+                })
+            } else {
+                None
+            }
+        } else if t.weight > 0 {
+            Some(MultiStoredRow {
+                in_key: t.in_key.clone(),
+                out_key: t.out_key.clone(),
+                group_key: t.group_key.clone(),
+                measure: t.measure,
+                weight: t.weight,
+            })
+        } else {
+            None
+        };
+
+        if let Some(nr) = next_opt {
+            if index_in {
+                self.by_in_key
+                    .entry(nr.in_key.clone())
+                    .or_default()
+                    .insert(t.row_id.clone(), nr.clone());
+            }
+            if index_out {
+                self.by_out_key
+                    .entry(nr.out_key.clone())
+                    .or_default()
+                    .insert(t.row_id.clone(), nr.clone());
+            }
+            self.by_row_id.insert(t.row_id.clone(), nr);
+        }
+    }
+}
+
+/// Receipt emitted by `DbspMultiWayJoinSession`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbspMultiJoinSyncReceipt {
+    pub epoch: u64,
+    pub num_tables: usize,
+    pub sync_mode: String,
+    pub per_table_deltas_applied: Vec<usize>,
+    pub per_table_active_rows: Vec<usize>,
+    pub cdc_events_drained: usize,
+    pub telescoping_join_terms_emitted: usize,
+    pub active_groups: usize,
+    pub groups: Vec<DbspGroupAggregate>,
+    pub max_abs_error_vs_full_join: Option<f64>,
+}
+
+/// Multi-way (`2..=6` tables) telescoping $\mathbb{Z}$-set join + `GROUP BY` IVM session:
+/// $$\Delta\left(\bowtie_{i=0}^{k-1} R_i\right) = \sum_{j=0}^{k-1} \left(R_{0..j}^{\text{curr}} \bowtie \Delta R_j \bowtie R_{j+1..k}^{\text{prev}}\right)$$
+#[derive(Debug, Clone)]
+pub struct DbspMultiWayJoinSession {
+    pub specs: Vec<DbspMultiTableSpec>,
+    pub group_table_idx: usize,
+    pub measure_op: DbspJoinMeasureOp,
+    pub epoch: u64,
+    pub cdc_cursors: Option<Vec<u64>>,
+    rels: Vec<MultiRelState>,
+    groups: BTreeMap<String, (i64, f64)>,
+}
+
+impl DbspMultiWayJoinSession {
+    pub fn new(
+        specs: Vec<DbspMultiTableSpec>,
+        group_table_idx: usize,
+        measure_op: DbspJoinMeasureOp,
+    ) -> Self {
+        let k = specs.len();
+        let g_idx = if k == 0 {
+            0
+        } else {
+            group_table_idx.min(k - 1)
+        };
+        Self {
+            specs,
+            group_table_idx: g_idx,
+            measure_op,
+            epoch: 0,
+            cdc_cursors: None,
+            rels: (0..k).map(|_| MultiRelState::default()).collect(),
+            groups: BTreeMap::new(),
+        }
+    }
+
+    pub fn active_row_counts(&self) -> Vec<usize> {
+        self.rels.iter().map(|r| r.by_row_id.len()).collect()
+    }
+
+    fn combine_measures(&self, vals: &[f64]) -> f64 {
+        match self.measure_op {
+            DbspJoinMeasureOp::Product => vals.iter().copied().product(),
+            DbspJoinMeasureOp::Sum => vals.iter().copied().sum(),
+            DbspJoinMeasureOp::LeftOnly => vals.first().copied().unwrap_or(0.0),
+            DbspJoinMeasureOp::RightOnly => vals.last().copied().unwrap_or(0.0),
+        }
+    }
+
+    /// Apply explicit signed Z-set delta batches across all $k$ relations via telescoping differentiation.
+    pub fn apply_deltas(
+        &mut self,
+        deltas_per_table: &[Vec<DbspMultiZTuple>],
+        sync_mode: &str,
+        cdc_events_drained: usize,
+        verify_full_join: bool,
+    ) -> DbspMultiJoinSyncReceipt {
+        self.epoch += 1;
+        let k = self.rels.len();
+        let mut emitted = 0usize;
+        let mut applied_counts = vec![0usize; k];
+
+        if k >= 2 {
+            for (j, d_batch) in deltas_per_table.iter().enumerate().take(k) {
+                if !d_batch.is_empty() {
+                    applied_counts[j] = d_batch.len();
+                    for t in d_batch {
+                        if t.weight == 0 {
+                            continue;
+                        }
+                        self.probe_telescoping_tuple(j, t, &mut emitted);
+                    }
+                    let index_in = j > 0;
+                    let index_out = j + 1 < k;
+                    for t in d_batch {
+                        self.rels[j].apply_tuple(t, index_in, index_out);
+                    }
+                }
+            }
+        }
+
+        let groups_vec = self.snapshot_groups();
+        let max_err = if verify_full_join {
+            Some(self.compute_max_abs_error_vs_full_join(&groups_vec))
+        } else {
+            None
+        };
+
+        DbspMultiJoinSyncReceipt {
+            epoch: self.epoch,
+            num_tables: k,
+            sync_mode: sync_mode.to_string(),
+            per_table_deltas_applied: applied_counts,
+            per_table_active_rows: self.active_row_counts(),
+            cdc_events_drained,
+            telescoping_join_terms_emitted: emitted,
+            active_groups: groups_vec.len(),
+            groups: groups_vec,
+            max_abs_error_vs_full_join: max_err,
+        }
+    }
+
+    fn probe_telescoping_tuple(
+        &mut self,
+        j: usize,
+        center: &DbspMultiZTuple,
+        emitted: &mut usize,
+    ) {
+        let k = self.rels.len();
+        // Collect all prefix partial states `(group_opt, measures_prefix, weight_prefix)` over `0..j`
+        let mut prefixes: Vec<(Option<String>, f64, i64)> = Vec::new();
+        if j == 0 {
+            let g_opt = if self.group_table_idx == 0 {
+                Some(center.group_key.clone())
+            } else {
+                None
+            };
+            prefixes.push((g_opt, center.measure, center.weight));
+        } else {
+            let mut cur: Vec<(String, Option<String>, f64, i64)> = vec![(
+                center.in_key.clone(),
+                if self.group_table_idx == j {
+                    Some(center.group_key.clone())
+                } else {
+                    None
+                },
+                center.measure,
+                center.weight,
+            )];
+            for step in (0..j).rev() {
+                let mut next_cur = Vec::new();
+                for (need_out, g_acc, m_acc, w_acc) in cur {
+                    if let Some(bucket) = self.rels[step].by_out_key.get(&need_out) {
+                        for row in bucket.values() {
+                            if row.weight == 0 {
+                                continue;
+                            }
+                            let g_next = if self.group_table_idx == step {
+                                Some(row.group_key.clone())
+                            } else {
+                                g_acc.clone()
+                            };
+                            let m_next = match self.measure_op {
+                                DbspJoinMeasureOp::Product => m_acc * row.measure,
+                                DbspJoinMeasureOp::Sum => m_acc + row.measure,
+                                DbspJoinMeasureOp::LeftOnly => {
+                                    if step == 0 {
+                                        row.measure
+                                    } else {
+                                        m_acc
+                                    }
+                                }
+                                DbspJoinMeasureOp::RightOnly => m_acc,
+                            };
+                            next_cur.push((
+                                row.in_key.clone(),
+                                g_next,
+                                m_next,
+                                w_acc * row.weight,
+                            ));
+                        }
+                    }
+                }
+                cur = next_cur;
+                if cur.is_empty() {
+                    return;
+                }
+            }
+            for (_, g_opt, m_val, w_val) in cur {
+                prefixes.push((g_opt, m_val, w_val));
+            }
+        }
+
+        // Expand suffix `j + 1 .. k` starting from `center.out_key`
+        let mut suffixes: Vec<(Option<String>, f64, i64)> = Vec::new();
+        if j + 1 == k {
+            let init_m = match self.measure_op {
+                DbspJoinMeasureOp::Product => 1.0,
+                _ => 0.0,
+            };
+            suffixes.push((None, init_m, 1));
+        } else {
+            let init_m = match self.measure_op {
+                DbspJoinMeasureOp::Product => 1.0,
+                _ => 0.0,
+            };
+            let mut cur: Vec<(String, Option<String>, f64, i64)> =
+                vec![(center.out_key.clone(), None, init_m, 1)];
+            for step in (j + 1)..k {
+                let mut next_cur = Vec::new();
+                for (need_in, g_acc, m_acc, w_acc) in cur {
+                    if let Some(bucket) = self.rels[step].by_in_key.get(&need_in) {
+                        for row in bucket.values() {
+                            if row.weight == 0 {
+                                continue;
+                            }
+                            let g_next = if self.group_table_idx == step {
+                                Some(row.group_key.clone())
+                            } else {
+                                g_acc.clone()
+                            };
+                            let m_next = match self.measure_op {
+                                DbspJoinMeasureOp::Product => m_acc * row.measure,
+                                DbspJoinMeasureOp::Sum => m_acc + row.measure,
+                                DbspJoinMeasureOp::LeftOnly => m_acc,
+                                DbspJoinMeasureOp::RightOnly => {
+                                    if step + 1 == k {
+                                        row.measure
+                                    } else {
+                                        m_acc
+                                    }
+                                }
+                            };
+                            next_cur.push((
+                                row.out_key.clone(),
+                                g_next,
+                                m_next,
+                                w_acc * row.weight,
+                            ));
+                        }
+                    }
+                }
+                cur = next_cur;
+                if cur.is_empty() {
+                    return;
+                }
+            }
+            for (_, g_opt, m_val, w_val) in cur {
+                suffixes.push((g_opt, m_val, w_val));
+            }
+        }
+
+        for (gp, mp, wp) in &prefixes {
+            for (gs, ms, ws) in &suffixes {
+                let g_key = gp
+                    .as_ref()
+                    .or(gs.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                let total_w = (*wp) * (*ws);
+                if total_w == 0 {
+                    continue;
+                }
+                let val = match self.measure_op {
+                    DbspJoinMeasureOp::Product => (*mp) * (*ms),
+                    DbspJoinMeasureOp::Sum => (*mp) + (*ms),
+                    DbspJoinMeasureOp::LeftOnly => *mp,
+                    DbspJoinMeasureOp::RightOnly => {
+                        if j + 1 == k {
+                            *mp
+                        } else {
+                            *ms
+                        }
+                    }
+                };
+                *emitted += 1;
+                let entry = self.groups.entry(g_key.clone()).or_insert((0, 0.0));
+                entry.0 += total_w;
+                entry.1 += (total_w as f64) * val;
+                if entry.0 == 0 && entry.1.abs() < 1e-11 {
+                    self.groups.remove(&g_key);
+                }
+            }
+        }
+    }
+
+    /// Convert per-table `(old_tuple, new_tuple)` CDC transitions directly into signed Z-set deltas!
+    pub fn apply_cdc_transitions(
+        &mut self,
+        transitions_per_table: &[Vec<(Option<DbspMultiZTuple>, Option<DbspMultiZTuple>)>],
+        next_cursors: Vec<u64>,
+        verify_full_join: bool,
+    ) -> DbspMultiJoinSyncReceipt {
+        let mut deltas = Vec::with_capacity(self.rels.len());
+        let mut total_events = 0usize;
+        for (j, trans) in transitions_per_table.iter().enumerate().take(self.rels.len()) {
+            total_events += trans.len();
+            // Coalesce multiple mutations to the same `row_id` within a single CDC batch
+            let mut net_by_id: BTreeMap<String, Option<DbspMultiZTuple>> = BTreeMap::new();
+            for (old_opt, new_opt) in trans {
+                if let Some(n) = new_opt {
+                    net_by_id.insert(n.row_id.clone(), Some(n.clone()));
+                } else if let Some(o) = old_opt {
+                    net_by_id.insert(o.row_id.clone(), None);
+                }
+            }
+            let mut d_j = Vec::new();
+            for (rid, final_new) in net_by_id {
+                let prev_stored = self.rels[j].by_row_id.get(&rid);
+                match (prev_stored, final_new) {
+                    (None, Some(nt)) => {
+                        d_j.push(DbspMultiZTuple { weight: 1, ..nt });
+                    }
+                    (Some(p), None) => {
+                        d_j.push(DbspMultiZTuple {
+                            row_id: rid,
+                            in_key: p.in_key.clone(),
+                            out_key: p.out_key.clone(),
+                            group_key: p.group_key.clone(),
+                            measure: p.measure,
+                            weight: -p.weight,
+                        });
+                    }
+                    (Some(p), Some(nt)) => {
+                        let unchanged = p.in_key == nt.in_key
+                            && p.out_key == nt.out_key
+                            && p.group_key == nt.group_key
+                            && (p.measure - nt.measure).abs() <= 1e-12
+                            && p.weight == 1;
+                        if !unchanged {
+                            d_j.push(DbspMultiZTuple {
+                                row_id: rid.clone(),
+                                in_key: p.in_key.clone(),
+                                out_key: p.out_key.clone(),
+                                group_key: p.group_key.clone(),
+                                measure: p.measure,
+                                weight: -p.weight,
+                            });
+                            d_j.push(DbspMultiZTuple { weight: 1, ..nt });
+                        }
+                    }
+                    (None, None) => {}
+                }
+            }
+            deltas.push(d_j);
+        }
+        self.cdc_cursors = Some(next_cursors);
+        self.apply_deltas(&deltas, "cdc_zero_scan", total_events, verify_full_join)
+    }
+
+    /// Snapshot diff fallback (used on Epoch 1 seed or inside isolated session sandboxes).
+    pub fn sync_snapshots(
+        &mut self,
+        snapshots: &[Vec<DbspMultiZTuple>],
+        sync_mode: &str,
+        verify_full_join: bool,
+    ) -> DbspMultiJoinSyncReceipt {
+        let mut deltas = Vec::with_capacity(self.rels.len());
+        for (j, snap) in snapshots.iter().enumerate().take(self.rels.len()) {
+            let mut next_map: BTreeMap<String, DbspMultiZTuple> = BTreeMap::new();
+            for t in snap {
+                next_map.insert(t.row_id.clone(), t.clone());
+            }
+            let mut d_j = Vec::new();
+            for (rid, prev) in &self.rels[j].by_row_id {
+                if !next_map.contains_key(rid) {
+                    d_j.push(DbspMultiZTuple {
+                        row_id: rid.clone(),
+                        in_key: prev.in_key.clone(),
+                        out_key: prev.out_key.clone(),
+                        group_key: prev.group_key.clone(),
+                        measure: prev.measure,
+                        weight: -prev.weight,
+                    });
+                }
+            }
+            for (rid, nt) in next_map {
+                if let Some(prev) = self.rels[j].by_row_id.get(&rid) {
+                    let unchanged = prev.in_key == nt.in_key
+                        && prev.out_key == nt.out_key
+                        && prev.group_key == nt.group_key
+                        && (prev.measure - nt.measure).abs() <= 1e-12
+                        && prev.weight == 1;
+                    if !unchanged {
+                        d_j.push(DbspMultiZTuple {
+                            row_id: rid.clone(),
+                            in_key: prev.in_key.clone(),
+                            out_key: prev.out_key.clone(),
+                            group_key: prev.group_key.clone(),
+                            measure: prev.measure,
+                            weight: -prev.weight,
+                        });
+                        d_j.push(DbspMultiZTuple { weight: 1, ..nt });
+                    }
+                } else {
+                    d_j.push(DbspMultiZTuple { weight: 1, ..nt });
+                }
+            }
+            deltas.push(d_j);
+        }
+        self.apply_deltas(&deltas, sync_mode, 0, verify_full_join)
+    }
+
+    pub fn snapshot_groups(&self) -> Vec<DbspGroupAggregate> {
+        self.groups
+            .iter()
+            .filter(|&(_, &(mult, _))| mult != 0)
+            .map(|(gk, &(mult, wsum))| DbspGroupAggregate {
+                group_key: gk.clone(),
+                tuple_multiplicity: mult,
+                weighted_sum: wsum,
+                mean: if mult != 0 {
+                    wsum / (mult as f64)
+                } else {
+                    0.0
+                },
+            })
+            .collect()
+    }
+
+    fn compute_max_abs_error_vs_full_join(&self, ivm_groups: &[DbspGroupAggregate]) -> f64 {
+        let k = self.rels.len();
+        if k < 2 {
+            return 0.0;
+        }
+        let mut full_groups: BTreeMap<String, (i64, f64)> = BTreeMap::new();
+        let mut cur: Vec<(String, String, Vec<f64>, i64)> = self.rels[0]
+            .by_row_id
+            .values()
+            .filter(|r| r.weight != 0)
+            .map(|r| {
+                let g = if self.group_table_idx == 0 {
+                    r.group_key.clone()
+                } else {
+                    String::new()
+                };
+                (r.out_key.clone(), g, vec![r.measure], r.weight)
+            })
+            .collect();
+
+        for step in 1..k {
+            let mut next_cur = Vec::new();
+            for (out_k, g_acc, m_vec, w_acc) in cur {
+                if let Some(bucket) = self.rels[step].by_in_key.get(&out_k) {
+                    for row in bucket.values() {
+                        if row.weight == 0 {
+                            continue;
+                        }
+                        let g_next = if self.group_table_idx == step {
+                            row.group_key.clone()
+                        } else {
+                            g_acc.clone()
+                        };
+                        let mut mv = m_vec.clone();
+                        mv.push(row.measure);
+                        next_cur.push((row.out_key.clone(), g_next, mv, w_acc * row.weight));
+                    }
+                }
+            }
+            cur = next_cur;
+        }
+
+        for (_, gk, mv, w) in cur {
+            if w != 0 {
+                let val = self.combine_measures(&mv);
+                let e = full_groups.entry(gk).or_insert((0, 0.0));
+                e.0 += w;
+                e.1 += (w as f64) * val;
+            }
+        }
+
+        let mut max_err = 0.0f64;
+        let mut ivm_map: BTreeMap<&str, (i64, f64)> = BTreeMap::new();
+        for g in ivm_groups {
+            ivm_map.insert(g.group_key.as_str(), (g.tuple_multiplicity, g.weighted_sum));
+        }
+        for (gk, &(f_mult, f_sum)) in &full_groups {
+            if f_mult == 0 {
+                continue;
+            }
+            let (i_mult, i_sum) = ivm_map.remove(gk.as_str()).unwrap_or((0, 0.0));
+            let err = (f_sum - i_sum).abs().max((f_mult - i_mult).abs() as f64);
+            if err > max_err {
+                max_err = err;
+            }
+        }
+        for (_, (_, i_sum)) in ivm_map {
+            if i_sum.abs() > max_err {
+                max_err = i_sum.abs();
+            }
+        }
+        max_err
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,5 +1441,175 @@ mod tests {
                 .unwrap_or(1.0)
                 < 1e-9
         );
+    }
+
+    #[test]
+    fn test_dbsp_multi_way_3table_telescoping_exactness() {
+        let specs = vec![
+            DbspMultiTableSpec {
+                table: "customers".into(),
+                id_col: "cid".into(),
+                in_join_col: String::new(),
+                out_join_col: "cid".into(),
+                group_col: "segment".into(),
+                measure_col: "tier_mult".into(),
+            },
+            DbspMultiTableSpec {
+                table: "orders".into(),
+                id_col: "oid".into(),
+                in_join_col: "cid".into(),
+                out_join_col: "oid".into(),
+                group_col: String::new(),
+                measure_col: "disc_mult".into(),
+            },
+            DbspMultiTableSpec {
+                table: "lineitems".into(),
+                id_col: "lid".into(),
+                in_join_col: "oid".into(),
+                out_join_col: String::new(),
+                group_col: String::new(),
+                measure_col: "price".into(),
+            },
+        ];
+        let mut sess = DbspMultiWayJoinSession::new(specs, 0, DbspJoinMeasureOp::Product);
+        let c0 = vec![
+            DbspMultiZTuple {
+                row_id: "c1".into(),
+                in_key: String::new(),
+                out_key: "c1".into(),
+                group_key: "ENTERPRISE".into(),
+                measure: 1.1,
+                weight: 1,
+            },
+            DbspMultiZTuple {
+                row_id: "c2".into(),
+                in_key: String::new(),
+                out_key: "c2".into(),
+                group_key: "SMB".into(),
+                measure: 1.0,
+                weight: 1,
+            },
+        ];
+        let o0 = vec![
+            DbspMultiZTuple {
+                row_id: "o1".into(),
+                in_key: "c1".into(),
+                out_key: "o1".into(),
+                group_key: String::new(),
+                measure: 0.9,
+                weight: 1,
+            },
+            DbspMultiZTuple {
+                row_id: "o2".into(),
+                in_key: "c2".into(),
+                out_key: "o2".into(),
+                group_key: String::new(),
+                measure: 0.95,
+                weight: 1,
+            },
+        ];
+        let l0 = vec![
+            DbspMultiZTuple {
+                row_id: "l1".into(),
+                in_key: "o1".into(),
+                out_key: String::new(),
+                group_key: String::new(),
+                measure: 200.0,
+                weight: 1,
+            },
+            DbspMultiZTuple {
+                row_id: "l2".into(),
+                in_key: "o2".into(),
+                out_key: String::new(),
+                group_key: String::new(),
+                measure: 100.0,
+                weight: 1,
+            },
+        ];
+        let r1 = sess.sync_snapshots(&[c0, o0, l0], "snapshot_seed", true);
+        assert!(r1.max_abs_error_vs_full_join.unwrap_or(1.0) < 1e-9);
+
+        // Simultaneously mutate ALL 3 tables in one CDC tick:
+        // - c1 tier_mult updated 1.1 -> 1.25
+        // - o1 reassigned from c1 -> c2 AND o3 inserted for c1
+        // - l1 updated 200 -> 300, l2 deleted, l3 inserted on o3
+        let r2 = sess.apply_cdc_transitions(
+            &[
+                vec![(
+                    None,
+                    Some(DbspMultiZTuple {
+                        row_id: "c1".into(),
+                        in_key: String::new(),
+                        out_key: "c1".into(),
+                        group_key: "ENTERPRISE".into(),
+                        measure: 1.25,
+                        weight: 1,
+                    }),
+                )],
+                vec![
+                    (
+                        None,
+                        Some(DbspMultiZTuple {
+                            row_id: "o1".into(),
+                            in_key: "c2".into(),
+                            out_key: "o1".into(),
+                            group_key: String::new(),
+                            measure: 0.9,
+                            weight: 1,
+                        }),
+                    ),
+                    (
+                        None,
+                        Some(DbspMultiZTuple {
+                            row_id: "o3".into(),
+                            in_key: "c1".into(),
+                            out_key: "o3".into(),
+                            group_key: String::new(),
+                            measure: 0.8,
+                            weight: 1,
+                        }),
+                    ),
+                ],
+                vec![
+                    (
+                        None,
+                        Some(DbspMultiZTuple {
+                            row_id: "l1".into(),
+                            in_key: "o1".into(),
+                            out_key: String::new(),
+                            group_key: String::new(),
+                            measure: 300.0,
+                            weight: 1,
+                        }),
+                    ),
+                    (
+                        Some(DbspMultiZTuple {
+                            row_id: "l2".into(),
+                            in_key: "o2".into(),
+                            out_key: String::new(),
+                            group_key: String::new(),
+                            measure: 100.0,
+                            weight: 1,
+                        }),
+                        None,
+                    ),
+                    (
+                        None,
+                        Some(DbspMultiZTuple {
+                            row_id: "l3".into(),
+                            in_key: "o3".into(),
+                            out_key: String::new(),
+                            group_key: String::new(),
+                            measure: 500.0,
+                            weight: 1,
+                        }),
+                    ),
+                ],
+            ],
+            vec![1, 2, 3],
+            true,
+        );
+        assert_eq!(r2.sync_mode, "cdc_zero_scan");
+        assert!(r2.max_abs_error_vs_full_join.unwrap_or(1.0) < 1e-9);
     }
 }

@@ -6,9 +6,9 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PackageId>OpenIE.JouleDB</PackageId>
-    <Version>0.39.0</Version>
+    <Version>0.40.0</Version>
     <Authors>Open Interface Engineering, Inc.</Authors>
-    <Description>In-tree .NET / C# client SDK for JouleDB v0.39.0 (pre-1.0 preview) — SQL, 59-Format Universal Binary CAS (.psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), Zero-Scan CDC DBSP Join IVM, Grafite/Elias-Fano Succinct Range Filters, Roaring 3-Container Bitmaps, 512-Lane RegExprVM, Abacus Bandit, Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, FlatDirIndex, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
+    <Description>In-tree .NET / C# client SDK for JouleDB v0.40.0 (pre-1.0 preview) — SQL, 67-Format Universal Binary CAS (.mkv/.webm, .avif/.heic, .icc, .vmdk/.vhdx, .sqfs/.snap, .sst/.ldb, .blosc/.b2nd, .cbor/.msgpack, .psd/.psb, .ttf/.otf/.woff2, .mp3, .7z/.xz, .qcow2, .dwg, .bson, .deb/.rpm, .onnx, .fbx, .blend, .orc, .zst, .ogg/.opus, .webp, .class/.dex, .mcap, .las, .ply 3DGS, .ktx2, .usdc OpenUSD, .bam/.bcf, .vcd, .macho, .exe/.dll, .h5/.hdf5, .nc, .pcap, .exr, .avro, .mid, .gguf, .npy, .fits, .nii, .dcm, .gds, .parquet, .arrow, .wasm, .elf, .zip/.usdz, .tar, .jpg, .flac, .tiff, .stl, .step, .mp4, .pdf, .sqlite), FastLanes-1024 Bitpacked Scan, Multi-Way Zero-Scan CDC DBSP Join IVM, Grafite/Elias-Fano Succinct Range Filters, Roaring 3-Container Bitmaps, 512-Lane RegExprVM, Abacus Bandit, Fused ACORN-RaBitQ (1/2/4/8-bit), Incremental GRAPH_PPR_DELTA, FlatDirIndex, Causal SuccessorLocks, 5-Sort WorldCommit, Durable Scholar JMS1 + COSE_Sign1 Receipts, and Energy Receipts.</Description>
     <PackageLicenseExpression>Apache-2.0 OR MIT</PackageLicenseExpression>
     <RepositoryUrl>https://github.com/openIE-dev/jouledb</RepositoryUrl>
   </PropertyGroup>

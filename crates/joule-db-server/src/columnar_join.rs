@@ -15272,32 +15272,161 @@ fn exec_bushy_plan(
                     && rels[probe_ri].rel.col_is_int(&probe_col_vec[dist_pci])
                 {
                     let n_b = branches[0].num_rows;
-                    let mut gmap_pre: FxMap<Vec<BorrowKeyElem<'_>>, u32> =
-                        FxMap::with_capacity_and_hasher(n_b.min(65_536), Default::default());
                     let mut b_row_to_gid: Vec<u32> = Vec::with_capacity(n_b);
                     let mut group_rep_brow: Vec<usize> = Vec::new();
-                    let mut pre_tuple = vec![BVal::Null; n_slots];
-                    let mut key_buf: Vec<BorrowKeyElem<'_>> =
-                        Vec::with_capacity(compiled_groups.len());
-                    for br in 0..n_b {
-                        for &(si_slot, ci) in grp_slot_cis {
-                            pre_tuple[si_slot] = read_col_bval(&branches[0].cols[ci].data, br);
-                        }
-                        key_buf.clear();
-                        for ge in &compiled_groups {
-                            key_buf.push(BorrowKeyElem::from_bval(ge.eval(&pre_tuple)));
-                        }
-                        let gid = if let Some(&id) = gmap_pre.get(&key_buf) {
-                            id
-                        } else {
-                            let id = group_rep_brow.len() as u32;
-                            group_rep_brow.push(br);
-                            gmap_pre.insert(key_buf.clone(), id);
-                            id
-                        };
-                        b_row_to_gid.push(gid);
+
+                    // Zero-hash dense radix pre-grouping when all `compiled_groups` are pure `Branch(0, ci)`
+                    // Text dictionary or small non-negative integer columns (`25 * 150 * 50 = 187,500` in `Q16`!)
+                    enum BcdAxis<'a> {
+                        TextDict { codes: &'a [u32], radix: usize },
+                        SmallInt {
+                            ints: &'a Ints,
+                            nulls: &'a [bool],
+                            lo: i64,
+                            radix: usize,
+                        },
                     }
-                    drop(gmap_pre);
+                    let mut bcd_axes: Vec<BcdAxis<'_>> = Vec::with_capacity(compiled_groups.len());
+                    let mut total_radix = 1usize;
+                    let mut bcd_axes_ok = !compiled_groups.is_empty();
+                    for ge in &compiled_groups {
+                        if !bcd_axes_ok {
+                            break;
+                        }
+                        let JoinExpr::Slot(gs) = *ge else {
+                            bcd_axes_ok = false;
+                            break;
+                        };
+                        let SlotSource::Branch(0, ci) = slot_srcs[gs] else {
+                            bcd_axes_ok = false;
+                            break;
+                        };
+                        match &branches[0].cols[ci].data {
+                            Col::Text(codes, dict) if dict.len() < 4096 => {
+                                let rad = dict.len() + 1;
+                                if let Some(nt) = total_radix.checked_mul(rad)
+                                    && nt <= 1_048_576
+                                {
+                                    total_radix = nt;
+                                    bcd_axes.push(BcdAxis::TextDict {
+                                        codes: codes.as_slice(),
+                                        radix: rad,
+                                    });
+                                } else {
+                                    bcd_axes_ok = false;
+                                }
+                            }
+                            Col::Int(ints, nulls) => {
+                                let mut lo = i64::MAX;
+                                let mut hi = i64::MIN;
+                                let no_n = nulls.is_empty();
+                                for r in 0..n_b {
+                                    if no_n || !nulls[r] {
+                                        let v = ints.at(r);
+                                        if v < lo {
+                                            lo = v;
+                                        }
+                                        if v > hi {
+                                            hi = v;
+                                        }
+                                    }
+                                }
+                                let span = if lo <= hi {
+                                    lo.abs_diff(hi)
+                                } else {
+                                    0
+                                };
+                                if span < 4096 {
+                                    let rad = (span as usize) + 2;
+                                    if let Some(nt) = total_radix.checked_mul(rad)
+                                    && nt <= 1_048_576
+                                    {
+                                        total_radix = nt;
+                                        bcd_axes.push(BcdAxis::SmallInt {
+                                            ints,
+                                            nulls: nulls.as_slice(),
+                                            lo: if lo <= hi { lo } else { 0 },
+                                            radix: rad,
+                                        });
+                                    } else {
+                                        bcd_axes_ok = false;
+                                    }
+                                } else {
+                                    bcd_axes_ok = false;
+                                }
+                            }
+                            _ => {
+                                bcd_axes_ok = false;
+                            }
+                        }
+                    }
+
+                    if bcd_axes_ok {
+                        let mut dense_gid = vec![u32::MAX; total_radix];
+                        for br in 0..n_b {
+                            let mut idx = 0usize;
+                            for ax in &bcd_axes {
+                                match *ax {
+                                    BcdAxis::TextDict { codes, radix } => {
+                                        let c = codes[br];
+                                        let code_u = if (c as usize) >= radix - 1 {
+                                            radix - 1
+                                        } else {
+                                            c as usize
+                                        };
+                                        idx = idx * radix + code_u;
+                                    }
+                                    BcdAxis::SmallInt {
+                                        ints,
+                                        nulls,
+                                        lo,
+                                        radix,
+                                    } => {
+                                        let code_u = if !nulls.is_empty() && nulls[br] {
+                                            radix - 1
+                                        } else {
+                                            (ints.at(br) - lo) as usize
+                                        };
+                                        idx = idx * radix + code_u;
+                                    }
+                                }
+                            }
+                            let g_cached = dense_gid[idx];
+                            let gid = if g_cached != u32::MAX {
+                                g_cached
+                            } else {
+                                let id = group_rep_brow.len() as u32;
+                                group_rep_brow.push(br);
+                                dense_gid[idx] = id;
+                                id
+                            };
+                            b_row_to_gid.push(gid);
+                        }
+                    } else {
+                        let mut gmap_pre: FxMap<Vec<BorrowKeyElem<'_>>, u32> =
+                            FxMap::with_capacity_and_hasher(n_b.min(65_536), Default::default());
+                        let mut pre_tuple = vec![BVal::Null; n_slots];
+                        let mut key_buf: Vec<BorrowKeyElem<'_>> =
+                            Vec::with_capacity(compiled_groups.len());
+                        for br in 0..n_b {
+                            for &(si_slot, ci) in grp_slot_cis {
+                                pre_tuple[si_slot] = read_col_bval(&branches[0].cols[ci].data, br);
+                            }
+                            key_buf.clear();
+                            for ge in &compiled_groups {
+                                key_buf.push(BorrowKeyElem::from_bval(ge.eval(&pre_tuple)));
+                            }
+                            let gid = if let Some(&id) = gmap_pre.get(&key_buf) {
+                                id
+                            } else {
+                                let id = group_rep_brow.len() as u32;
+                                group_rep_brow.push(br);
+                                gmap_pre.insert(key_buf.clone(), id);
+                                id
+                            };
+                            b_row_to_gid.push(gid);
+                        }
+                    }
                     let n_groups = group_rep_brow.len();
                     let saw_group: Vec<std::sync::atomic::AtomicBool> = (0..n_groups)
                         .map(|_| std::sync::atomic::AtomicBool::new(false))
@@ -15309,20 +15438,22 @@ fn exec_bushy_plan(
                         .is_some_and(|(lo, hi)| lo >= 0 && hi <= u32::MAX as i64);
 
                     if use_packed_u64 {
-                        let seg_u64s: Option<Vec<Vec<u64>>> = (0..n_probe_segs)
+                        const BCD_SHARDS: usize = 64;
+                        let seg_sharded: Option<Vec<[Vec<u64>; BCD_SHARDS]>> = (0..n_probe_segs)
                             .into_par_iter()
                             .map(|si| {
+                                let empty_shards = || std::array::from_fn(|_| Vec::new());
                                 let Some((seg, sel)) = rels[probe_ri].rel.load_filtered_segment(
                                     si,
                                     &probe_col_refs,
                                     &local_filters[probe_ri],
                                 )?
                                 else {
-                                    return Some(Vec::new());
+                                    return Some(empty_shards());
                                 };
                                 if sel.is_empty() {
-                                    return Some(Vec::new());
-                                }
+                                    return Some(empty_shards());
+                                };
                                 let tc = seg.tc();
                                 let pcols: Vec<&Col> = probe_col_vec
                                     .iter()
@@ -15336,7 +15467,9 @@ fn exec_bushy_plan(
                                 else {
                                     return None;
                                 };
-                                let mut out_p = Vec::with_capacity(sel.len());
+                                let cap_per = (sel.len() / BCD_SHARDS).max(4);
+                                let mut out_s: [Vec<u64>; BCD_SHARDS] =
+                                    std::array::from_fn(|_| Vec::with_capacity(cap_per));
                                 let k_no_null = k_nulls.is_empty();
                                 let d_no_null = d_nulls.is_empty();
                                 for &r_u32 in &sel {
@@ -15358,29 +15491,59 @@ fn exec_bushy_plan(
                                     if dv < 0 || dv > u32::MAX as i64 {
                                         return None;
                                     }
-                                    out_p.push(((gid as u64) << 32) | (dv as u32 as u64));
+                                    let sh = (gid as usize) & (BCD_SHARDS - 1);
+                                    out_s[sh].push(((gid as u64) << 32) | (dv as u32 as u64));
                                 }
-                                Some(out_p)
+                                Some(out_s)
                             })
                             .collect();
 
-                        if let Some(parts_u64) = seg_u64s {
-                            let total_p: usize = parts_u64.iter().map(Vec::len).sum();
-                            let mut all_p: Vec<u64> = Vec::with_capacity(total_p);
-                            for pv in parts_u64 {
-                                all_p.extend(pv);
-                            }
-                            all_p.par_sort_unstable();
+                        if let Some(parts_sharded) = seg_sharded {
+                            let shard_pairs: Vec<Vec<(usize, i64)>> = (0..BCD_SHARDS)
+                                .into_par_iter()
+                                .map(|sh| {
+                                    let total_sh: usize =
+                                        parts_sharded.iter().map(|arr| arr[sh].len()).sum();
+                                    if total_sh == 0 {
+                                        return Vec::new();
+                                    }
+                                    let mut buf: Vec<u64> = Vec::with_capacity(total_sh);
+                                    for arr in &parts_sharded {
+                                        buf.extend_from_slice(&arr[sh]);
+                                    }
+                                    buf.sort_unstable();
+                                    let mut local_counts: Vec<(usize, i64)> = Vec::new();
+                                    let mut prev = u64::MAX;
+                                    let mut cur_gid = usize::MAX;
+                                    let mut cur_cnt = 0i64;
+                                    for (idx_p, &packed) in buf.iter().enumerate() {
+                                        if idx_p == 0 || packed != prev {
+                                            prev = packed;
+                                            let gid = (packed >> 32) as usize;
+                                            if gid == cur_gid {
+                                                cur_cnt += 1;
+                                            } else {
+                                                if cur_gid != usize::MAX {
+                                                    local_counts.push((cur_gid, cur_cnt));
+                                                }
+                                                cur_gid = gid;
+                                                cur_cnt = 1;
+                                            }
+                                        }
+                                    }
+                                    if cur_gid != usize::MAX {
+                                        local_counts.push((cur_gid, cur_cnt));
+                                    }
+                                    local_counts
+                                })
+                                .collect();
+                            drop(parts_sharded);
                             let mut d_counts = vec![0i64; n_groups];
-                            let mut prev = u64::MAX;
-                            for (idx_p, &packed) in all_p.iter().enumerate() {
-                                if idx_p == 0 || packed != prev {
-                                    let gid = (packed >> 32) as usize;
-                                    d_counts[gid] += 1;
-                                    prev = packed;
+                            for sp in shard_pairs {
+                                for (gid, cnt) in sp {
+                                    d_counts[gid] = cnt;
                                 }
                             }
-                            drop(all_p);
                             let mut out_owned: Vec<Vec<OwnedVal>> = Vec::with_capacity(n_groups);
                             let mut gvals = vec![OwnedVal::Null; compiled_groups.len()];
                             let mut avals = vec![OwnedVal::Null; 1];

@@ -455,6 +455,29 @@ export declare class JouleDBClient {
     hi: number
   ): Promise<Record<string, unknown>>;
   binaryCasDomainSummary(): Promise<Record<string, unknown>>;
+  fastlanesEncode(
+    handle: string,
+    options?: {
+      values?: number[];
+      spec?: string | null;
+      table?: string | null;
+      column?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  fastlanesScan(
+    handle: string,
+    lo: number,
+    hi: number
+  ): Promise<Record<string, unknown>>;
+  dbspMultiJoinSync(
+    session: string,
+    specs: Array<Record<string, unknown>>,
+    options?: {
+      groupTableIdx?: number;
+      measureOp?: string;
+      verifyExact?: boolean;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

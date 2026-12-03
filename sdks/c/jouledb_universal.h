@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.39.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.40.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.39.0"
+#define JOULEDB_SDK_VERSION "0.40.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -596,6 +596,38 @@ static inline int jouledb_range_filter_probe_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/index/range-filter/probe", body, out_buf, out_cap);
+}
+
+/* Encodes a range spec into SIGMOD 2023 FastLanes-1024 16-lane transposed bit-planes on 127.0.0.1:`port`. */
+static inline int jouledb_fastlanes_encode_local(
+    unsigned short port,
+    const char *handle,
+    const char *spec,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!handle) return -1;
+    if (!spec) spec = "";
+    char body[1024];
+    int bn = snprintf(body, sizeof(body), "{\"handle\":\"%s\",\"spec\":\"%s\"}", handle, spec);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/fastlanes/encode", body, out_buf, out_cap);
+}
+
+/* Executes a fused WHERE val BETWEEN lo AND hi + exact i128 SUM scan over a FastLanes-1024 column on 127.0.0.1:`port`. */
+static inline int jouledb_fastlanes_scan_local(
+    unsigned short port,
+    const char *handle,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!handle) return -1;
+    char body[512];
+    int bn = snprintf(body, sizeof(body), "{\"handle\":\"%s\",\"lo\":%lld,\"hi\":%lld}", handle, lo, hi);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/fastlanes/scan", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

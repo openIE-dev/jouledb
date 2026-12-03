@@ -60,6 +60,7 @@ pub mod dbsp;
 pub mod dbsp_join_ivm;
 pub mod execution;
 pub mod executor;
+pub mod fastlanes_bitpack;
 pub mod free_join;
 pub mod functions;
 pub mod geo;

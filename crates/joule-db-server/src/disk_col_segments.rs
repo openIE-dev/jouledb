@@ -1800,14 +1800,8 @@ fn decode_col_payload_selected(
             }
         }
         DiskColKind::Text => {
-            if rows.len() > 32_768 {
+            if rows.len() > 32_768 || rows.len().saturating_mul(4) > seg_len {
                 return decode_col_payload(meta, seg_len, raw, inferred_kind);
-            }
-            if raw.len() >= 9 {
-                let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-                if dict_len <= rows.len().saturating_mul(2).max(64) {
-                    return decode_col_payload(meta, seg_len, raw, inferred_kind);
-                }
             }
         }
         _ => {}
@@ -2108,7 +2102,7 @@ fn decode_col_payload_selected(
         DiskColKind::Text | DiskColKind::Other => {}
     }
 
-    if rows.len() > 32_768 {
+    if rows.len() > 32_768 || rows.len().saturating_mul(4) > seg_len {
         return decode_col_payload(meta, seg_len, raw, inferred_kind);
     }
     if raw.len() < 9 {
@@ -2118,9 +2112,6 @@ fn decode_col_payload_selected(
         ));
     }
     let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-    if dict_len <= rows.len().saturating_mul(2).max(64) {
-        return decode_col_payload(meta, seg_len, raw, inferred_kind);
-    }
     let raw_cw = raw[4];
     let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
     let code_width = raw_cw & 0x7F;
@@ -2166,12 +2157,21 @@ fn decode_col_payload_selected(
 
     let mut codes = vec![NULL_CODE_U32; seg_len];
     let mut compact_dict: Vec<Arc<str>> = Vec::with_capacity(rows.len().min(dict_len));
-    let mut remap: rustc_hash::FxHashMap<u32, u32> =
+    let mut fsst_scratch = Vec::new();
+    let use_flat_remap = dict_len <= 65_536;
+    let mut flat_remap: Vec<u32> = if use_flat_remap {
+        vec![u32::MAX; dict_len]
+    } else {
+        Vec::new()
+    };
+    let mut remap: rustc_hash::FxHashMap<u32, u32> = if use_flat_remap {
+        rustc_hash::FxHashMap::default()
+    } else {
         rustc_hash::FxHashMap::with_capacity_and_hasher(
             rows.len().min(dict_len),
             Default::default(),
-        );
-    let mut fsst_scratch = Vec::new();
+        )
+    };
 
     for &ri_u32 in rows {
         let ri = ri_u32 as usize;
@@ -2202,7 +2202,14 @@ fn decode_col_payload_selected(
             codes[ri] = NULL_CODE_U32;
             continue;
         }
-        if let Some(&nc) = remap.get(&orig_c) {
+        let ci = orig_c as usize;
+        if use_flat_remap && ci < flat_remap.len() {
+            let cached = flat_remap[ci];
+            if cached != u32::MAX {
+                codes[ri] = cached;
+                continue;
+            }
+        } else if let Some(&nc) = remap.get(&orig_c) {
             codes[ri] = nc;
             continue;
         }
@@ -2234,7 +2241,11 @@ fn decode_col_payload_selected(
         };
         let nc = compact_dict.len() as u32;
         compact_dict.push(arc_s);
-        remap.insert(orig_c, nc);
+        if use_flat_remap && di < flat_remap.len() {
+            flat_remap[di] = nc;
+        } else {
+            remap.insert(orig_c, nc);
+        }
         codes[ri] = nc;
     }
     Ok(Col::Text(codes, compact_dict))

@@ -344,7 +344,7 @@ fn build_synthetic_android_dex() -> Vec<u8> {
 async fn test_v038_auto_dbsp_roaring_51_format_cas_and_tpch_e2e() {
     // 1. Verify `124` SOTA MCP tools & Responsive Studio UI (`v0.38.0 · 124 Tools`, `51 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 128);
+    assert_eq!(tools.len(), 132);
     for expected in [
         "dbsp.join_sync_tables",
         "index.roaring_upsert",
@@ -357,10 +357,10 @@ async fn test_v038_auto_dbsp_roaring_51_format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.39.0"));
-    assert!(studio_html.contains("128 Tools"));
-    assert!(studio_html.contains("59 Formats"));
-    assert!(studio_html.contains("59 formats"));
+    assert!(studio_html.contains("v0.40.0"));
+    assert!(studio_html.contains("132 Tools"));
+    assert!(studio_html.contains("67 Formats"));
+    assert!(studio_html.contains("67 formats"));
     assert!(studio_html.contains("DBSP_JOIN_SYNC"));
     assert!(studio_html.contains("ROARING_INTERSECT"));
 
@@ -370,8 +370,8 @@ async fn test_v038_auto_dbsp_roaring_51_format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `51`-Format Zero-Tag Binary CAS (`8` new DCC, ML, Lakehouse, Zstd, Audio, Web & Bytecode formats)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(59));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 59);
+    assert_eq!(catalog["format_count"].as_u64(), Some(67));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 67);
 
     let onnx_bytes = build_synthetic_onnx();
     let (fbx_bytes, fbx_anim_off, fbx_anim_raw) = build_synthetic_fbx7500();

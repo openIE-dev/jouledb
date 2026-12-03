@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.39.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.40.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.39.0"
+const Version = "0.40.0"
 
-// Client connects to a JouleDB v0.39.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.40.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -604,9 +604,47 @@ func (c *Client) RangeFilterProbe(ctx context.Context, name string, lo, hi int64
 	return out, err
 }
 
-// BinaryCasDomainSummary returns the 59-format zero-tag Binary CAS catalog grouped by software domain.
+// BinaryCasDomainSummary returns the 67-format zero-tag Binary CAS catalog grouped by software domain.
 func (c *Client) BinaryCasDomainSummary(ctx context.Context) (map[string]any, error) {
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/world/binary-cas/domain-summary", nil, &out)
+	return out, err
+}
+
+// FastLanesEncode encodes an i64 slice or range spec into SIGMOD 2023 FastLanes-1024 16-lane transposed bit-planes.
+func (c *Client) FastLanesEncode(ctx context.Context, handle string, values []int64, spec string) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/fastlanes/encode", map[string]any{
+		"handle": handle,
+		"values": values,
+		"spec":   spec,
+	}, &out)
+	return out, err
+}
+
+// FastLanesScan executes a fused WHERE val BETWEEN lo AND hi + exact i128 SUM scan over a FastLanes-1024 column.
+func (c *Client) FastLanesScan(ctx context.Context, handle string, lo, hi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/fastlanes/scan", map[string]any{
+		"handle": handle,
+		"lo":     lo,
+		"hi":     hi,
+	}, &out)
+	return out, err
+}
+
+// DbspMultiJoinSync synchronizes a multi-way (2..=6 tables) telescoping zero-scan CDC DBSP Z-Set join + GROUP BY IVM session.
+func (c *Client) DbspMultiJoinSync(ctx context.Context, session string, specs []map[string]any, groupTableIdx int, measureOp string, verifyExact bool) (map[string]any, error) {
+	if measureOp == "" {
+		measureOp = "product"
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/multi-join/sync", map[string]any{
+		"session":         session,
+		"specs":           specs,
+		"group_table_idx": groupTableIdx,
+		"measure_op":      measureOp,
+		"verify_exact":    verifyExact,
+	}, &out)
 	return out, err
 }

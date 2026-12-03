@@ -7082,18 +7082,92 @@ pub fn execute_segmented(
             if !non_raw_where_cols.is_empty() {
                 match cur_sel {
                     None => {
-                        seg_tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
-                        cur_sel = eval_segment_where(&seg_tc, &non_raw_preds)?;
+                        if non_raw_where_cols.len() >= 2 {
+                            let mut step_sel: Option<Vec<u32>> = None;
+                            for &wcol in &non_raw_where_cols {
+                                let col_preds: Vec<Pred> = non_raw_preds
+                                    .iter()
+                                    .filter(|p| match p {
+                                        Pred::Cmp { col, .. }
+                                        | Pred::In { col, .. }
+                                        | Pred::IsNull { col, .. }
+                                        | Pred::Like { col, .. } => *col == wcol,
+                                    })
+                                    .cloned()
+                                    .collect();
+                                match step_sel {
+                                    None => {
+                                        dt.load_columns_into_selected(
+                                            si,
+                                            &[wcol],
+                                            None,
+                                            &mut seg_tc,
+                                        )
+                                        .ok()?;
+                                        step_sel = eval_segment_where(&seg_tc, &col_preds)?;
+                                    }
+                                    Some(rows_prev) => {
+                                        if rows_prev.is_empty() {
+                                            return Some((seg_tc, Some(rows_prev)));
+                                        }
+                                        dt.load_columns_into_selected(
+                                            si,
+                                            &[wcol],
+                                            Some(&rows_prev),
+                                            &mut seg_tc,
+                                        )
+                                        .ok()?;
+                                        step_sel = Some(eval_segment_where_subset(
+                                            &seg_tc, &col_preds, rows_prev,
+                                        )?);
+                                    }
+                                }
+                                if step_sel.as_ref().is_some_and(Vec::is_empty) {
+                                    return Some((seg_tc, step_sel));
+                                }
+                            }
+                            cur_sel = step_sel;
+                        } else {
+                            seg_tc = dt.load_segment_columns(si, &non_raw_where_cols).ok()?;
+                            cur_sel = eval_segment_where(&seg_tc, &non_raw_preds)?;
+                        }
                     }
-                    Some(rows) => {
-                        dt.load_columns_into_selected(
-                            si,
-                            &non_raw_where_cols,
-                            Some(&rows),
-                            &mut seg_tc,
-                        )
-                        .ok()?;
-                        cur_sel = Some(eval_segment_where_subset(&seg_tc, &non_raw_preds, rows)?);
+                    Some(mut rows) => {
+                        if non_raw_where_cols.len() >= 2 {
+                            for &wcol in &non_raw_where_cols {
+                                if rows.is_empty() {
+                                    break;
+                                }
+                                let col_preds: Vec<Pred> = non_raw_preds
+                                    .iter()
+                                    .filter(|p| match p {
+                                        Pred::Cmp { col, .. }
+                                        | Pred::In { col, .. }
+                                        | Pred::IsNull { col, .. }
+                                        | Pred::Like { col, .. } => *col == wcol,
+                                    })
+                                    .cloned()
+                                    .collect();
+                                dt.load_columns_into_selected(
+                                    si,
+                                    &[wcol],
+                                    Some(&rows),
+                                    &mut seg_tc,
+                                )
+                                .ok()?;
+                                rows = eval_segment_where_subset(&seg_tc, &col_preds, rows)?;
+                            }
+                            cur_sel = Some(rows);
+                        } else {
+                            dt.load_columns_into_selected(
+                                si,
+                                &non_raw_where_cols,
+                                Some(&rows),
+                                &mut seg_tc,
+                            )
+                            .ok()?;
+                            cur_sel = Some(eval_segment_where_subset(&seg_tc, &non_raw_preds, rows)?);
+                        }
                     }
                 }
             }
@@ -7985,33 +8059,87 @@ pub fn execute_segmented(
                     FastDictAgg::FloatSum(vc) => {
                         fsums.fill(0.0);
                         fcomps.fill(0.0);
-                        acnts.fill(0);
-                        match &sel {
-                            None => {
-                                for (ri, &g) in grp_ids.iter().enumerate() {
-                                    if let Some(x) = vc.float_at(ri) {
-                                        let s = g as usize;
-                                        acnts[s] += 1;
-                                        neumaier(&mut fsums[s], &mut fcomps[s], x);
+                        if nslots <= 16
+                            && let VCol::Phys(Col::Float(fvals, nulls)) = vc
+                            && nulls.is_empty()
+                        {
+                            match &sel {
+                                None => {
+                                    let mut off = 0usize;
+                                    while off < seg_tc.len {
+                                        let blk = (seg_tc.len - off).min(512);
+                                        let vslice = &fvals[off..off + blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        let mut tile_sums = [0.0f64; 16];
+                                        for (&g, &v) in gslice.iter().zip(vslice.iter()) {
+                                            tile_sums[g as usize] += v;
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(&mut fsums[s], &mut fcomps[s], ts);
+                                            }
+                                        }
+                                        off += blk;
+                                    }
+                                }
+                                Some(rows) => {
+                                    let mut off = 0usize;
+                                    while off < rows.len() {
+                                        let blk = (rows.len() - off).min(512);
+                                        let rslice = &rows[off..off + blk];
+                                        let gslice = &grp_ids[off..off + blk];
+                                        let mut tile_sums = [0.0f64; 16];
+                                        for (&r, &g) in rslice.iter().zip(gslice.iter()) {
+                                            tile_sums[g as usize] += fvals[r as usize];
+                                        }
+                                        for s in 0..nslots {
+                                            let ts = tile_sums[s];
+                                            if ts != 0.0 {
+                                                neumaier(&mut fsums[s], &mut fcomps[s], ts);
+                                            }
+                                        }
+                                        off += blk;
                                     }
                                 }
                             }
-                            Some(rows) => {
-                                for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
-                                    if let Some(x) = vc.float_at(r as usize) {
-                                        let s = g as usize;
-                                        acnts[s] += 1;
-                                        neumaier(&mut fsums[s], &mut fcomps[s], x);
+                            for (slot, &cnt) in slot_cnt.iter().enumerate() {
+                                if cnt > 0 {
+                                    let a = &mut slot_accs[slot * nagg + oi];
+                                    a.count = cnt;
+                                    a.fsum = fsums[slot];
+                                    a.fcomp = fcomps[slot];
+                                }
+                            }
+                        } else {
+                            acnts.fill(0);
+                            match &sel {
+                                None => {
+                                    for (ri, &g) in grp_ids.iter().enumerate() {
+                                        if let Some(x) = vc.float_at(ri) {
+                                            let s = g as usize;
+                                            acnts[s] += 1;
+                                            neumaier(&mut fsums[s], &mut fcomps[s], x);
+                                        }
+                                    }
+                                }
+                                Some(rows) => {
+                                    for (&r, &g) in rows.iter().zip(grp_ids.iter()) {
+                                        if let Some(x) = vc.float_at(r as usize) {
+                                            let s = g as usize;
+                                            acnts[s] += 1;
+                                            neumaier(&mut fsums[s], &mut fcomps[s], x);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        for slot in 0..nslots {
-                            if slot_cnt[slot] > 0 {
-                                let a = &mut slot_accs[slot * nagg + oi];
-                                a.count = acnts[slot];
-                                a.fsum = fsums[slot];
-                                a.fcomp = fcomps[slot];
+                            for slot in 0..nslots {
+                                if slot_cnt[slot] > 0 {
+                                    let a = &mut slot_accs[slot * nagg + oi];
+                                    a.count = acnts[slot];
+                                    a.fsum = fsums[slot];
+                                    a.fcomp = fcomps[slot];
+                                }
                             }
                         }
                     }

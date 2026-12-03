@@ -251,7 +251,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/worlds/formats":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 59, "formats": [{"format": "parquet"}]}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 67, "formats": [{"format": "parquet"}]}).encode("utf-8")
                 )
             elif self.path == "/api/v1/dbsp/cdc-watchers/stats":
                 self.wfile.write(
@@ -259,7 +259,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                 )
             elif self.path == "/api/v1/world/binary-cas/domain-summary":
                 self.wfile.write(
-                    _json.dumps({"ok": True, "format_count": 59, "domain_count": 16}).encode("utf-8")
+                    _json.dumps({"ok": True, "format_count": 67, "domain_count": 16}).encode("utf-8")
                 )
             elif self.path == "/api/v1/oltp/combiner-stats":
                 self.wfile.write(
@@ -400,7 +400,13 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
                     ).encode("utf-8")
                 )
             elif self.path == "/api/v1/worlds/formats":
-                self.wfile.write(_json.dumps({"ok": True, "format_count": 59}).encode("utf-8"))
+                self.wfile.write(_json.dumps({"ok": True, "format_count": 67}).encode("utf-8"))
+            elif self.path == "/api/v1/index/fastlanes/encode":
+                self.wfile.write(_json.dumps({"ok": True, "handle": body["handle"], "receipt": {"block_count": 2, "compression_ratio_vs_i64": 6.4}}).encode("utf-8"))
+            elif self.path == "/api/v1/index/fastlanes/scan":
+                self.wfile.write(_json.dumps({"ok": True, "handle": body["handle"], "receipt": {"match_count": 128, "blocks_skipped_o1": 1}}).encode("utf-8"))
+            elif self.path == "/api/v1/dbsp/multi-join/sync":
+                self.wfile.write(_json.dumps({"ok": True, "session": body["session"], "receipt": {"sync_mode": "cdc_zero_scan", "max_abs_error_vs_full_join": 0.0}}).encode("utf-8"))
             elif self.path == "/api/v1/index/range-filter/build":
                 self.wfile.write(_json.dumps({"ok": True, "name": body["name"], "stats": {"bits_per_key": 12.4, "partition_count": 8}}).encode("utf-8"))
             elif self.path == "/api/v1/index/range-filter/probe":
@@ -472,7 +478,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
     thr = threading.Thread(target=srv.serve_forever, daemon=True)
     thr.start()
     try:
-        assert jouledb.__version__ == "0.39.0"
+        assert jouledb.__version__ == "0.40.0"
         conn = jouledb.connect(f"http://127.0.0.1:{srv.server_port}")
         v = conn.verify_ppd_receipt("d284", "aa" * 32)
         assert v["verified"] is True
@@ -510,7 +516,7 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         mi = conn.world_index_media("w1", path_prefix="/assets")
         assert mi["media_index"]["spans_extracted"] == 4
         fmts = conn.world_list_binary_formats()
-        assert fmts["format_count"] == 59
+        assert fmts["format_count"] == 67
         cas = conn.semantic_lotus_cascade("flux pinning", candidates=[{"id": "doc-1", "text": "flux pinning"}])
         assert cas["receipt"]["oracle_calls_saved_pct"] == 75.0
         fj = conn.free_join("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", relations=[{"name": "edges", "rows": [[1, 2], [2, 3], [3, 4], [4, 1]]}])
@@ -548,7 +554,13 @@ def test_verify_ppd_receipt_and_distinguish_morphic_claims_transport():
         rfp = conn.range_filter_probe("rf_ts", 120, 130)
         assert rfp["receipt"]["pruned_partitions"] == 7
         dom = conn.binary_cas_domain_summary()
-        assert dom["format_count"] == 59
+        assert dom["format_count"] == 67
+        fle = conn.fastlanes_encode("fl_qty", spec="1..2048:1")
+        assert fle["receipt"]["compression_ratio_vs_i64"] > 4.0
+        fls = conn.fastlanes_scan("fl_qty", 100, 227)
+        assert fls["receipt"]["match_count"] == 128
+        dms = conn.dbsp_multi_join_sync("mjs1", specs=[{"table": "customers", "id_col": "id", "in_join_col": "id", "out_join_col": "id", "group_col": "region", "measure_col": "tier"}, {"table": "orders", "id_col": "id", "in_join_col": "cust_id", "out_join_col": "id", "group_col": "region", "measure_col": "amount"}])
+        assert dms["receipt"]["max_abs_error_vs_full_join"] == 0.0
     finally:
         srv.shutdown()
         srv.server_close()

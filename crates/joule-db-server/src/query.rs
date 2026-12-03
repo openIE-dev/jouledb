@@ -314,6 +314,32 @@ pub trait QueryExecutor: Send + Sync {
         ))
     }
 
+    fn encode_fastlanes_from_table(
+        &self,
+        _handle: &str,
+        _table: &str,
+        _column: &str,
+        _session_id: Option<&str>,
+    ) -> Result<joule_db_query::fastlanes_bitpack::FastLanesEncodeReceipt, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "encode_fastlanes_from_table unsupported on this executor",
+        ))
+    }
+
+    fn sync_dbsp_multi_join_tables(
+        &self,
+        _session: &str,
+        _specs: &[joule_db_query::dbsp_join_ivm::DbspMultiTableSpec],
+        _group_table_idx: usize,
+        _measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        _verify_exact: Option<bool>,
+        _session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspMultiJoinSyncReceipt, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "sync_dbsp_multi_join_tables unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -609,6 +635,17 @@ pub struct SotaFrontierRuntime {
         std::sync::RwLock<HashMap<String, joule_db_query::roaring_hybrid::RoaringBitmap32>>,
     pub range_filters: std::sync::RwLock<
         HashMap<String, joule_db_query::range_filter::SegmentedRangeFilterIndex>,
+    >,
+    pub fastlanes_cols:
+        std::sync::RwLock<HashMap<String, joule_db_query::fastlanes_bitpack::FastLanesColumn>>,
+    pub dbsp_multi_join_ivm: std::sync::RwLock<
+        HashMap<
+            String,
+            (
+                joule_db_query::dbsp_join_ivm::DbspMultiWayJoinSession,
+                Option<Vec<(u64, u64)>>,
+            ),
+        >,
     >,
 }
 
@@ -2694,11 +2731,15 @@ impl SimpleQueryExecutor {
                 "Range filter name, table, and column must be non-empty",
             ));
         }
-        let resp = self.execute(&QueryRequest {
-            sql: format!("SELECT {col} FROM {tbl}"),
-            session_id: session_id.map(String::from),
-            ..Default::default()
-        })?;
+        let resp = self.execute_inner_mode(
+            &QueryRequest {
+                sql: format!("SELECT {col} FROM {tbl}"),
+                session_id: session_id.map(String::from),
+                ..Default::default()
+            },
+            Instant::now(),
+            false,
+        )?;
         let mut keys = Vec::with_capacity(resp.rows.len());
         for row in &resp.rows {
             if let Some(cell) = row.first() {
@@ -2724,6 +2765,530 @@ impl SimpleQueryExecutor {
             .unwrap_or_else(|p| p.into_inner());
         wmap.insert(filter_name.trim().to_string(), idx);
         Ok(stats)
+    }
+
+    pub fn encode_fastlanes_from_table_impl(
+        &self,
+        handle: &str,
+        table: &str,
+        column: &str,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::fastlanes_bitpack::FastLanesEncodeReceipt, QueryErrorResponse> {
+        let clean = |raw: &str| -> String {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let tbl = clean(table);
+        let col = clean(column);
+        if handle.trim().is_empty() || tbl.is_empty() || col.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "FastLanes handle, table, and column must be non-empty",
+            ));
+        }
+        let resp = self.execute_inner_mode(
+            &QueryRequest {
+                sql: format!("SELECT {col} FROM {tbl}"),
+                session_id: session_id.map(String::from),
+                ..Default::default()
+            },
+            Instant::now(),
+            false,
+        )?;
+        let mut vals = Vec::with_capacity(resp.rows.len());
+        for row in &resp.rows {
+            if let Some(cell) = row.first()
+                && let Some(iv) = cell
+                    .as_i64()
+                    .or_else(|| cell.as_f64().map(|f| f as i64))
+                    .or_else(|| cell.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            {
+                vals.push(iv);
+            }
+        }
+        let (fl_col, receipt) =
+            joule_db_query::fastlanes_bitpack::FastLanesColumn::encode(handle.trim(), &vals);
+        let mut wmap = self
+            .sota_frontier
+            .fastlanes_cols
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        wmap.insert(handle.trim().to_string(), fl_col);
+        Ok(receipt)
+    }
+
+    pub fn sync_dbsp_multi_join_tables_impl(
+        &self,
+        session: &str,
+        raw_specs: &[joule_db_query::dbsp_join_ivm::DbspMultiTableSpec],
+        group_table_idx: usize,
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspMultiJoinSyncReceipt, QueryErrorResponse> {
+        use joule_db_query::dbsp_join_ivm::{DbspMultiTableSpec, DbspMultiWayJoinSession};
+        if !(2..=6).contains(&raw_specs.len()) {
+            return Err(QueryErrorResponse::execution_error(
+                "DBSP_MULTI_JOIN_SYNC requires between 2 and 6 relation specs",
+            ));
+        }
+        let clean = |raw: &str| -> String {
+            raw.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect()
+        };
+        let specs: Vec<DbspMultiTableSpec> = raw_specs
+            .iter()
+            .map(|s| DbspMultiTableSpec {
+                table: clean(&s.table),
+                id_col: clean(&s.id_col),
+                in_join_col: clean(&s.in_join_col),
+                out_join_col: clean(&s.out_join_col),
+                group_col: clean(&s.group_col),
+                measure_col: clean(&s.measure_col),
+            })
+            .collect();
+        for (i, sp) in specs.iter().enumerate() {
+            if sp.table.is_empty() || sp.id_col.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "Each DBSP_MULTI_JOIN_SYNC relation must specify non-empty `table` and `id_col`",
+                ));
+            }
+            if i > 0 && sp.in_join_col.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "Relations 1..k-1 must specify non-empty `in_join_col`",
+                ));
+            }
+            if i + 1 < specs.len() && sp.out_join_col.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "Relations 0..k-2 must specify non-empty `out_join_col`",
+                ));
+            }
+        }
+        let g_idx = group_table_idx.min(specs.len() - 1);
+        let cdc_eligible = session_id.is_none()
+            && specs
+                .iter()
+                .all(|sp| self.amorphic.get_view(&sp.table).is_none());
+
+        if cdc_eligible {
+            let existing_cursors = {
+                let rreg = self
+                    .sota_frontier
+                    .dbsp_multi_join_ivm
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                rreg.get(session).and_then(|(sess, cur_opt)| {
+                    if sess.specs == specs
+                        && sess.group_table_idx == g_idx
+                        && sess.measure_op == measure_op
+                    {
+                        cur_opt.clone()
+                    } else {
+                        None
+                    }
+                })
+            };
+
+            if let Some(cursors) = existing_cursors
+                && cursors.len() == specs.len()
+            {
+                let mut drained_all = Vec::with_capacity(specs.len());
+                let mut next_ep_seqs = Vec::with_capacity(specs.len());
+                let mut all_ok = true;
+                for (sp, &(ep, seq)) in specs.iter().zip(cursors.iter()) {
+                    if let Some((next_es, trans)) =
+                        self.amorphic.drain_dbsp_multi_cdc_transitions(sp, ep, seq)
+                    {
+                        next_ep_seqs.push(next_es);
+                        drained_all.push(trans);
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                if all_ok {
+                    let mut wreg = self
+                        .sota_frontier
+                        .dbsp_multi_join_ivm
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let (sess, slot_cur) = wreg.entry(session.to_string()).or_insert_with(|| {
+                        (
+                            DbspMultiWayJoinSession::new(specs.clone(), g_idx, measure_op),
+                            None,
+                        )
+                    });
+                    let total_rows: usize = sess.active_row_counts().iter().sum();
+                    let eff_verify = verify_exact.unwrap_or(total_rows <= 3_000);
+                    let next_seqs_only: Vec<u64> = next_ep_seqs.iter().map(|&(_, s)| s).collect();
+                    let receipt =
+                        sess.apply_cdc_transitions(&drained_all, next_seqs_only, eff_verify);
+                    *slot_cur = Some(next_ep_seqs);
+                    return Ok(receipt);
+                }
+            }
+
+            let mut seed_snaps = Vec::with_capacity(specs.len());
+            let mut seed_cursors = Vec::with_capacity(specs.len());
+            for sp in &specs {
+                let (tups, ep_seq) = self
+                    .amorphic
+                    .seed_dbsp_multi_watch_and_tuples(sp)
+                    .map_err(|e| QueryErrorResponse::execution_error(&e.to_string()))?;
+                seed_snaps.push(tups);
+                seed_cursors.push(ep_seq);
+            }
+            let total_seed: usize = seed_snaps.iter().map(Vec::len).sum();
+            let eff_verify = verify_exact.unwrap_or(total_seed <= 3_000);
+            let mut wreg = self
+                .sota_frontier
+                .dbsp_multi_join_ivm
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let mut fresh = DbspMultiWayJoinSession::new(specs, g_idx, measure_op);
+            let receipt = fresh.sync_snapshots(&seed_snaps, "initial_seed_snapshot", eff_verify);
+            wreg.insert(session.to_string(), (fresh, Some(seed_cursors)));
+            return Ok(receipt);
+        }
+
+        // Session-branch fallback via SQL scan
+        let mut snaps = Vec::with_capacity(specs.len());
+        for sp in &specs {
+            let mut cols = vec![sp.id_col.as_str()];
+            if !sp.in_join_col.is_empty() {
+                cols.push(sp.in_join_col.as_str());
+            }
+            if !sp.out_join_col.is_empty() {
+                cols.push(sp.out_join_col.as_str());
+            }
+            if !sp.group_col.is_empty() {
+                cols.push(sp.group_col.as_str());
+            }
+            if !sp.measure_col.is_empty() {
+                cols.push(sp.measure_col.as_str());
+            }
+            let resp = self.execute_inner_mode(
+                &QueryRequest {
+                    sql: format!("SELECT {} FROM {}", cols.join(", "), sp.table),
+                    session_id: session_id.map(String::from),
+                    ..Default::default()
+                },
+                Instant::now(),
+                false,
+            )?;
+            let val_str = |v: Option<&serde_json::Value>| -> String {
+                match v {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::Bool(b)) => b.to_string(),
+                    _ => "NULL".to_string(),
+                }
+            };
+            let mut rel_tups = Vec::with_capacity(resp.rows.len());
+            for r in &resp.rows {
+                let mut pos = 0usize;
+                let row_id = val_str(r.get(pos));
+                pos += 1;
+                let in_key = if sp.in_join_col.is_empty() {
+                    String::new()
+                } else {
+                    let s = val_str(r.get(pos));
+                    pos += 1;
+                    s
+                };
+                let out_key = if sp.out_join_col.is_empty() {
+                    String::new()
+                } else {
+                    let s = val_str(r.get(pos));
+                    pos += 1;
+                    s
+                };
+                let group_key = if sp.group_col.is_empty() {
+                    String::new()
+                } else {
+                    let s = val_str(r.get(pos));
+                    pos += 1;
+                    s
+                };
+                let measure = if sp.measure_col.is_empty() {
+                    1.0
+                } else {
+                    r.get(pos)
+                        .and_then(|v| {
+                            v.as_f64()
+                                .or_else(|| v.as_i64().map(|i| i as f64))
+                                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+                        })
+                        .unwrap_or(0.0)
+                };
+                rel_tups.push(joule_db_query::dbsp_join_ivm::DbspMultiZTuple {
+                    row_id,
+                    in_key,
+                    out_key,
+                    group_key,
+                    measure,
+                    weight: 1,
+                });
+            }
+            snaps.push(rel_tups);
+        }
+        let total_rows: usize = snaps.iter().map(Vec::len).sum();
+        let eff_verify = verify_exact.unwrap_or(total_rows <= 3_000);
+        let mut wreg = self
+            .sota_frontier
+            .dbsp_multi_join_ivm
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let (sess, slot_cur) = wreg.entry(session.to_string()).or_insert_with(|| {
+            (
+                DbspMultiWayJoinSession::new(specs, g_idx, measure_op),
+                None,
+            )
+        });
+        *slot_cur = None;
+        Ok(sess.sync_snapshots(&snaps, "session_snapshot_diff", eff_verify))
+    }
+
+    /// Execute `SIGMOD 2023 FastLanes-1024` Transposed Sub-Byte Integer Scan TVF:
+    /// `SELECT * FROM FASTLANES_SCAN('handle_or_tbl.col', lo, hi)`
+    pub fn try_execute_fastlanes_scan_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "fastlanes_scan")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "FASTLANES_SCAN expects 3 arguments: FASTLANES_SCAN('handle_or_table.col', lo, hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let handle = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse {
+                code: "22P02".to_string(),
+                message: "FASTLANES_SCAN second argument `lo` must be a 64-bit integer".to_string(),
+                line: None,
+                column: None,
+            }));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse {
+                code: "22P02".to_string(),
+                message: "FASTLANES_SCAN third argument `hi` must be a 64-bit integer".to_string(),
+                line: None,
+                column: None,
+            }));
+        };
+
+        let cached_opt = {
+            let rmap = self
+                .sota_frontier
+                .fastlanes_cols
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            rmap.get(handle).map(|col| col.scan_between(lo, hi))
+        };
+        let receipt = if let Some(rcpt) = cached_opt {
+            rcpt
+        } else if let Some((tbl, col)) = handle.split_once('.') {
+            if let Err(e) = self.encode_fastlanes_from_table_impl(handle, tbl, col, session_id) {
+                return Some(Err(e));
+            }
+            let rmap = self
+                .sota_frontier
+                .fastlanes_cols
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            match rmap.get(handle) {
+                Some(fl) => fl.scan_between(lo, hi),
+                None => {
+                    return Some(Err(QueryErrorResponse::execution_error(
+                        "Failed to materialize FastLanes-1024 column",
+                    )));
+                }
+            }
+        } else {
+            return Some(Err(QueryErrorResponse::execution_error(&format!(
+                "FASTLANES_SCAN: column handle '{handle}' is not registered (pass 'table.column' or encode first)"
+            ))));
+        };
+
+        let row = vec![
+            serde_json::json!(receipt.handle),
+            serde_json::json!(receipt.matched_rows as i64),
+            serde_json::json!(receipt.matched_sum as i64),
+            serde_json::json!(receipt.total_blocks as i64),
+            serde_json::json!(receipt.blocks_skipped_disjoint as i64),
+            serde_json::json!(receipt.blocks_full_cover_o1 as i64),
+            serde_json::json!(receipt.blocks_boundary_unpacked as i64),
+            serde_json::json!(receipt.block_skip_or_o1_ratio),
+        ];
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "handle".to_string(),
+                "matched_rows".to_string(),
+                "matched_sum".to_string(),
+                "total_blocks".to_string(),
+                "blocks_skipped".to_string(),
+                "blocks_full_cover_o1".to_string(),
+                "blocks_unpacked".to_string(),
+                "skip_or_o1_ratio".to_string(),
+            ],
+            rows: vec![row],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2023_FastLanes1024_Transposed_Bitpack".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Multi-Way (`2..=6` Tables) Telescoping Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
+    /// `SELECT * FROM DBSP_MULTI_JOIN_SYNC('session', 't0:id0::out0:grp0:val0;t1:id1:in1:out1::val1;...', [group_table_idx], ['product|sum'], ['true|false'])`
+    pub fn try_execute_dbsp_multi_join_sync_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        use joule_db_query::dbsp_join_ivm::{DbspJoinMeasureOp, DbspMultiTableSpec};
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "dbsp_multi_join_sync")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() < 2 || raw_args.len() > 5 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "DBSP_MULTI_JOIN_SYNC expects 2 to 5 arguments: DBSP_MULTI_JOIN_SYNC('session', 'tbl:id:in_k:out_k:grp:val;...', [group_table_idx], ['product|sum'], ['true|false'])".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let sess_name = raw_args[0].trim();
+        let mut specs = Vec::new();
+        for item in raw_args[1].split(';') {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() < 6 {
+                return Some(Err(QueryErrorResponse {
+                    code: "42601".to_string(),
+                    message: format!(
+                        "Invalid relation spec '{item}': expected 6 colon-separated fields 'table:id_col:in_key:out_key:group_col:measure_col'"
+                    ),
+                    line: None,
+                    column: None,
+                }));
+            }
+            specs.push(DbspMultiTableSpec {
+                table: parts[0].trim().to_string(),
+                id_col: parts[1].trim().to_string(),
+                in_join_col: parts[2].trim().to_string(),
+                out_join_col: parts[3].trim().to_string(),
+                group_col: parts[4].trim().to_string(),
+                measure_col: parts[5].trim().to_string(),
+            });
+        }
+        let grp_idx = raw_args
+            .get(2)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mop = raw_args
+            .get(3)
+            .map(|s| DbspJoinMeasureOp::parse_str(s))
+            .unwrap_or_default();
+        let verify_opt = raw_args
+            .get(4)
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Some(true),
+                "false" | "0" | "no" => Some(false),
+                _ => None,
+            });
+        let receipt = match self.sync_dbsp_multi_join_tables_impl(
+            sess_name, &specs, grp_idx, mop, verify_opt, session_id,
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        let sync_mode = receipt.sync_mode.clone();
+        let max_err = receipt.max_abs_error_vs_full_join.unwrap_or(0.0);
+        let total_deltas: i64 = receipt
+            .per_table_deltas_applied
+            .iter()
+            .map(|&n| n as i64)
+            .sum();
+        let rows: Vec<Vec<serde_json::Value>> = receipt
+            .groups
+            .into_iter()
+            .map(|g| {
+                vec![
+                    serde_json::json!(g.group_key),
+                    serde_json::json!(g.tuple_multiplicity),
+                    serde_json::json!(g.weighted_sum),
+                    serde_json::json!(g.mean),
+                    serde_json::json!(receipt.epoch as i64),
+                    serde_json::json!(sync_mode.clone()),
+                    serde_json::json!(total_deltas),
+                    serde_json::json!(receipt.telescoping_join_terms_emitted as i64),
+                    serde_json::json!(max_err),
+                ]
+            })
+            .collect();
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "group_key".to_string(),
+                "multiplicity".to_string(),
+                "weighted_sum".to_string(),
+                "mean".to_string(),
+                "epoch".to_string(),
+                "sync_mode".to_string(),
+                "deltas_applied".to_string(),
+                "telescoping_terms".to_string(),
+                "max_abs_err_vs_full".to_string(),
+            ],
+            rows,
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("VLDB2023_DBSP_MultiWay_Telescoping_CDC_IVM".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
     }
 
     /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
@@ -3547,6 +4112,35 @@ impl QueryExecutor for SimpleQueryExecutor {
             column,
             partition_rows,
             resolution_bits,
+            session_id,
+        )
+    }
+
+    fn encode_fastlanes_from_table(
+        &self,
+        handle: &str,
+        table: &str,
+        column: &str,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::fastlanes_bitpack::FastLanesEncodeReceipt, QueryErrorResponse> {
+        self.encode_fastlanes_from_table_impl(handle, table, column, session_id)
+    }
+
+    fn sync_dbsp_multi_join_tables(
+        &self,
+        session: &str,
+        specs: &[joule_db_query::dbsp_join_ivm::DbspMultiTableSpec],
+        group_table_idx: usize,
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspMultiJoinSyncReceipt, QueryErrorResponse> {
+        self.sync_dbsp_multi_join_tables_impl(
+            session,
+            specs,
+            group_table_idx,
+            measure_op,
+            verify_exact,
             session_id,
         )
     }
@@ -5331,6 +5925,38 @@ impl SimpleQueryExecutor {
                     start,
                 ) {
                     return rf_res;
+                }
+            }
+
+            // Native `SIGMOD 2023 FastLanes-1024` Transposed Sub-Byte Integer Scan TVF (`SELECT * FROM FASTLANES_SCAN(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"fastlanes_scan(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(fl_res) = self.try_execute_fastlanes_scan_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return fl_res;
+                }
+            }
+
+            // Native Multi-Way (`2..=6` Tables) Telescoping Zero-Scan CDC `DBSP` Z-Set Join IVM TVF (`SELECT * FROM DBSP_MULTI_JOIN_SYNC(...)`)
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"dbsp_multi_join_sync(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(mj_res) = self.try_execute_dbsp_multi_join_sync_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return mj_res;
                 }
             }
         }

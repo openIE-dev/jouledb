@@ -320,6 +320,36 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         )
     }
 
+    fn encode_fastlanes_from_table(
+        &self,
+        handle: &str,
+        table: &str,
+        column: &str,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::fastlanes_bitpack::FastLanesEncodeReceipt, QueryErrorResponse> {
+        self.inner
+            .encode_fastlanes_from_table(handle, table, column, session_id)
+    }
+
+    fn sync_dbsp_multi_join_tables(
+        &self,
+        session: &str,
+        specs: &[joule_db_query::dbsp_join_ivm::DbspMultiTableSpec],
+        group_table_idx: usize,
+        measure_op: joule_db_query::dbsp_join_ivm::DbspJoinMeasureOp,
+        verify_exact: Option<bool>,
+        session_id: Option<&str>,
+    ) -> Result<joule_db_query::dbsp_join_ivm::DbspMultiJoinSyncReceipt, QueryErrorResponse> {
+        self.inner.sync_dbsp_multi_join_tables(
+            session,
+            specs,
+            group_table_idx,
+            measure_op,
+            verify_exact,
+            session_id,
+        )
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

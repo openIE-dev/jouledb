@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.39.0"
+__version__ = "0.40.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1671,8 +1671,60 @@ class Connection:
         )
 
     def binary_cas_domain_summary(self) -> Dict[str, Any]:
-        """Return the 59-format zero-tag Binary CAS catalog grouped by software domain."""
+        """Return the 67-format zero-tag Binary CAS catalog grouped by software domain."""
         return self._json_request("GET", "/api/v1/world/binary-cas/domain-summary")
+
+    # ── v0.40.0: FastLanes-1024 Transposed Bitpacking & Multi-Way Zero-Scan CDC DBSP Join IVM ──
+
+    def fastlanes_encode(
+        self,
+        handle: str,
+        values: Optional[List[int]] = None,
+        spec: Optional[str] = None,
+        table: Optional[str] = None,
+        column: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Encode an i64 column or slice into SIGMOD 2023 FastLanes-1024 16-lane transposed bit-planes."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/fastlanes/encode",
+            {
+                "handle": handle,
+                "values": [int(x) for x in (values or [])],
+                "spec": spec,
+                "table": table,
+                "column": column,
+            },
+        )
+
+    def fastlanes_scan(self, handle: str, lo: int, hi: int) -> Dict[str, Any]:
+        """Execute a fused WHERE val BETWEEN lo AND hi + exact i128 SUM scan over a FastLanes-1024 column."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/fastlanes/scan",
+            {"handle": handle, "lo": int(lo), "hi": int(hi)},
+        )
+
+    def dbsp_multi_join_sync(
+        self,
+        session: str,
+        specs: List[Dict[str, Any]],
+        group_table_idx: int = 0,
+        measure_op: str = "product",
+        verify_exact: bool = True,
+    ) -> Dict[str, Any]:
+        """Synchronize a multi-way (2..=6 tables) telescoping zero-scan CDC DBSP Z-Set join + GROUP BY IVM session."""
+        return self._json_request(
+            "POST",
+            "/api/v1/dbsp/multi-join/sync",
+            {
+                "session": session,
+                "specs": specs,
+                "group_table_idx": int(group_table_idx),
+                "measure_op": measure_op,
+                "verify_exact": bool(verify_exact),
+            },
+        )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use
         pass

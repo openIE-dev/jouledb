@@ -1,0 +1,69 @@
+{
+  "benchmark": "jouledb_v040_67format_cas_multiway_cdc_dbsp_fastlanes1024",
+  "version": "0.40.0",
+  "timestamp_utc": "2026-12-02T23:46:12Z",
+  "provenance_posture": "Signed Provenance \u00b7 Self-Checked",
+  "non_arbiter": true,
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_threads": 32,
+    "energy_source": "powermetrics-combined",
+    "energy_evidence": "reported_j",
+    "idle_watts": 50.56,
+    "load_avg_1m": 33.04
+  },
+  "experiment_1_universal_67_format_binary_cas": {
+    "new_v040_formats_verified": [
+      "matroska_webm",
+      "avif_heic",
+      "icc_color_profile",
+      "vmdk_vhdx",
+      "squashfs_image",
+      "rocksdb_sstable",
+      "blosc_zarr_chunk",
+      "cbor_msgpack"
+    ],
+    "total_supported_binary_formats": 67,
+    "files_indexed": 12,
+    "spans_extracted": 36,
+    "index_wall_ms": 2.513,
+    "index_reported_j": 0.19531,
+    "sparse_ebml_sstable_vm_sqfs_inspect_quartet_us": 934.12,
+    "webdav_http206_webm_sst_zero_reassembly_seek_pair_us": 342.17
+  },
+  "experiment_2_multiway_3table_zeroscan_cdc_dbsp_ivm": {
+    "tables_joined": 3,
+    "total_live_rows": 40000,
+    "cust_rows": 2500,
+    "order_rows": 7500,
+    "lineitem_rows": 30000,
+    "live_dml_sync_epochs": 40,
+    "sync_mode": "cdc_zero_scan",
+    "multi_cdc_sync_http_p50_ms": 0.381,
+    "full_3table_sql_join_http_p50_ms": 34.879,
+    "view_refresh_speedup_p50_x": 91.67,
+    "dml_plus_multi_cdc_sync_http_p50_ms": 29.305,
+    "dml_plus_full_3table_sql_join_http_p50_ms": 62.463,
+    "dml_plus_multi_cdc_total_reported_j": 71.7024,
+    "dml_plus_full_3table_sql_join_total_reported_j": 143.6668,
+    "final_max_abs_error_vs_full_3table_sql_join": 5.8e-11
+  },
+  "experiment_3_fastlanes_1024_transposed_bitpack_scan": {
+    "total_rows": 131072,
+    "blocks_1024": 128,
+    "raw_i64_bytes": 1048576,
+    "compressed_bytes": 52224,
+    "compression_ratio_x": 20.08,
+    "avg_bits_per_int": 3.19,
+    "zero_bit_constant_blocks": 32,
+    "queries": 100,
+    "blocks_skipped_or_o1_full_cover_pct": 98.83,
+    "fastlanes_scan_http_p50_ms": 0.13,
+    "raw_sql_between_sum_http_p50_ms": 0.442,
+    "scan_speedup_p50_x": 3.41,
+    "fastlanes_scan_total_reported_j": 1.2082,
+    "raw_sql_between_sum_total_reported_j": 2.2448,
+    "sum_and_count_drift_vs_sql": 0
+  }
+}

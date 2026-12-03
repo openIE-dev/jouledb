@@ -210,12 +210,31 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".bson",
         ".deb",
         ".rpm",
+        ".mkv",
+        ".webm",
+        ".avif",
+        ".heic",
+        ".heif",
+        ".icc",
+        ".icm",
+        ".vmdk",
+        ".vhdx",
+        ".sqfs",
+        ".squashfs",
+        ".snap",
+        ".sst",
+        ".ldb",
+        ".blosc",
+        ".b2nd",
+        ".cbor",
+        ".msgpack",
+        ".mpk",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `59` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `67` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
@@ -278,7 +297,15 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "sevenz_xz", "extensions": [".7z", ".xz"], "domain": "lzma2_archive_compressed_stream", "magic": "7z\\xbc\\xaf\\x27\\x1c | \\xfd7zXZ\\x00" },
         { "format": "zstd_seekable", "extensions": [".zst", ".zstd"], "domain": "compressed_seekable_frames", "magic": "0xfd2fb528 / 0x8f92eab1" },
         { "format": "zip_archive", "extensions": [".zip", ".whl", ".jar", ".apk", ".mcpb", ".usdz", ".epub", ".docx"], "domain": "package_bundle_spatial_usdz", "magic": "PK\\x03\\x04 / PK\\x05\\x06" },
-        { "format": "tar_posix", "extensions": [".tar"], "domain": "oci_layer_webdataset_shard", "magic": "ustar (@257)" }
+        { "format": "tar_posix", "extensions": [".tar"], "domain": "oci_layer_webdataset_shard", "magic": "ustar (@257)" },
+        { "format": "matroska_webm", "extensions": [".mkv", ".webm"], "domain": "video_ebml_matroska_webm", "magic": "\\x1a\\x45\\xdf\\xa3 (EBML)" },
+        { "format": "avif_heic", "extensions": [".avif", ".heic", ".heif"], "domain": "image_hdr_avif_heif_isobmff", "magic": "....ftyp(avif|avis|heic|mif1)" },
+        { "format": "icc_color_profile", "extensions": [".icc", ".icm"], "domain": "color_management_icc_lut", "magic": "acsp (@36)" },
+        { "format": "vmdk_vhdx", "extensions": [".vmdk", ".vhdx"], "domain": "vm_cloud_disk_vmware_hyperv", "magic": "KDMV | vhdxfile" },
+        { "format": "squashfs_image", "extensions": [".sqfs", ".squashfs", ".snap"], "domain": "linux_immutable_rootfs_squashfs", "magic": "hsqs (0x73717368)" },
+        { "format": "rocksdb_sstable", "extensions": [".sst", ".ldb"], "domain": "lsm_kv_sstable_rocksdb_leveldb", "magic": "footer 0xdb4775248b80fb57 | 0x88e241b785f4cff7" },
+        { "format": "blosc_zarr_chunk", "extensions": [".blosc", ".b2nd"], "domain": "scientific_zarr_blosc_superchunk", "magic": "Blosc1/Blosc2 16B header" },
+        { "format": "cbor_msgpack", "extensions": [".cbor", ".msgpack", ".mpk"], "domain": "binary_rpc_iot_cbor_msgpack", "magic": "0xd9d9f7 (CBOR tag 55799) | fixmap/map16" }
     ]);
     let mut all_formats = formats.as_array().cloned().unwrap_or_default();
     if let Some(p2) = formats_part2.as_array() {
@@ -286,7 +313,7 @@ pub fn list_supported_binary_formats() -> JsonValue {
     }
     serde_json::json!({
         "ok": true,
-        "format_count": 59,
+        "format_count": 67,
         "formats": all_formats,
     })
 }
@@ -612,6 +639,15 @@ fn extract_spans_for_world_file(
     if low.ends_with(".qcow2") {
         return extract_qcow2_vmdisk_sparse(world_rt, world, path, max_spans);
     }
+    if low.ends_with(".vmdk") || low.ends_with(".vhdx") {
+        return extract_vmdk_vhdx_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".sqfs") || low.ends_with(".squashfs") || low.ends_with(".snap") {
+        return extract_squashfs_sparse(world_rt, world, path, max_spans);
+    }
+    if low.ends_with(".sst") || low.ends_with(".ldb") {
+        return extract_rocksdb_sstable_sparse(world_rt, world, path, max_spans);
+    }
 
     // Read up to 64 MiB for acoustic/image/CAD/EDA/PDF/Wasm/ELF inspection via sparse range read:
     let Some((bytes, logical_size)) =
@@ -818,6 +854,62 @@ fn extract_spans_for_world_file(
             path,
             max_spans,
         ))
+    } else if low.ends_with(".mkv")
+        || low.ends_with(".webm")
+        || is_matroska_webm_magic(&bytes)
+    {
+        Ok(extract_matroska_webm_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".avif")
+        || low.ends_with(".heic")
+        || low.ends_with(".heif")
+        || is_avif_heic_magic(&bytes)
+    {
+        Ok(extract_avif_heic_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".icc")
+        || low.ends_with(".icm")
+        || is_icc_profile_magic(&bytes)
+    {
+        Ok(extract_icc_color_profile_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".blosc")
+        || low.ends_with(".b2nd")
+        || is_blosc_magic(&bytes, logical_size)
+    {
+        Ok(extract_blosc_zarr_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".cbor")
+        || low.ends_with(".msgpack")
+        || low.ends_with(".mpk")
+        || is_cbor_self_describe_magic(&bytes)
+    {
+        Ok(extract_cbor_msgpack_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if is_vmdk_or_vhdx_magic(&bytes) {
+        extract_vmdk_vhdx_sparse(world_rt, world, path, max_spans)
+    } else if is_squashfs_magic(&bytes) {
+        extract_squashfs_sparse(world_rt, world, path, max_spans)
     } else if is_sevenz_or_xz_magic(&bytes) {
         extract_sevenz_xz_sparse(world_rt, world, path, max_spans)
     } else if is_qcow2_magic(&bytes) {
@@ -977,6 +1069,28 @@ pub fn inspect_world_binary_header(
             "dwg_cad"
         } else if is_deb_or_rpm_magic(&magic_buf) {
             "deb_rpm_pkg"
+        } else if is_matroska_webm_magic(&magic_buf) {
+            "matroska_webm"
+        } else if is_avif_heic_magic(&magic_buf) {
+            "avif_heic"
+        } else if is_icc_profile_magic(&magic_buf) {
+            "icc_color_profile"
+        } else if is_vmdk_or_vhdx_magic(&magic_buf) {
+            "vmdk_vhdx"
+        } else if is_squashfs_magic(&magic_buf) {
+            "squashfs_image"
+        } else if is_blosc_magic(&magic_buf, logical_bytes) {
+            "blosc_zarr_chunk"
+        } else if is_cbor_self_describe_magic(&magic_buf)
+            || path.to_ascii_lowercase().ends_with(".cbor")
+            || path.to_ascii_lowercase().ends_with(".msgpack")
+            || path.to_ascii_lowercase().ends_with(".mpk")
+        {
+            "cbor_msgpack"
+        } else if path.to_ascii_lowercase().ends_with(".sst")
+            || path.to_ascii_lowercase().ends_with(".ldb")
+        {
+            "rocksdb_sstable"
         } else if path.to_ascii_lowercase().ends_with(".bson") {
             "bson_document"
         } else if path.to_ascii_lowercase().ends_with(".onnx") {
@@ -10040,6 +10154,1076 @@ fn extract_deb_rpm_pkg_spans(
             break;
         }
         pos = next;
+    }
+    out
+}
+
+// ── 60. Matroska / WebM EBML Streaming Video Container (`.mkv`, `.webm`) ──────
+
+fn is_matroska_webm_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0..4] == [0x1A, 0x45, 0xDF, 0xA3]
+}
+
+fn read_ebml_vint(bytes: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 == 0 {
+        return None;
+    }
+    let width = b0.leading_zeros() as usize + 1;
+    if width > 8 || pos + width > bytes.len() {
+        return None;
+    }
+    let mask = if keep_marker {
+        0xFFu8
+    } else {
+        0xFFu8 >> width
+    };
+    let mut val = u64::from(b0 & mask);
+    for &b in &bytes[pos + 1..pos + width] {
+        val = (val << 8) | u64::from(b);
+    }
+    Some((val, width))
+}
+
+fn extract_matroska_webm_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if !is_matroska_webm_magic(bytes) || max_spans == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let mut cluster_idx = 0usize;
+    while pos < bytes.len() && out.len() < max_spans {
+        let Some((elem_id, id_w)) = read_ebml_vint(bytes, pos, true) else {
+            break;
+        };
+        let Some((elem_sz, sz_w)) = read_ebml_vint(bytes, pos + id_w, false) else {
+            break;
+        };
+        let hdr_len = id_w + sz_w;
+        let data_start = pos + hdr_len;
+        let unknown_sz = elem_sz == ((1u64 << (7 * sz_w)) - 1);
+        let elem_end = if unknown_sz {
+            bytes.len()
+        } else {
+            data_start.saturating_add(elem_sz as usize).min(bytes.len())
+        };
+
+        match elem_id {
+            0x1A45DFA3 => {
+                let doctype = if bytes[data_start..elem_end]
+                    .windows(4)
+                    .any(|w| w == b"webm")
+                {
+                    "webm"
+                } else {
+                    "matroska"
+                };
+                out.push(RawExtractedSpan {
+                    format: "matroska_webm",
+                    modality: MorphicModality::Video,
+                    modality_label: "video_ebml_header",
+                    label: format!("ebml:header:{doctype}"),
+                    summary_text: format!(
+                        "EBML {doctype} header ({} B) in {path}",
+                        elem_end - pos
+                    ),
+                    byte_start: pos as u64,
+                    byte_end: (elem_end as u64).min(logical_size),
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: vec![(elem_end - pos) as f32],
+                    sensor: Vec::new(),
+                    spatial_xyz: None,
+                    matter_tags: vec![
+                        "medium:matroska_webm".to_string(),
+                        format!("doctype:{doctype}"),
+                    ],
+                });
+                pos = elem_end;
+            }
+            0x18538067 => {
+                // Segment master element: step inside children (`Info`, `Tracks`, `Cluster`, `Cues`)!
+                out.push(RawExtractedSpan {
+                    format: "matroska_webm",
+                    modality: MorphicModality::Video,
+                    modality_label: "video_segment",
+                    label: "ebml:segment".to_string(),
+                    summary_text: format!("Matroska/WebM root Segment ({logical_size} B) in {path}"),
+                    byte_start: pos as u64,
+                    byte_end: logical_size,
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: vec![logical_size as f32],
+                    sensor: Vec::new(),
+                    spatial_xyz: None,
+                    matter_tags: vec!["medium:matroska_webm".to_string()],
+                });
+                pos = data_start;
+            }
+            0x1654AE6B => {
+                out.push(RawExtractedSpan {
+                    format: "matroska_webm",
+                    modality: MorphicModality::Video,
+                    modality_label: "video_tracks",
+                    label: "ebml:tracks".to_string(),
+                    summary_text: format!(
+                        "Matroska/WebM Tracks table ({} B) in {path}",
+                        elem_end - pos
+                    ),
+                    byte_start: pos as u64,
+                    byte_end: (elem_end as u64).min(logical_size),
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: vec![(elem_end - pos) as f32],
+                    sensor: Vec::new(),
+                    spatial_xyz: None,
+                    matter_tags: vec!["medium:matroska_webm".to_string()],
+                });
+                pos = elem_end;
+            }
+            0x1F43B675 => {
+                let t_ms = (cluster_idx as u64) * 1_000;
+                out.push(RawExtractedSpan {
+                    format: "matroska_webm",
+                    modality: MorphicModality::Video,
+                    modality_label: "video_cluster",
+                    label: format!("ebml:cluster:{cluster_idx}"),
+                    summary_text: format!(
+                        "Matroska/WebM media Cluster #{cluster_idx} ({} B) in {path}",
+                        elem_end - pos
+                    ),
+                    byte_start: pos as u64,
+                    byte_end: (elem_end as u64).min(logical_size),
+                    t_start_ms: t_ms,
+                    t_end_ms: t_ms + 1_000,
+                    media_duration_ms: ((cluster_idx + 1) as u64) * 1_000,
+                    spectral: Vec::new(),
+                    visual: vec![cluster_idx as f32, (elem_end - pos) as f32],
+                    sensor: Vec::new(),
+                    spatial_xyz: None,
+                    matter_tags: vec!["medium:matroska_webm".to_string()],
+                });
+                cluster_idx += 1;
+                pos = elem_end;
+            }
+            _ => {
+                if elem_end <= pos {
+                    break;
+                }
+                pos = elem_end;
+            }
+        }
+    }
+    out
+}
+
+// ── 61. AVIF & HEIC / HEIF HDR Image Containers (`.avif`, `.heic`, `.heif`) ───
+
+fn is_avif_heic_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    matches!(
+        &bytes[8..12],
+        b"avif" | b"avis" | b"heic" | b"heix" | b"mif1" | b"msf1"
+    )
+}
+
+fn extract_avif_heic_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" || max_spans == 0 {
+        return Vec::new();
+    }
+    let brand = String::from_utf8_lossy(&bytes[8..12]).trim().to_string();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    // Scan for ISO `ispe` (`ImageSpatialExtentsProperty`: 4B size + "ispe" + 4B ver/flags + u32 width + u32 height)
+    for idx in 0..bytes.len().saturating_sub(16) {
+        if &bytes[idx..idx + 4] == b"ispe" && idx + 16 <= bytes.len() {
+            width = u32::from_be_bytes([
+                bytes[idx + 8],
+                bytes[idx + 9],
+                bytes[idx + 10],
+                bytes[idx + 11],
+            ]);
+            height = u32::from_be_bytes([
+                bytes[idx + 12],
+                bytes[idx + 13],
+                bytes[idx + 14],
+                bytes[idx + 15],
+            ]);
+            break;
+        }
+    }
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= bytes.len() && out.len() < max_spans {
+        let sz32 =
+            u32::from_be_bytes([bytes[pos], bytes[pos + 1], bytes[pos + 2], bytes[pos + 3]]) as u64;
+        let box_type = String::from_utf8_lossy(&bytes[pos + 4..pos + 8]).to_string();
+        let (box_len, hdr_sz) = if sz32 == 1 && pos + 16 <= bytes.len() {
+            let sz64 = u64::from_be_bytes([
+                bytes[pos + 8],
+                bytes[pos + 9],
+                bytes[pos + 10],
+                bytes[pos + 11],
+                bytes[pos + 12],
+                bytes[pos + 13],
+                bytes[pos + 14],
+                bytes[pos + 15],
+            ]);
+            (sz64, 16usize)
+        } else if sz32 == 0 {
+            (logical_size.saturating_sub(pos as u64), 8usize)
+        } else {
+            (sz32, 8usize)
+        };
+        if box_len < hdr_sz as u64 {
+            break;
+        }
+        let end_off = (pos as u64).saturating_add(box_len).min(logical_size);
+        if matches!(box_type.as_str(), "ftyp" | "meta" | "mdat") {
+            let payload_start = if box_type == "mdat" {
+                (pos + hdr_sz) as u64
+            } else {
+                pos as u64
+            };
+            out.push(RawExtractedSpan {
+                format: "avif_heic",
+                modality: MorphicModality::Image,
+                modality_label: "image_hdr_box",
+                label: format!("{brand}:{box_type}"),
+                summary_text: format!(
+                    "AVIF/HEIC ({brand}) '{box_type}' box ({width}x{height}px, {} B) in {path}",
+                    end_off.saturating_sub(payload_start)
+                ),
+                byte_start: payload_start.min(end_off),
+                byte_end: end_off,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: vec![width as f32, height as f32, box_len as f32],
+                sensor: Vec::new(),
+                spatial_xyz: None,
+                matter_tags: vec![
+                    "medium:avif_heic".to_string(),
+                    format!("brand:{brand}"),
+                ],
+            });
+        }
+        let next = pos.saturating_add(box_len as usize);
+        if next <= pos {
+            break;
+        }
+        pos = next;
+    }
+    out
+}
+
+// ── 62. ISO 15076-1 ICC Color Management Profile (`.icc`, `.icm`) ─────────────
+
+fn is_icc_profile_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 132 && &bytes[36..40] == b"acsp"
+}
+
+fn extract_icc_color_profile_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if !is_icc_profile_magic(bytes) || max_spans == 0 {
+        return Vec::new();
+    }
+    let prof_sz = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64;
+    let ver_maj = bytes[8];
+    let dev_class = String::from_utf8_lossy(&bytes[12..16]).trim().to_string();
+    let color_space = String::from_utf8_lossy(&bytes[16..20]).trim().to_string();
+    let pcs = String::from_utf8_lossy(&bytes[20..24]).trim().to_string();
+    let tag_count = u32::from_be_bytes([bytes[128], bytes[129], bytes[130], bytes[131]]) as usize;
+
+    let mut out = vec![RawExtractedSpan {
+        format: "icc_color_profile",
+        modality: MorphicModality::Image,
+        modality_label: "color_profile_header",
+        label: format!("icc:v{ver_maj}:{dev_class}:{color_space}_to_{pcs}"),
+        summary_text: format!(
+            "ICC v{ver_maj} '{dev_class}' color profile ({color_space} -> {pcs}, {tag_count} tags, {prof_sz} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: 128.min(logical_size),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![ver_maj as f32, tag_count as f32, prof_sz as f32],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:icc_color_profile".to_string(),
+            format!("icc_class:{dev_class}"),
+            format!("icc_space:{color_space}"),
+        ],
+    }];
+
+    for ti in 0..tag_count.min(256) {
+        if out.len() >= max_spans {
+            break;
+        }
+        let e_off = 132 + ti * 12;
+        if e_off + 12 > bytes.len() {
+            break;
+        }
+        let sig = String::from_utf8_lossy(&bytes[e_off..e_off + 4])
+            .trim()
+            .to_string();
+        let t_off = u32::from_be_bytes([
+            bytes[e_off + 4],
+            bytes[e_off + 5],
+            bytes[e_off + 6],
+            bytes[e_off + 7],
+        ]) as u64;
+        let t_sz = u32::from_be_bytes([
+            bytes[e_off + 8],
+            bytes[e_off + 9],
+            bytes[e_off + 10],
+            bytes[e_off + 11],
+        ]) as u64;
+        if t_sz > 0 && t_off < logical_size {
+            out.push(RawExtractedSpan {
+                format: "icc_color_profile",
+                modality: MorphicModality::Image,
+                modality_label: "color_lut_tag",
+                label: format!("icc:tag:{sig}"),
+                summary_text: format!("ICC tag '{sig}' ({t_sz} B @ {t_off}) in {path}"),
+                byte_start: t_off,
+                byte_end: t_off.saturating_add(t_sz).min(logical_size),
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: vec![t_sz as f32],
+                sensor: Vec::new(),
+                spatial_xyz: None,
+                matter_tags: vec!["medium:icc_color_profile".to_string()],
+            });
+        }
+    }
+    out
+}
+
+// ── 63. VMware VMDK (`KDMV`) & Hyper-V VHDX (`vhdxfile`) VM Disks ────────────
+
+fn is_vmdk_or_vhdx_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 4 && &bytes[0..4] == b"KDMV")
+        || (bytes.len() >= 8 && &bytes[0..8] == b"vhdxfile")
+}
+
+fn extract_vmdk_vhdx_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((hdr, logical_size)) = world_rt.read_effective_range(world, path, 0, 262_144)? else {
+        return Ok(Vec::new());
+    };
+    if max_spans == 0 || hdr.len() < 64 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    if &hdr[0..4] == b"KDMV" && hdr.len() >= 77 {
+        let ver = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let capacity_sectors = u64::from_le_bytes([
+            hdr[12], hdr[13], hdr[14], hdr[15], hdr[16], hdr[17], hdr[18], hdr[19],
+        ]);
+        let grain_sectors = u64::from_le_bytes([
+            hdr[20], hdr[21], hdr[22], hdr[23], hdr[24], hdr[25], hdr[26], hdr[27],
+        ]);
+        let gd_offset_sectors = u64::from_le_bytes([
+            hdr[56], hdr[57], hdr[58], hdr[59], hdr[60], hdr[61], hdr[62], hdr[63],
+        ]);
+        let over_head_sectors = u64::from_le_bytes([
+            hdr[64], hdr[65], hdr[66], hdr[67], hdr[68], hdr[69], hdr[70], hdr[71],
+        ]);
+        let virtual_bytes = capacity_sectors.saturating_mul(512);
+        out.push(RawExtractedSpan {
+            format: "vmdk_vhdx",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "vm_disk_header",
+            label: format!("vmdk:v{ver}:sparse_header"),
+            summary_text: format!(
+                "VMware VMDK v{ver} SparseExtentHeader (virtual={virtual_bytes} B, grain_sectors={grain_sectors}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: 512.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![virtual_bytes as f32, grain_sectors as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:vmdk_vhdx".to_string(),
+                "vm_format:vmdk".to_string(),
+            ],
+        });
+        let gd_byte = gd_offset_sectors.saturating_mul(512);
+        let data_byte = over_head_sectors.saturating_mul(512);
+        if gd_byte > 0 && gd_byte < logical_size && out.len() < max_spans {
+            let gd_end = data_byte.max(gd_byte + 512).min(logical_size);
+            out.push(RawExtractedSpan {
+                format: "vmdk_vhdx",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "vm_grain_directory",
+                label: "vmdk:grain_directory".to_string(),
+                summary_text: format!("VMware VMDK Grain Directory (@{gd_byte}) in {path}"),
+                byte_start: gd_byte,
+                byte_end: gd_end,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(gd_end - gd_byte) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:vmdk_vhdx".to_string()],
+            });
+        }
+        if data_byte > 0 && data_byte < logical_size && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "vmdk_vhdx",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "vm_grain_extents",
+                label: "vmdk:grain_data".to_string(),
+                summary_text: format!(
+                    "VMware VMDK Grain Data extents ({} B) in {path}",
+                    logical_size - data_byte
+                ),
+                byte_start: data_byte,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - data_byte) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:vmdk_vhdx".to_string()],
+            });
+        }
+        return Ok(out);
+    }
+
+    if hdr.len() >= 8 && &hdr[0..8] == b"vhdxfile" {
+        out.push(RawExtractedSpan {
+            format: "vmdk_vhdx",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "vm_disk_header",
+            label: "vhdx:file_type_identifier".to_string(),
+            summary_text: format!("Microsoft Hyper-V VHDX header ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: 65_536.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:vmdk_vhdx".to_string(),
+                "vm_format:vhdx".to_string(),
+            ],
+        });
+        // Region table 1 at offset 192 KiB (`196_608`): `regi` + u32 crc + u32 entry_count
+        if hdr.len() >= 196_624 && &hdr[196_608..196_612] == b"regi" {
+            let entry_cnt = u32::from_le_bytes([
+                hdr[196_616],
+                hdr[196_617],
+                hdr[196_618],
+                hdr[196_619],
+            ]) as usize;
+            for ei in 0..entry_cnt.min(16) {
+                if out.len() >= max_spans {
+                    break;
+                }
+                let e_off = 196_624 + ei * 32;
+                if e_off + 32 > hdr.len() {
+                    break;
+                }
+                let file_off = u64::from_le_bytes([
+                    hdr[e_off + 16],
+                    hdr[e_off + 17],
+                    hdr[e_off + 18],
+                    hdr[e_off + 19],
+                    hdr[e_off + 20],
+                    hdr[e_off + 21],
+                    hdr[e_off + 22],
+                    hdr[e_off + 23],
+                ]);
+                let reg_len = u32::from_le_bytes([
+                    hdr[e_off + 24],
+                    hdr[e_off + 25],
+                    hdr[e_off + 26],
+                    hdr[e_off + 27],
+                ]) as u64;
+                if reg_len > 0 && file_off < logical_size {
+                    out.push(RawExtractedSpan {
+                        format: "vmdk_vhdx",
+                        modality: MorphicModality::PhysicalSensor,
+                        modality_label: "vm_region_entry",
+                        label: format!("vhdx:region:{ei}"),
+                        summary_text: format!(
+                            "Hyper-V VHDX region #{ei} ({reg_len} B @ {file_off}) in {path}"
+                        ),
+                        byte_start: file_off,
+                        byte_end: file_off.saturating_add(reg_len).min(logical_size),
+                        t_start_ms: 0,
+                        t_end_ms: 0,
+                        media_duration_ms: 0,
+                        spectral: Vec::new(),
+                        visual: Vec::new(),
+                        sensor: vec![reg_len as f32],
+                        spatial_xyz: None,
+                        matter_tags: vec!["medium:vmdk_vhdx".to_string()],
+                    });
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ── 64. SquashFS Linux Immutable RootFS / Snap Image (`.sqfs`, `.squashfs`, `.snap`) ──
+
+fn is_squashfs_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 96 && &bytes[0..4] == b"hsqs"
+}
+
+fn extract_squashfs_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((sb, logical_size)) = world_rt.read_effective_range(world, path, 0, 256)? else {
+        return Ok(Vec::new());
+    };
+    if !is_squashfs_magic(&sb) || max_spans == 0 {
+        return Ok(Vec::new());
+    }
+    let inodes = u32::from_le_bytes([sb[4], sb[5], sb[6], sb[7]]);
+    let block_size = u32::from_le_bytes([sb[12], sb[13], sb[14], sb[15]]);
+    let comp_id = u16::from_le_bytes([sb[20], sb[21]]);
+    let ver_maj = u16::from_le_bytes([sb[28], sb[29]]);
+    let ver_min = u16::from_le_bytes([sb[30], sb[31]]);
+    let bytes_used = u64::from_le_bytes([
+        sb[40], sb[41], sb[42], sb[43], sb[44], sb[45], sb[46], sb[47],
+    ]);
+    let inode_table_start = u64::from_le_bytes([
+        sb[64], sb[65], sb[66], sb[67], sb[68], sb[69], sb[70], sb[71],
+    ]);
+    let dir_table_start = u64::from_le_bytes([
+        sb[72], sb[73], sb[74], sb[75], sb[76], sb[77], sb[78], sb[79],
+    ]);
+    let comp_name = match comp_id {
+        1 => "gzip",
+        2 => "lzma",
+        3 => "lzo",
+        4 => "xz",
+        5 => "lz4",
+        6 => "zstd",
+        _ => "other",
+    };
+
+    let mut out = vec![RawExtractedSpan {
+        format: "squashfs_image",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "rootfs_superblock",
+        label: format!("squashfs:v{ver_maj}.{ver_min}:{comp_name}"),
+        summary_text: format!(
+            "SquashFS v{ver_maj}.{ver_min} ({comp_name}, inodes={inodes}, block={block_size} B, used={bytes_used} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: 96.min(logical_size),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![inodes as f32, block_size as f32, bytes_used as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:squashfs_image".to_string(),
+            format!("codec:{comp_name}"),
+        ],
+    }];
+
+    if inode_table_start > 96 && inode_table_start <= logical_size && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "squashfs_image",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "rootfs_data_blocks",
+            label: "squashfs:data_extents".to_string(),
+            summary_text: format!(
+                "SquashFS compressed file data extents ({} B) in {path}",
+                inode_table_start - 96
+            ),
+            byte_start: 96,
+            byte_end: inode_table_start,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(inode_table_start - 96) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:squashfs_image".to_string()],
+        });
+    }
+    if inode_table_start < logical_size && out.len() < max_spans {
+        let end_meta = if dir_table_start > inode_table_start && dir_table_start <= logical_size {
+            dir_table_start
+        } else {
+            bytes_used.min(logical_size).max(inode_table_start + 1).min(logical_size)
+        };
+        out.push(RawExtractedSpan {
+            format: "squashfs_image",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "rootfs_inode_table",
+            label: "squashfs:inode_table".to_string(),
+            summary_text: format!(
+                "SquashFS metadata inode/directory table (@{inode_table_start}) in {path}"
+            ),
+            byte_start: inode_table_start,
+            byte_end: end_meta,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(end_meta.saturating_sub(inode_table_start)) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:squashfs_image".to_string()],
+        });
+    }
+    Ok(out)
+}
+
+// ── 65. RocksDB / LevelDB / Pebble LSM SSTable (`.sst`, `.ldb`) ──────────────
+
+fn read_uvarint64(bytes: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    let start = pos;
+    while pos < bytes.len() && shift <= 63 {
+        let b = bytes[pos];
+        pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, pos - start));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn extract_rocksdb_sstable_sparse(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<Vec<RawExtractedSpan>, QueryErrorResponse> {
+    let Some((_, logical_size)) = world_rt.read_effective_range(world, path, 0, 16)? else {
+        return Ok(Vec::new());
+    };
+    if logical_size < 48 || max_spans == 0 {
+        return Ok(Vec::new());
+    }
+    let tail_len = 64u64.min(logical_size);
+    let tail_off = logical_size - tail_len;
+    let Some((tail, _)) = world_rt.read_effective_range(world, path, tail_off, tail_len as usize)?
+    else {
+        return Ok(Vec::new());
+    };
+    if tail.len() < 48 {
+        return Ok(Vec::new());
+    }
+    let magic = u64::from_le_bytes([
+        tail[tail.len() - 8],
+        tail[tail.len() - 7],
+        tail[tail.len() - 6],
+        tail[tail.len() - 5],
+        tail[tail.len() - 4],
+        tail[tail.len() - 3],
+        tail[tail.len() - 2],
+        tail[tail.len() - 1],
+    ]);
+    let (engine, handle_start, footer_len) = match magic {
+        0xdb47_7524_8b80_fb57 => {
+            // RocksDB v1..v5 BlockBasedTable: 53-byte footer (`1`B checksum + `40`B handles + `4`B ver + `8`B magic) or legacy 48-byte
+            if tail.len() >= 53 {
+                ("rocksdb", tail.len() - 52, 53u64)
+            } else {
+                ("rocksdb", tail.len() - 48, 48u64)
+            }
+        }
+        0x88e2_41b7_85f4_cff7 => ("leveldb", tail.len() - 48, 48u64),
+        _ => return Ok(Vec::new()),
+    };
+
+    let mut h_pos = handle_start;
+    let (meta_off, w1) = read_uvarint64(&tail, h_pos).unwrap_or((0, 0));
+    h_pos += w1;
+    let (meta_sz, w2) = read_uvarint64(&tail, h_pos).unwrap_or((0, 0));
+    h_pos += w2;
+    let (idx_off, w3) = read_uvarint64(&tail, h_pos).unwrap_or((0, 0));
+    h_pos += w3;
+    let (idx_sz, _) = read_uvarint64(&tail, h_pos).unwrap_or((0, 0));
+
+    let min_handle_off = meta_off.min(idx_off);
+    let data_end = if min_handle_off > 0 {
+        min_handle_off
+    } else {
+        logical_size - footer_len
+    };
+    let mut out = Vec::new();
+    if data_end > 0 {
+        out.push(RawExtractedSpan {
+            format: "rocksdb_sstable",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "sstable_data_blocks",
+            label: format!("{engine}:data_blocks"),
+            summary_text: format!(
+                "{engine} SSTable sorted KV data blocks ({data_end} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: data_end.min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![data_end as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:rocksdb_sstable".to_string(),
+                format!("lsm_engine:{engine}"),
+            ],
+        });
+    }
+    if meta_sz > 0 && meta_off < logical_size && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "rocksdb_sstable",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "sstable_metaindex",
+            label: format!("{engine}:metaindex_block"),
+            summary_text: format!(
+                "{engine} SSTable metaindex/filter handle ({meta_sz} B @ {meta_off}) in {path}"
+            ),
+            byte_start: meta_off,
+            byte_end: meta_off.saturating_add(meta_sz).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![meta_sz as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:rocksdb_sstable".to_string()],
+        });
+    }
+    if idx_sz > 0 && idx_off < logical_size && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "rocksdb_sstable",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "sstable_index",
+            label: format!("{engine}:index_block"),
+            summary_text: format!(
+                "{engine} SSTable key-range index block ({idx_sz} B @ {idx_off}) in {path}"
+            ),
+            byte_start: idx_off,
+            byte_end: idx_off.saturating_add(idx_sz).min(logical_size),
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![idx_sz as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:rocksdb_sstable".to_string()],
+        });
+    }
+    Ok(out)
+}
+
+// ── 66. Blosc1 / Blosc2 Zarr Scientific Compressed Array Chunk (`.blosc`, `.b2nd`) ──
+
+fn is_blosc_magic(bytes: &[u8], logical_size: u64) -> bool {
+    if bytes.len() < 16 {
+        return false;
+    }
+    let ver = bytes[0];
+    let typesize = bytes[3];
+    let nbytes = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as u64;
+    let cbytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as u64;
+    matches!(ver, 1..=5) && typesize > 0 && nbytes > 0 && cbytes == logical_size && cbytes >= 16
+}
+
+fn extract_blosc_zarr_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.len() < 16 || max_spans == 0 {
+        return Vec::new();
+    }
+    let ver = bytes[0];
+    let flags = bytes[2];
+    let typesize = bytes[3];
+    let nbytes = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    let blocksize = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let cbytes = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as u64;
+    if ver == 0 || typesize == 0 || nbytes == 0 {
+        return Vec::new();
+    }
+    let comp_code = flags >> 5;
+    let codec = match comp_code {
+        0 => "blosclz",
+        1 => "lz4",
+        2 => "lz4hc",
+        4 => "zlib",
+        5 => "zstd",
+        _ => "custom",
+    };
+    let mut out = vec![RawExtractedSpan {
+        format: "blosc_zarr_chunk",
+        modality: MorphicModality::PhysicalSensor,
+        modality_label: "zarr_blosc_header",
+        label: format!("blosc:v{ver}:{codec}:ts{typesize}"),
+        summary_text: format!(
+            "Blosc v{ver} ({codec}) Zarr chunk header (nbytes={nbytes}, cbytes={cbytes}, block={blocksize}, typesize={typesize}) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: 16.min(logical_size),
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![nbytes as f32, cbytes as f32, typesize as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:blosc_zarr_chunk".to_string(),
+            format!("codec:{codec}"),
+        ],
+    }];
+    if logical_size > 16 && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "blosc_zarr_chunk",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "zarr_blosc_blocks",
+            label: "blosc:compressed_blocks".to_string(),
+            summary_text: format!(
+                "Blosc compressed ndarray block stream ({} B) in {path}",
+                logical_size - 16
+            ),
+            byte_start: 16,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(logical_size - 16) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:blosc_zarr_chunk".to_string()],
+        });
+    }
+    out
+}
+
+// ── 67. RFC 8949 CBOR & MessagePack Binary RPC / IoT Payloads (`.cbor`, `.msgpack`, `.mpk`) ──
+
+fn is_cbor_self_describe_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && bytes[0..3] == [0xD9, 0xD9, 0xF7]
+}
+
+fn extract_cbor_msgpack_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if bytes.is_empty() || max_spans == 0 {
+        return Vec::new();
+    }
+    let low = path.to_ascii_lowercase();
+    let is_cbor = is_cbor_self_describe_magic(bytes) || low.ends_with(".cbor");
+    let mut out = Vec::new();
+
+    if is_cbor {
+        let body_off = if is_cbor_self_describe_magic(bytes) {
+            3usize
+        } else {
+            0usize
+        };
+        if body_off >= bytes.len() {
+            return out;
+        }
+        let b0 = bytes[body_off];
+        let major = b0 >> 5;
+        let info = b0 & 0x1F;
+        let count_hint = if info < 24 {
+            usize::from(info)
+        } else if info == 24 && body_off + 1 < bytes.len() {
+            usize::from(bytes[body_off + 1])
+        } else {
+            0
+        };
+        out.push(RawExtractedSpan {
+            format: "cbor_msgpack",
+            modality: MorphicModality::Written,
+            modality_label: "binary_document",
+            label: format!("cbor:major{major}:items{count_hint}"),
+            summary_text: format!(
+                "RFC 8949 CBOR document (major={major}, top_items={count_hint}, {logical_size} B) in {path}"
+            ),
+            byte_start: body_off as u64,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![major as f32, count_hint as f32, logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:cbor_msgpack".to_string(),
+                "wire_codec:cbor".to_string(),
+            ],
+        });
+        return out;
+    }
+
+    // MessagePack (`fixmap` `0x80..=0x8f`, `map16` `0xde`, `fixarray` `0x90..=0x9f`)
+    let b0 = bytes[0];
+    let (container_kind, entry_cnt, mut pos) = if (0x80..=0x8F).contains(&b0) {
+        ("fixmap", usize::from(b0 & 0x0F), 1usize)
+    } else if b0 == 0xDE && bytes.len() >= 3 {
+        (
+            "map16",
+            u16::from_be_bytes([bytes[1], bytes[2]]) as usize,
+            3usize,
+        )
+    } else if (0x90..=0x9F).contains(&b0) {
+        ("fixarray", usize::from(b0 & 0x0F), 1usize)
+    } else {
+        ("msgpack_root", 1usize, bytes.len())
+    };
+
+    out.push(RawExtractedSpan {
+        format: "cbor_msgpack",
+        modality: MorphicModality::Written,
+        modality_label: "binary_document",
+        label: format!("msgpack:{container_kind}:{entry_cnt}"),
+        summary_text: format!(
+            "MessagePack {container_kind} document (entries={entry_cnt}, {logical_size} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: logical_size,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![entry_cnt as f32, logical_size as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:cbor_msgpack".to_string(),
+            "wire_codec:msgpack".to_string(),
+        ],
+    });
+
+    // Extract top-level `fixstr` keys inside a MessagePack map when present
+    if container_kind.ends_with("map") {
+        for _ in 0..entry_cnt.min(16) {
+            if out.len() >= max_spans || pos >= bytes.len() {
+                break;
+            }
+            let kb = bytes[pos];
+            if !(0xA0..=0xBF).contains(&kb) {
+                break;
+            }
+            let klen = usize::from(kb & 0x1F);
+            if pos + 1 + klen > bytes.len() {
+                break;
+            }
+            let key_name = String::from_utf8_lossy(&bytes[pos + 1..pos + 1 + klen]).to_string();
+            let val_start = pos + 1 + klen;
+            if val_start >= bytes.len() {
+                break;
+            }
+            let vb = bytes[val_start];
+            let val_len = if vb <= 0x7F || vb >= 0xE0 || matches!(vb, 0xC0 | 0xC2 | 0xC3) {
+                1usize
+            } else if (0xA0..=0xBF).contains(&vb) {
+                1 + usize::from(vb & 0x1F)
+            } else if matches!(vb, 0xCC | 0xD0) {
+                2
+            } else if matches!(vb, 0xCD | 0xD1) {
+                3
+            } else if matches!(vb, 0xCA | 0xCE | 0xD2) {
+                5
+            } else if matches!(vb, 0xCB | 0xCF | 0xD3) {
+                9
+            } else if vb == 0xC4 && val_start + 1 < bytes.len() {
+                2 + usize::from(bytes[val_start + 1])
+            } else {
+                break;
+            };
+            let val_end = val_start.saturating_add(val_len).min(bytes.len());
+            out.push(RawExtractedSpan {
+                format: "cbor_msgpack",
+                modality: MorphicModality::Written,
+                modality_label: "msgpack_field",
+                label: format!("msgpack:field:{key_name}"),
+                summary_text: format!(
+                    "MessagePack field '{key_name}' ({} B) in {path}",
+                    val_end - val_start
+                ),
+                byte_start: val_start as u64,
+                byte_end: (val_end as u64).min(logical_size),
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(val_end - val_start) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:cbor_msgpack".to_string()],
+            });
+            pos = val_end;
+        }
     }
     out
 }
