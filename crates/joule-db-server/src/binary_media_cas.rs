@@ -263,12 +263,35 @@ fn is_supported_binary_media_path(path: &str) -> bool {
         ".srec",
         ".rrd",
         ".wsp",
+        ".pb",
+        ".desc",
+        ".fds",
+        ".pt",
+        ".pth",
+        ".ckpt",
+        ".npz",
+        ".vdb",
+        ".bphys",
+        ".dng",
+        ".cr3",
+        ".arw",
+        ".nef",
+        ".gbr",
+        ".gtl",
+        ".def",
+        ".lef",
+        ".btf",
+        ".bpf",
+        ".rdb",
+        ".aof",
+        ".grib2",
+        ".grb2",
     ]
     .iter()
     .any(|ext| low.ends_with(ext))
 }
 
-/// Returns the machine-readable catalog of all `83` zero-tag binary formats indexed by `BinaryMediaCAS`.
+/// Returns the machine-readable catalog of all `91` zero-tag binary formats indexed by `BinaryMediaCAS`.
 pub fn list_supported_binary_formats() -> JsonValue {
     let formats = serde_json::json!([
         { "format": "wav_pcm", "extensions": [".wav"], "domain": "audio_pcm", "magic": "RIFF....WAVE" },
@@ -347,7 +370,9 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "lmdb_boltdb_kv", "extensions": [".mdb", ".bolt", ".bbolt"], "domain": "embedded_cow_btree_kv_lmdb_boltdb", "magic": "0xbeefc0de | 0xed0cdaed" },
         { "format": "tflite_edge_ml", "extensions": [".tflite"], "domain": "edge_npu_flatbuffers_model", "magic": "....TFL3" },
         { "format": "shapefile_fgb_gis", "extensions": [".shp", ".fgb"], "domain": "vector_gis_spatial_mbr_rtree", "magic": "0x0000270a (9994) | fgb\\x03fgb\\x01" },
-        { "format": "vortex_file", "extensions": [".vortex"], "domain": "cascaded_columnar_lakehouse_vortex", "magic": "VTXF...VTXF" },
+        { "format": "vortex_file", "extensions": [".vortex"], "domain": "cascaded_columnar_lakehouse_vortex", "magic": "VTXF...VTXF" }
+    ]);
+    let formats_part3 = serde_json::json!([
         { "format": "lance_columnar", "extensions": [".lance"], "domain": "multimodal_ai_columnar_lakehouse_lance", "magic": "40B EOF footer ..LANC" },
         { "format": "duckdb_database", "extensions": [".duckdb"], "domain": "embedded_analytical_olap_duckdb", "magic": "8B csum + DUCK + u64_le version" },
         { "format": "coreml_mlmodel", "extensions": [".mlmodel"], "domain": "apple_ane_coreml_protobuf_model", "magic": "0x08 varint specVersion + 0x12 ModelDescription" },
@@ -355,15 +380,26 @@ pub fn list_supported_binary_formats() -> JsonValue {
         { "format": "threemf_ifc_bim", "extensions": [".3mf", ".ifc"], "domain": "additive_manufacturing_3mf_ifc_bim", "magic": "PK..3D/3dmodel.model | ISO-10303-21 FILE_SCHEMA(('IFC..'))" },
         { "format": "capnp_flatbuf_wire", "extensions": [".capnp", ".fb", ".binfb"], "domain": "zerocopy_ipc_capnproto_flatbuffers", "magic": "Cap'n Proto segment framing | FlatBuffers root+vtable" },
         { "format": "intel_hex_srec_uf2", "extensions": [".uf2", ".hex", ".srec"], "domain": "mcu_bootloader_firmware_uf2_ihex_srec", "magic": "UF2\\n (0x0a324655..0x0ab16f30) | :LLAAAATT | S0..S9" },
-        { "format": "rrd_whisper_tsdb", "extensions": [".rrd", ".wsp"], "domain": "ringbuffer_tsdb_rrdtool_whisper", "magic": "RRD\\x00 + 8.642135e130 | Whisper ArchiveInfo[]" }
+        { "format": "rrd_whisper_tsdb", "extensions": [".rrd", ".wsp"], "domain": "ringbuffer_tsdb_rrdtool_whisper", "magic": "RRD\\x00 + 8.642135e130 | Whisper ArchiveInfo[]" },
+        { "format": "protobuf_fds_wire", "extensions": [".pb", ".desc", ".fds"], "domain": "protobuf_descriptor_set_wire_rpc", "magic": "0x0a varint FileDescriptorProto (.proto) | length-delimited wire" },
+        { "format": "torch_npy_npz_ckpt", "extensions": [".pt", ".pth", ".ckpt", ".npz"], "domain": "pytorch_zip_tensor_npz_bundle", "magic": "PK..archive/data.pkl + data/0..K | PK..*.npy (\\x93NUMPY)" },
+        { "format": "blender_bphys_openvdb", "extensions": [".vdb", ".bphys"], "domain": "openvdb_sparse_voxel_vfx_bphysics", "magic": "\\x20BDV\\x00\\x00\\x00\\x00 (0x56424420) | BPHYSICS" },
+        { "format": "camera_raw_dng_cr3", "extensions": [".dng", ".cr3", ".arw", ".nef"], "domain": "cinema_camera_cfa_sensor_raw_dng_cr3", "magic": "TIFF DNGVersion 0xc612 | ....ftypcrx " },
+        { "format": "eda_gerber_odb_lef", "extensions": [".gbr", ".gtl", ".def", ".lef"], "domain": "pcb_gerber_x2_asic_lef_def_eda", "magic": "%FSLAX..*% %MO..*% | VERSION .. MACRO/DIEAREA/COMPONENTS" },
+        { "format": "linux_ebpf_btf", "extensions": [".btf", ".bpf"], "domain": "linux_kernel_ebpf_btf_type_graph", "magic": "0xeb9f / 0x9feb BTF_MAGIC (hdr_len=24)" },
+        { "format": "redis_rdb_aof", "extensions": [".rdb", ".aof"], "domain": "inmemory_kv_snapshot_redis_valkey_rdb_aof", "magic": "REDIS0009..0012 (0xfa/0xfe/0xff) | *<argc>\\r\\n$<len>\\r\\n" },
+        { "format": "fits_healpix_grib2", "extensions": [".grib2", ".grb2"], "domain": "wmo_grib2_numerical_weather_forecast", "magic": "GRIB....\\x02 + u64_be msg_len .. 7777" }
     ]);
     let mut all_formats = formats.as_array().cloned().unwrap_or_default();
     if let Some(p2) = formats_part2.as_array() {
         all_formats.extend(p2.iter().cloned());
     }
+    if let Some(p3) = formats_part3.as_array() {
+        all_formats.extend(p3.iter().cloned());
+    }
     serde_json::json!({
         "ok": true,
-        "format_count": 83,
+        "format_count": 91,
         "formats": all_formats,
     })
 }
@@ -1041,6 +1077,93 @@ fn extract_spans_for_world_file(
         || is_rrd_or_whisper_magic(&bytes, logical_size)
     {
         Ok(extract_rrd_whisper_tsdb_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".vdb")
+        || low.ends_with(".bphys")
+        || is_openvdb_or_bphys_magic(&bytes)
+    {
+        Ok(extract_blender_bphys_openvdb_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".dng")
+        || low.ends_with(".cr3")
+        || low.ends_with(".arw")
+        || low.ends_with(".nef")
+        || is_cr3_or_dng_magic(&bytes)
+    {
+        Ok(extract_camera_raw_dng_cr3_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".gbr")
+        || low.ends_with(".gtl")
+        || low.ends_with(".def")
+        || low.ends_with(".lef")
+        || is_gerber_or_lef_def_magic(&bytes)
+    {
+        Ok(extract_eda_gerber_odb_lef_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".btf")
+        || low.ends_with(".bpf")
+        || is_linux_btf_magic(&bytes)
+    {
+        Ok(extract_linux_ebpf_btf_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".rdb")
+        || low.ends_with(".aof")
+        || is_redis_rdb_or_aof_magic(&bytes)
+    {
+        Ok(extract_redis_rdb_aof_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".grib2")
+        || low.ends_with(".grb2")
+        || is_grib2_magic(&bytes)
+    {
+        Ok(extract_fits_healpix_grib2_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".pt")
+        || low.ends_with(".pth")
+        || low.ends_with(".ckpt")
+        || low.ends_with(".npz")
+        || is_torch_or_npz_zip_magic(&bytes)
+    {
+        Ok(extract_torch_npy_npz_ckpt_spans(
+            &bytes,
+            logical_size,
+            path,
+            max_spans,
+        ))
+    } else if low.ends_with(".pb")
+        || low.ends_with(".desc")
+        || low.ends_with(".fds")
+        || is_protobuf_fds_magic(&bytes)
+    {
+        Ok(extract_protobuf_fds_wire_spans(
             &bytes,
             logical_size,
             path,
@@ -12929,10 +13052,22 @@ pub fn inspect_lakehouse_firmware_bim_spans(
         "world": world,
         "path": norm_path,
         "detected_format": detected_format,
-        "supported_format_catalog_count": 83,
+        "supported_format_catalog_count": 91,
         "span_count": items.len(),
         "spans": items,
     }))
+}
+
+/// Inspect indexed zero-tag binary CAS spans for Protobuf DescriptorSet/Wire, PyTorch/NPZ tensors,
+/// OpenVDB/BPHYSICS volumes, Camera RAW DNG/CR3, Gerber/LEF/DEF EDA, Linux eBPF BTF, Redis RDB/AOF,
+/// and WMO GRIB2 weather cubes (`world.inspect_protobuf_openvdb_ebpf_spans`).
+pub fn inspect_protobuf_openvdb_ebpf_spans(
+    world_rt: &WorldRuntime,
+    world: &str,
+    path: &str,
+    max_spans: usize,
+) -> Result<JsonValue, QueryErrorResponse> {
+    inspect_lakehouse_firmware_bim_spans(world_rt, world, path, max_spans)
 }
 
 // ── 76. Lance Multimodal AI Columnar Lakehouse File (`.lance`) ──
@@ -13586,6 +13721,7 @@ fn extract_threemf_ifc_bim_spans(
     Vec::new()
 }
 
+
 // ── 81. Cap'n Proto & FlatBuffers Zero-Copy Wire Buffers (`.capnp`, `.fb`, `.binfb`) ──
 
 fn parse_capnp_segment_table(bytes: &[u8], logical_size: u64) -> Option<(usize, Vec<u64>)> {
@@ -13794,6 +13930,7 @@ fn extract_capnp_flatbuf_wire_spans(
     }
     Vec::new()
 }
+
 
 // ── 82. MCU Bootloader Firmware: UF2, Intel HEX, & Motorola S-Record (`.uf2`, `.hex`, `.srec`) ──
 
@@ -14159,4 +14296,1002 @@ fn extract_rrd_whisper_tsdb_spans(
         return out;
     }
     Vec::new()
+}
+
+// ── 84. Protocol Buffers FileDescriptorSet & Wire Messages (`.pb`, `.desc`, `.fds`) ──
+
+fn is_protobuf_fds_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || bytes[0] != 0x0A {
+        return false;
+    }
+    let mut pos = 1usize;
+    let Some(msg_len) = read_pb_varint(bytes, &mut pos) else {
+        return false;
+    };
+    let mlen = msg_len as usize;
+    if mlen < 6 || pos.saturating_add(mlen) > bytes.len() {
+        return false;
+    }
+    let inner = &bytes[pos..pos + mlen];
+    if inner.first().copied() != Some(0x0A) {
+        return false;
+    }
+    let mut ipos = 1usize;
+    let Some(slen) = read_pb_varint(inner, &mut ipos) else {
+        return false;
+    };
+    let sl = slen as usize;
+    if sl == 0 || ipos.saturating_add(sl) > inner.len() {
+        return false;
+    }
+    std::str::from_utf8(&inner[ipos..ipos + sl])
+        .map(|s| s.ends_with(".proto"))
+        .unwrap_or(false)
+}
+
+fn extract_protobuf_fds_wire_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() && out.len() < max_spans {
+        let field_start = pos;
+        let Some(tag) = read_pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field_num = tag >> 3;
+        let wire_type = tag & 0x07;
+        if field_num == 0 {
+            break;
+        }
+        match wire_type {
+            0 => {
+                if read_pb_varint(bytes, &mut pos).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if pos.saturating_add(8) > bytes.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some(len_u64) = read_pb_varint(bytes, &mut pos) else {
+                    break;
+                };
+                let len = len_u64 as usize;
+                if pos.saturating_add(len) > bytes.len() {
+                    break;
+                }
+                let slice = &bytes[pos..pos + len];
+                let mut proto_name = format!("field_{field_num}_len_{len}");
+                if field_num == 1 && slice.first().copied() == Some(0x0A) {
+                    let mut ip = 1usize;
+                    if let Some(nl) = read_pb_varint(slice, &mut ip) {
+                        let nlen = nl as usize;
+                        if nlen > 0
+                            && ip.saturating_add(nlen) <= slice.len()
+                            && let Ok(s) = std::str::from_utf8(&slice[ip..ip + nlen])
+                            && s.bytes().all(|c| (0x20..=0x7E).contains(&c))
+                        {
+                            proto_name = s.to_string();
+                        }
+                    }
+                }
+                let b_start = field_start as u64;
+                let b_end = (pos + len) as u64;
+                out.push(RawExtractedSpan {
+                    format: "protobuf_fds_wire",
+                    modality: MorphicModality::Written,
+                    modality_label: "protobuf_descriptor_or_message",
+                    label: format!("protobuf:{proto_name}"),
+                    summary_text: format!(
+                        "Protobuf wire message field #{field_num} '{proto_name}' ({len} B payload) in {path}"
+                    ),
+                    byte_start: b_start,
+                    byte_end: b_end,
+                    t_start_ms: 0,
+                    t_end_ms: 0,
+                    media_duration_ms: 0,
+                    spectral: Vec::new(),
+                    visual: Vec::new(),
+                    sensor: vec![field_num as f32, len as f32],
+                    spatial_xyz: None,
+                    matter_tags: vec![
+                        "medium:protobuf_fds_wire".to_string(),
+                        "wire:protobuf".to_string(),
+                    ],
+                });
+                pos += len;
+            }
+            5 => {
+                if pos.saturating_add(4) > bytes.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+    if out.is_empty() {
+        out.push(RawExtractedSpan {
+            format: "protobuf_fds_wire",
+            modality: MorphicModality::Written,
+            modality_label: "protobuf_wire_blob",
+            label: "protobuf:wire_envelope".to_string(),
+            summary_text: format!("Protobuf binary wire payload ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:protobuf_fds_wire".to_string()],
+        });
+    }
+    out
+}
+
+// ── 85. PyTorch ZIP Tensor Checkpoints & NumPy `.npz` Bundles (`.pt`, `.pth`, `.ckpt`, `.npz`) ──
+
+fn is_torch_or_npz_zip_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 34 || &bytes[0..4] != b"PK\x03\x04" {
+        return false;
+    }
+    let fn_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+    if 30 + fn_len > bytes.len() {
+        return false;
+    }
+    let first_name = String::from_utf8_lossy(&bytes[30..30 + fn_len]);
+    first_name.ends_with(".npy")
+        || first_name.ends_with("/data.pkl")
+        || first_name.ends_with("/version")
+        || first_name.contains("/data/")
+}
+
+fn extract_torch_npy_npz_ckpt_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.len() < 4 {
+        return Vec::new();
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos + 30 <= bytes.len() && out.len() < max_spans {
+        if &bytes[pos..pos + 4] != b"PK\x03\x04" {
+            break;
+        }
+        let comp_method = u16::from_le_bytes([bytes[pos + 8], bytes[pos + 9]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[pos + 18],
+            bytes[pos + 19],
+            bytes[pos + 20],
+            bytes[pos + 21],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            bytes[pos + 22],
+            bytes[pos + 23],
+            bytes[pos + 24],
+            bytes[pos + 25],
+        ]) as u64;
+        let fn_len = u16::from_le_bytes([bytes[pos + 26], bytes[pos + 27]]) as usize;
+        let ex_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
+        let data_start = pos.saturating_add(30).saturating_add(fn_len).saturating_add(ex_len);
+        if data_start > bytes.len() {
+            break;
+        }
+        let entry_name = String::from_utf8_lossy(&bytes[pos + 30..pos + 30 + fn_len]).to_string();
+        let data_end = data_start.saturating_add(comp_size).min(bytes.len());
+        let is_tensor_entry = entry_name.ends_with(".npy")
+            || entry_name.contains("/data/")
+            || entry_name.ends_with("/data.pkl");
+        if is_tensor_entry && data_end > data_start {
+            let kind = if entry_name.ends_with(".npy") {
+                "npz_ndarray"
+            } else if entry_name.ends_with("/data.pkl") {
+                "torch_graph_manifest"
+            } else {
+                "torch_raw_tensor_storage"
+            };
+            out.push(RawExtractedSpan {
+                format: "torch_npy_npz_ckpt",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: kind,
+                label: format!("{kind}:{entry_name}"),
+                summary_text: format!(
+                    "Zero-pickle ML tensor archive entry '{entry_name}' (method={comp_method}, raw={uncomp_size} B) in {path}"
+                ),
+                byte_start: data_start as u64,
+                byte_end: data_end as u64,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![uncomp_size as f32, comp_method as f32],
+                spatial_xyz: None,
+                matter_tags: vec![
+                    "medium:torch_npy_npz_ckpt".to_string(),
+                    format!("ml_entry:{kind}"),
+                ],
+            });
+        }
+        if comp_size == 0 && ex_len == 0 && fn_len == 0 {
+            break;
+        }
+        pos = data_start.saturating_add(comp_size);
+    }
+    if out.is_empty() {
+        out.push(RawExtractedSpan {
+            format: "torch_npy_npz_ckpt",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "torch_checkpoint_envelope",
+            label: "torch_ckpt:header".to_string(),
+            summary_text: format!("PyTorch/NPZ checkpoint container ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:torch_npy_npz_ckpt".to_string()],
+        });
+    }
+    out
+}
+
+// ── 86. OpenVDB Sparse Voxel Grids & Blender `BPHYSICS` Simulation Caches (`.vdb`, `.bphys`) ──
+
+fn is_openvdb_or_bphys_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 8 && bytes[0..8] == [0x20, b'B', b'D', b'V', 0, 0, 0, 0])
+        || bytes.starts_with(b"BPHYSICS")
+}
+
+fn extract_blender_bphys_openvdb_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.len() < 8 {
+        return Vec::new();
+    }
+    // 86a. OpenVDB (`\x20BDV\0\0\0\0` + u32_le file_version + u32_le major + u32_le minor + u8 grid_offsets + 36B UUID)
+    if bytes[0..8] == [0x20, b'B', b'D', b'V', 0, 0, 0, 0] {
+        let fver = if bytes.len() >= 12 {
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
+        } else {
+            0
+        };
+        let lib_maj = if bytes.len() >= 16 {
+            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]])
+        } else {
+            0
+        };
+        let lib_min = if bytes.len() >= 20 {
+            u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]])
+        } else {
+            0
+        };
+        let uuid = if bytes.len() >= 57 {
+            String::from_utf8_lossy(&bytes[21..57]).trim().to_string()
+        } else {
+            "none".to_string()
+        };
+        let hdr_end = 57u64.min(logical_size);
+        let mut out = vec![RawExtractedSpan {
+            format: "blender_bphys_openvdb",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "openvdb_volume_header",
+            label: format!("openvdb:v{fver}:lib{lib_maj}.{lib_min}"),
+            summary_text: format!(
+                "OpenVDB sparse voxel volume header (file_v={fver}, lib={lib_maj}.{lib_min}, uuid={uuid}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: hdr_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![fver as f32, lib_maj as f32, lib_min as f32],
+            spatial_xyz: Some([0.0, 0.0, 0.0]),
+            matter_tags: vec![
+                "medium:blender_bphys_openvdb".to_string(),
+                "vfx:openvdb".to_string(),
+            ],
+        }];
+        if logical_size > hdr_end && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "blender_bphys_openvdb",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "openvdb_sparse_tree_voxels",
+                label: "openvdb:grid_descriptors_and_trees".to_string(),
+                summary_text: format!(
+                    "OpenVDB sparse B+tree voxel grids ({} B) in {path}",
+                    logical_size - hdr_end
+                ),
+                byte_start: hdr_end,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - hdr_end) as f32],
+                spatial_xyz: Some([0.0, 0.0, 0.0]),
+                matter_tags: vec!["medium:blender_bphys_openvdb".to_string()],
+            });
+        }
+        return out;
+    }
+
+    // 86b. Blender `BPHYSICS` (`BPHYSICS` + u32_le flavor + u32_le count + u32_le data_types)
+    if bytes.starts_with(b"BPHYSICS") {
+        let flavor = if bytes.len() >= 12 {
+            u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]])
+        } else {
+            0
+        };
+        let pt_cnt = if bytes.len() >= 16 {
+            u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]])
+        } else {
+            0
+        };
+        let dtype_mask = if bytes.len() >= 20 {
+            u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]])
+        } else {
+            0
+        };
+        let hdr_end = 20u64.min(logical_size);
+        let mut out = vec![RawExtractedSpan {
+            format: "blender_bphys_openvdb",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "bphysics_sim_header",
+            label: format!("bphysics:flavor{flavor}:pts{pt_cnt}"),
+            summary_text: format!(
+                "Blender BPHYSICS simulation cache header (flavor={flavor}, points={pt_cnt}, mask=0x{dtype_mask:x}) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: hdr_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![flavor as f32, pt_cnt as f32, dtype_mask as f32],
+            spatial_xyz: Some([0.0, 0.0, 0.0]),
+            matter_tags: vec![
+                "medium:blender_bphys_openvdb".to_string(),
+                "vfx:bphysics".to_string(),
+            ],
+        }];
+        if logical_size > hdr_end && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "blender_bphys_openvdb",
+                modality: MorphicModality::PhysicalSensor,
+                modality_label: "bphysics_state_frames",
+                label: "bphysics:particle_state_stream".to_string(),
+                summary_text: format!(
+                    "Blender BPHYSICS particle/cloth/smoke state buffer ({} B) in {path}",
+                    logical_size - hdr_end
+                ),
+                byte_start: hdr_end,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - hdr_end) as f32],
+                spatial_xyz: Some([0.0, 0.0, 0.0]),
+                matter_tags: vec!["medium:blender_bphys_openvdb".to_string()],
+            });
+        }
+        return out;
+    }
+    Vec::new()
+}
+
+// ── 87. Cinema & Camera CFA Sensor RAW (`DNG`, `CR3`, `ARW`, `NEF`) ──
+
+fn is_cr3_or_dng_magic(bytes: &[u8]) -> bool {
+    if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
+        return true;
+    }
+    // Check TIFF IFD0 explicitly for Adobe `DNGVersion` tag `0xC612` (`50706`) so standard `.tif` stays `tiff_geotiff`!
+    if bytes.len() >= 20 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
+        let le = &bytes[0..2] == b"II";
+        let r16 = |o: usize| -> u16 {
+            if le {
+                u16::from_le_bytes([bytes[o], bytes[o + 1]])
+            } else {
+                u16::from_be_bytes([bytes[o], bytes[o + 1]])
+            }
+        };
+        let r32 = |o: usize| -> u32 {
+            if le {
+                u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+            } else {
+                u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+            }
+        };
+        let ifd0 = r32(4) as usize;
+        if ifd0 + 2 <= bytes.len() {
+            let n_entries = (r16(ifd0) as usize).min(128);
+            for i in 0..n_entries {
+                let eo = ifd0 + 2 + i * 12;
+                if eo + 12 > bytes.len() {
+                    break;
+                }
+                if r16(eo) == 0xC612 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn extract_camera_raw_dng_cr3_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.len() < 8 {
+        return Vec::new();
+    }
+    // 87a. Canon CR3 (`....ftypcrx ` ISOBMFF boxes)
+    if bytes.len() >= 12 && &bytes[4..12] == b"ftypcrx " {
+        let mut pos = 0usize;
+        let mut out = Vec::new();
+        while pos + 8 <= bytes.len() && out.len() < max_spans {
+            let bsize = u32::from_be_bytes([
+                bytes[pos],
+                bytes[pos + 1],
+                bytes[pos + 2],
+                bytes[pos + 3],
+            ]) as usize;
+            let btype = String::from_utf8_lossy(&bytes[pos + 4..pos + 8]).to_string();
+            let actual_len = if bsize == 0 {
+                bytes.len() - pos
+            } else if bsize == 1 && pos + 16 <= bytes.len() {
+                u64::from_be_bytes([
+                    bytes[pos + 8],
+                    bytes[pos + 9],
+                    bytes[pos + 10],
+                    bytes[pos + 11],
+                    bytes[pos + 12],
+                    bytes[pos + 13],
+                    bytes[pos + 14],
+                    bytes[pos + 15],
+                ]) as usize
+            } else {
+                bsize
+            };
+            if actual_len < 8 {
+                break;
+            }
+            let end = pos.saturating_add(actual_len).min(bytes.len());
+            out.push(RawExtractedSpan {
+                format: "camera_raw_dng_cr3",
+                modality: MorphicModality::Image,
+                modality_label: "cr3_raw_box",
+                label: format!("cr3:{btype}"),
+                summary_text: format!(
+                    "Canon CR3 cinema/camera RAW box '{btype}' ({} B) in {path}",
+                    end - pos
+                ),
+                byte_start: pos as u64,
+                byte_end: end as u64,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: vec![(end - pos) as f32],
+                sensor: Vec::new(),
+                spatial_xyz: None,
+                matter_tags: vec![
+                    "medium:camera_raw_dng_cr3".to_string(),
+                    "camera:cr3".to_string(),
+                ],
+            });
+            pos = end;
+        }
+        return out;
+    }
+
+    // 87b. Adobe DNG / Sony ARW / Nikon NEF TIFF CFA RAW
+    let le = bytes.starts_with(b"II");
+    let mut dng_ver = [0u8; 4];
+    let mut strip_off = 0u32;
+    let mut strip_len = 0u32;
+    if bytes.len() >= 16 && (&bytes[0..4] == b"II*\0" || &bytes[0..4] == b"MM\0*") {
+        let r16 = |o: usize| -> u16 {
+            if le {
+                u16::from_le_bytes([bytes[o], bytes[o + 1]])
+            } else {
+                u16::from_be_bytes([bytes[o], bytes[o + 1]])
+            }
+        };
+        let r32 = |o: usize| -> u32 {
+            if le {
+                u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+            } else {
+                u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+            }
+        };
+        let ifd0 = r32(4) as usize;
+        if ifd0 + 2 <= bytes.len() {
+            let cnt = (r16(ifd0) as usize).min(128);
+            for i in 0..cnt {
+                let eo = ifd0 + 2 + i * 12;
+                if eo + 12 > bytes.len() {
+                    break;
+                }
+                match r16(eo) {
+                    0xC612 => dng_ver.copy_from_slice(&bytes[eo + 8..eo + 12]),
+                    0x0111 => strip_off = r32(eo + 8),
+                    0x0117 => strip_len = r32(eo + 8),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let hdr_end = if strip_off > 0 && u64::from(strip_off) < logical_size {
+        u64::from(strip_off)
+    } else {
+        logical_size
+    };
+    let mut out = vec![RawExtractedSpan {
+        format: "camera_raw_dng_cr3",
+        modality: MorphicModality::Image,
+        modality_label: "dng_cfa_ifd_header",
+        label: format!("dng:v{}.{}.{}.{}", dng_ver[0], dng_ver[1], dng_ver[2], dng_ver[3]),
+        summary_text: format!(
+            "Camera CFA RAW / Adobe DNG IFD0 metadata (dng_version={}.{}.{}.{}, endian={}) in {path}",
+            dng_ver[0],
+            dng_ver[1],
+            dng_ver[2],
+            dng_ver[3],
+            if le { "LE" } else { "BE" }
+        ),
+        byte_start: 0,
+        byte_end: hdr_end,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![dng_ver[0] as f32, dng_ver[1] as f32],
+        sensor: Vec::new(),
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:camera_raw_dng_cr3".to_string(),
+            "camera:dng_cfa".to_string(),
+        ],
+    }];
+    if strip_off > 0 && u64::from(strip_off) < logical_size && out.len() < max_spans {
+        let s_start = u64::from(strip_off);
+        let s_end = if strip_len > 0 {
+            (s_start + u64::from(strip_len)).min(logical_size)
+        } else {
+            logical_size
+        };
+        out.push(RawExtractedSpan {
+            format: "camera_raw_dng_cr3",
+            modality: MorphicModality::Image,
+            modality_label: "dng_cfa_bayer_sensor_strip",
+            label: "dng:cfa_sensor_samples".to_string(),
+            summary_text: format!(
+                "Camera CFA Bayer sensor sample strip ({} B) in {path}",
+                s_end - s_start
+            ),
+            byte_start: s_start,
+            byte_end: s_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![(s_end - s_start) as f32],
+            sensor: Vec::new(),
+            spatial_xyz: None,
+            matter_tags: vec!["medium:camera_raw_dng_cr3".to_string()],
+        });
+    }
+    out
+}
+
+// ── 88. PCB RS-274X Gerber X2 & ASIC Physical-Design LEF/DEF (`.gbr`, `.gtl`, `.def`, `.lef`) ──
+
+fn is_gerber_or_lef_def_magic(bytes: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
+    (head.contains("%FSLA") && (head.contains("%MOIN*%") || head.contains("%MOMM*%")))
+        || (head.contains("VERSION ")
+            && (head.contains("DIEAREA")
+                || head.contains("COMPONENTS")
+                || head.contains("BUSBITCHARS")))
+}
+
+fn extract_eda_gerber_odb_lef_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let is_gerber = text.contains("%FSLA") || path.to_ascii_lowercase().ends_with(".gbr") || path.to_ascii_lowercase().ends_with(".gtl");
+    if is_gerber {
+        let mut ap_cnt = 0usize;
+        let mut draw_cnt = 0usize;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("%ADD") {
+                ap_cnt += 1;
+            } else if t.ends_with("D01*") || t.ends_with("D02*") || t.ends_with("D03*") {
+                draw_cnt += 1;
+            }
+        }
+        return vec![RawExtractedSpan {
+            format: "eda_gerber_odb_lef",
+            modality: MorphicModality::Written,
+            modality_label: "gerber_rs274x_layer",
+            label: format!("gerber:apertures{ap_cnt}_draws{draw_cnt}"),
+            summary_text: format!(
+                "RS-274X / Gerber X2 PCB manufacturing artwork (apertures={ap_cnt}, draws={draw_cnt}, {logical_size} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: vec![ap_cnt as f32, draw_cnt as f32],
+            sensor: Vec::new(),
+            spatial_xyz: Some([0.0, 0.0, 0.0]),
+            matter_tags: vec![
+                "medium:eda_gerber_odb_lef".to_string(),
+                "eda:gerber_x2".to_string(),
+            ],
+        }];
+    }
+
+    let mut macro_or_comp_cnt = 0usize;
+    let mut net_cnt = 0usize;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("MACRO ") || t.starts_with("- ") {
+            macro_or_comp_cnt += 1;
+        }
+        if t.starts_with("NETS ") {
+            if let Some(num_tok) = t.split_whitespace().nth(1)
+                && let Ok(n) = num_tok.parse::<usize>()
+            {
+                net_cnt = n;
+            }
+        }
+    }
+    vec![RawExtractedSpan {
+        format: "eda_gerber_odb_lef",
+        modality: MorphicModality::Written,
+        modality_label: "asic_lef_def_floorplan",
+        label: format!("lef_def:cells{macro_or_comp_cnt}_nets{net_cnt}"),
+        summary_text: format!(
+            "ASIC physical-design LEF/DEF floorplan (cells_or_macros={macro_or_comp_cnt}, nets={net_cnt}, {logical_size} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: logical_size,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: vec![macro_or_comp_cnt as f32, net_cnt as f32],
+        sensor: Vec::new(),
+        spatial_xyz: Some([0.0, 0.0, 0.0]),
+        matter_tags: vec![
+            "medium:eda_gerber_odb_lef".to_string(),
+            "eda:lef_def".to_string(),
+        ],
+    }]
+}
+
+// ── 89. Linux Kernel eBPF BTF (`BPF Type Format`) Type Graphs (`.btf`, `.bpf`) ──
+
+fn is_linux_btf_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 24 {
+        return false;
+    }
+    let magic_le = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let ver = bytes[2];
+    let hdr_len = if magic_le == 0xEB9F {
+        u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+    } else if magic_le == 0x9FEB {
+        u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+    } else {
+        0
+    };
+    ver == 1 && hdr_len >= 24
+}
+
+fn extract_linux_ebpf_btf_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.len() < 24 {
+        return Vec::new();
+    }
+    let le = u16::from_le_bytes([bytes[0], bytes[1]]) == 0xEB9F;
+    let r32 = |o: usize| -> u32 {
+        if le {
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        } else {
+            u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        }
+    };
+    let hdr_len = u64::from(r32(4)).min(logical_size);
+    let type_off = u64::from(r32(8));
+    let type_len = u64::from(r32(12));
+    let str_off = u64::from(r32(16));
+    let str_len = u64::from(r32(20));
+
+    let mut out = Vec::new();
+    let t_start = (hdr_len + type_off).min(logical_size);
+    let t_end = (t_start + type_len).min(logical_size);
+    if t_end > t_start {
+        out.push(RawExtractedSpan {
+            format: "linux_ebpf_btf",
+            modality: MorphicModality::Written,
+            modality_label: "btf_type_graph",
+            label: "btf:types_section".to_string(),
+            summary_text: format!(
+                "Linux eBPF BTF kernel/CO-RE type graph section ({} B) in {path}",
+                t_end - t_start
+            ),
+            byte_start: t_start,
+            byte_end: t_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(t_end - t_start) as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:linux_ebpf_btf".to_string(),
+                "kernel:ebpf_btf".to_string(),
+            ],
+        });
+    }
+    let s_start = (hdr_len + str_off).min(logical_size);
+    let s_end = (s_start + str_len).min(logical_size);
+    if s_end > s_start && out.len() < max_spans {
+        out.push(RawExtractedSpan {
+            format: "linux_ebpf_btf",
+            modality: MorphicModality::Written,
+            modality_label: "btf_string_table",
+            label: "btf:strings_section".to_string(),
+            summary_text: format!(
+                "Linux eBPF BTF symbol/field string table ({} B) in {path}",
+                s_end - s_start
+            ),
+            byte_start: s_start,
+            byte_end: s_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![(s_end - s_start) as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:linux_ebpf_btf".to_string()],
+        });
+    }
+    if out.is_empty() {
+        out.push(RawExtractedSpan {
+            format: "linux_ebpf_btf",
+            modality: MorphicModality::Written,
+            modality_label: "btf_header",
+            label: "btf:header".to_string(),
+            summary_text: format!("Linux eBPF BTF object ({logical_size} B) in {path}"),
+            byte_start: 0,
+            byte_end: logical_size,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![logical_size as f32],
+            spatial_xyz: None,
+            matter_tags: vec!["medium:linux_ebpf_btf".to_string()],
+        });
+    }
+    out
+}
+
+// ── 90. Redis / Valkey `RDB` Snapshots & `AOF` RESP Command Streams (`.rdb`, `.aof`) ──
+
+fn is_redis_rdb_or_aof_magic(bytes: &[u8]) -> bool {
+    (bytes.len() >= 9
+        && &bytes[0..5] == b"REDIS"
+        && bytes[5..9].iter().all(|b| b.is_ascii_digit()))
+        || (bytes.len() >= 14 && bytes[0] == b'*' && bytes[..bytes.len().min(64)].windows(4).any(|w| w == b"\r\n$"))
+}
+
+fn extract_redis_rdb_aof_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    // 90a. Redis / Valkey RDB (`REDIS0009`..`REDIS0012`)
+    if bytes.len() >= 9 && &bytes[0..5] == b"REDIS" {
+        let rdb_ver = String::from_utf8_lossy(&bytes[5..9]).to_string();
+        let footer_start = logical_size.saturating_sub(9).max(9);
+        let mut out = vec![RawExtractedSpan {
+            format: "redis_rdb_aof",
+            modality: MorphicModality::Written,
+            modality_label: "redis_rdb_header_and_keyspace",
+            label: format!("redis_rdb:v{rdb_ver}:keyspace"),
+            summary_text: format!(
+                "Redis/Valkey RDB v{rdb_ver} snapshot header & keyspace ({footer_start} B) in {path}"
+            ),
+            byte_start: 0,
+            byte_end: footer_start,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![footer_start as f32],
+            spatial_xyz: None,
+            matter_tags: vec![
+                "medium:redis_rdb_aof".to_string(),
+                "kv:redis_rdb".to_string(),
+            ],
+        }];
+        if logical_size > footer_start && out.len() < max_spans {
+            out.push(RawExtractedSpan {
+                format: "redis_rdb_aof",
+                modality: MorphicModality::Written,
+                modality_label: "redis_rdb_crc64_eof",
+                label: "redis_rdb:eof_crc64".to_string(),
+                summary_text: format!(
+                    "Redis/Valkey RDB 0xFF EOF marker + 64-bit Jones CRC-64 checksum ({} B) in {path}",
+                    logical_size - footer_start
+                ),
+                byte_start: footer_start,
+                byte_end: logical_size,
+                t_start_ms: 0,
+                t_end_ms: 0,
+                media_duration_ms: 0,
+                spectral: Vec::new(),
+                visual: Vec::new(),
+                sensor: vec![(logical_size - footer_start) as f32],
+                spatial_xyz: None,
+                matter_tags: vec!["medium:redis_rdb_aof".to_string()],
+            });
+        }
+        return out;
+    }
+
+    // 90b. Redis RESP Append-Only File (`.aof`)
+    let cmd_cnt = bytes.iter().filter(|&&b| b == b'*').count();
+    vec![RawExtractedSpan {
+        format: "redis_rdb_aof",
+        modality: MorphicModality::Written,
+        modality_label: "redis_aof_resp_stream",
+        label: format!("redis_aof:approx_{cmd_cnt}_frames"),
+        summary_text: format!(
+            "Redis/Valkey RESP Append-Only File command log (approx_arrays={cmd_cnt}, {logical_size} B) in {path}"
+        ),
+        byte_start: 0,
+        byte_end: logical_size,
+        t_start_ms: 0,
+        t_end_ms: 0,
+        media_duration_ms: 0,
+        spectral: Vec::new(),
+        visual: Vec::new(),
+        sensor: vec![cmd_cnt as f32, logical_size as f32],
+        spatial_xyz: None,
+        matter_tags: vec![
+            "medium:redis_rdb_aof".to_string(),
+            "kv:redis_aof".to_string(),
+        ],
+    }]
+}
+
+// ── 91. WMO GRIB Edition 2 Numerical Weather & Climate Forecast Cubes (`.grib2`, `.grb2`) ──
+
+fn is_grib2_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && &bytes[0..4] == b"GRIB" && bytes[7] == 2
+}
+
+fn extract_fits_healpix_grib2_spans(
+    bytes: &[u8],
+    logical_size: u64,
+    path: &str,
+    max_spans: usize,
+) -> Vec<RawExtractedSpan> {
+    if max_spans == 0 || bytes.len() < 16 {
+        return Vec::new();
+    }
+    let mut pos = 0usize;
+    let mut msg_idx = 0usize;
+    let mut out = Vec::new();
+    while pos + 16 <= bytes.len() && out.len() < max_spans {
+        if &bytes[pos..pos + 4] != b"GRIB" {
+            break;
+        }
+        let discipline = bytes[pos + 6];
+        let edition = bytes[pos + 7];
+        let msg_len = u64::from_be_bytes([
+            bytes[pos + 8],
+            bytes[pos + 9],
+            bytes[pos + 10],
+            bytes[pos + 11],
+            bytes[pos + 12],
+            bytes[pos + 13],
+            bytes[pos + 14],
+            bytes[pos + 15],
+        ]);
+        if msg_len < 16 {
+            break;
+        }
+        let b_start = pos as u64;
+        let b_end = b_start.saturating_add(msg_len).min(logical_size);
+        out.push(RawExtractedSpan {
+            format: "fits_healpix_grib2",
+            modality: MorphicModality::PhysicalSensor,
+            modality_label: "grib2_meteorological_field",
+            label: format!("grib2:msg{msg_idx}:ed{edition}_disc{discipline}"),
+            summary_text: format!(
+                "WMO GRIB{edition} meteorological forecast cube message #{msg_idx} (discipline={discipline}, {} B) in {path}",
+                b_end - b_start
+            ),
+            byte_start: b_start,
+            byte_end: b_end,
+            t_start_ms: 0,
+            t_end_ms: 0,
+            media_duration_ms: 0,
+            spectral: Vec::new(),
+            visual: Vec::new(),
+            sensor: vec![edition as f32, discipline as f32, (b_end - b_start) as f32],
+            spatial_xyz: Some([0.0, 0.0, 0.0]),
+            matter_tags: vec![
+                "medium:fits_healpix_grib2".to_string(),
+                "climate:grib2".to_string(),
+            ],
+        });
+        msg_idx += 1;
+        let next_pos = pos.saturating_add(msg_len as usize);
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    out
 }

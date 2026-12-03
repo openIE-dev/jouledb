@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { connect, VERSION } from "../index.mjs";
 
-test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + PGM-Index, JMDL + JMJD DBSP, FastLanes-1024 scan, Multi-Way Zero-Scan CDC DBSP Join IVM, Roaring Bitmaps, RegExprVM, Abacus bandit, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
-  assert.equal(VERSION, "0.42.0");
+test("@openie/jouledb v0.43.0 client query, 91-format binary CAS, MultiDimPGM + DynamicPGM + PGM-Index, JFL3 Cascaded FastLanes-1024, JMDL + JMJD DBSP, FastLanes-1024 scan, Multi-Way Zero-Scan CDC DBSP Join IVM, Roaring Bitmaps, RegExprVM, Abacus bandit, ACORN-RaBitQ, Incremental PPR, Free Join COLT, Palimpzest SEM_PLAN, LOTUS cascade, world snapshots, durable scholar JMS1/TV/COSE_Sign1 distinction & powerhouse roundtrip", async () => {
+  assert.equal(VERSION, "0.43.0");
   const liveUrl = process.env.JOULEDB_URL;
   if (liveUrl) {
     const db = connect(liveUrl);
@@ -13,7 +13,7 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     const p = await db.powerhouseSuite();
     assert.equal(p.all_6_smoke_checks_passed ?? p.all_36_pillars_passed, true);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 83);
+    assert.equal(fmts.format_count, 91);
     const fle = await db.fastlanesEncode("fl_live", { values: [10, 12, 14, 15] });
     assert.equal(fle.receipt.num_blocks, 1);
     const fls = await db.fastlanesScan("fl_live", 11, 14);
@@ -120,7 +120,7 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     } else if (req.url.startsWith("/api/v1/worlds/w1/fs/stat-tree?")) {
       res.end(JSON.stringify({ ok: true, world: "w1", file_count: 12 }));
     } else if (req.url === "/api/v1/worlds/formats") {
-      res.end(JSON.stringify({ ok: true, format_count: 83, formats: [{ format: "parquet" }, { format: "lance_columnar" }] }));
+      res.end(JSON.stringify({ ok: true, format_count: 91, formats: [{ format: "parquet" }, { format: "blender_bphys_openvdb" }] }));
     } else if (req.url === "/api/v1/dbsp/cdc-watchers/stats") {
       res.end(JSON.stringify({ ok: true, watched_table_count: 2 }));
     } else if (req.url === "/api/v1/index/range-filter/build") {
@@ -128,7 +128,15 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     } else if (req.url === "/api/v1/index/range-filter/probe") {
       res.end(JSON.stringify({ ok: true, name: "rf_ts", receipt: { may_contain: true, pruned_partitions: 7 } }));
     } else if (req.url === "/api/v1/world/binary-cas/domain-summary") {
-      res.end(JSON.stringify({ ok: true, format_count: 83, domain_count: 27 }));
+      res.end(JSON.stringify({ ok: true, format_count: 91, domain_count: 27 }));
+    } else if (req.url === "/api/v1/index/multidim-pgm/build") {
+      res.end(JSON.stringify({ ok: true, name: "mpgm_ts", mpg1_wire_bytes: 512, stats: { leaf_segments: 3 } }));
+    } else if (req.url === "/api/v1/index/multidim-pgm/query") {
+      res.end(JSON.stringify({ ok: true, name: "mpgm_ts", result: { matched_rows: 16, sum_values: 320.0 } }));
+    } else if (req.url === "/api/v1/index/fastlanes-cascade/scan") {
+      res.end(JSON.stringify({ ok: true, handle: "jfl_ts", scan_receipt: { matched_rows: 32, compression_ratio: 14.2 } }));
+    } else if (req.url === "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf") {
+      res.end(JSON.stringify({ ok: true, format: "blender_bphys_openvdb", supported_format_catalog_count: 91 }));
     } else if (req.url === "/api/v1/index/fastlanes/encode") {
       res.end(JSON.stringify({ ok: true, handle: "fl_qty", receipt: { compression_ratio_vs_i64: 6.4 } }));
     } else if (req.url === "/api/v1/index/fastlanes/scan") {
@@ -254,7 +262,7 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     const stree = await db.statWorldDirectoryTree("w1", "/assets");
     assert.equal(stree.file_count, 12);
     const fmts = await db.listWorldBinaryFormats();
-    assert.equal(fmts.format_count, 83);
+    assert.equal(fmts.format_count, 91);
     const cas = await db.semanticLotusCascade("flux pinning", { candidates: [{ id: "1", text: "flux pinning" }] });
     assert.equal(cas.receipt.oracle_calls_saved_pct, 75.0);
     const fj = await db.freeJoin("edges(x,y); edges(y,z); edges(z,w); edges(w,x)", { relations: [{ name: "edges", rows: [[1, 2], [2, 3], [3, 4], [4, 1]] }] });
@@ -292,7 +300,7 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     const rfp = await db.rangeFilterProbe("rf_ts", 120, 130);
     assert.equal(rfp.receipt.pruned_partitions, 7);
     const dom = await db.binaryCasDomainSummary();
-    assert.equal(dom.format_count, 83);
+    assert.equal(dom.format_count, 91);
     const fle = await db.fastlanesEncode("fl_qty", { spec: "1..2048:1" });
     assert.ok(fle.receipt.compression_ratio_vs_i64 > 4.0);
     const fls = await db.fastlanesScan("fl_qty", 100, 227);
@@ -313,6 +321,14 @@ test("@openie/jouledb v0.42.0 client query, 83-format binary CAS, DynamicPGM + P
     assert.equal(dpq.result.matched_rows, 2);
     const dld = await db.dbspMultiJoinDeltaCheckpoint("mjs1", { action: "append" });
     assert.equal(dld.receipt.mode, "delta_append");
+    const mpb = await db.multidimPgmBuild("mpgm_ts", { epsilon: 32, points: [[1, 2, 3, 10.0]] });
+    assert.equal(mpb.stats.leaf_segments, 3);
+    const mpq = await db.multidimPgmQuery("mpgm_ts", 0, 10, 0, 10, 0, 10);
+    assert.equal(mpq.result.matched_rows, 16);
+    const jfl = await db.fastlanesCascadeScan("jfl_ts", { values: [7, 7, 7, 8], lo: 7, hi: 7 });
+    assert.equal(jfl.scan_receipt.matched_rows, 32);
+    const vdb = await db.inspectProtobufOpenvdbEbpfSpans("/sim/smoke.vdb", { world: "w1" });
+    assert.equal(vdb.supported_format_catalog_count, 91);
     const p = await db.powerhouseSuite();
     assert.equal(p.all_36_pillars_passed, true);
   } finally {

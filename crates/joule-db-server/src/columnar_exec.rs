@@ -7025,7 +7025,7 @@ pub fn execute_segmented(
                 if where_needed_later_vec.is_empty() {
                     return Some((empty_tc(), None));
                 }
-                let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
+                let tc = dt.load_segment_columns_no_zones(si, &where_needed_later_vec).ok()?;
                 return Some((tc, None));
             }
             if raw_text_cmp_only_cols.is_empty() {
@@ -7374,6 +7374,415 @@ pub fn execute_segmented(
             }
         }
 
+        // Zero-`512 KB`-Page-Fault Compact Gather `SUM`/`AVG` Fast Path (`TPC-H Q06`!):
+        // Eliminates `3 × 512 KB`/seg (`1.41 GB` across `916` `lineitem` segments!) of zero-filled
+        // `Vec<f64>` allocations by filtering raw dictionary codes (`l_shipdate`) -> compactly gathering
+        // only surviving `ALP1` floats (`l_discount`, `l_quantity`) via `[f64; 256]` LUT -> reusing
+        // already-gathered `l_discount` values directly inside `SUM(l_extendedprice * l_discount)`!
+        #[derive(Clone, Copy)]
+        enum SumF64Shape<'s> {
+            Single(&'s str),
+            Mul(&'s str, &'s str),
+        }
+        let sum_f64_shape: Option<SumF64Shape<'_>> = if !active_segs.is_empty()
+            && !raw_preds.is_empty()
+            && having_pred.is_none()
+            && nagg == 1
+            && matches!(agg_defs[0].1, AggKind::Sum | AggKind::Avg)
+            && !agg_defs[0].3
+            && non_raw_where_cols
+                .iter()
+                .all(|&wc| matches!(proto_tc.cols.get(wc), Some(Col::Float(..))))
+            && non_raw_preds.iter().all(|p| {
+                matches!(
+                    p,
+                    Pred::Cmp {
+                        op: Operator::Eq
+                            | Operator::Ne
+                            | Operator::Lt
+                            | Operator::Le
+                            | Operator::Gt
+                            | Operator::Ge,
+                        lit: Lit::N(_),
+                        ..
+                    }
+                )
+            })
+            && let Expression::Function { args, .. } = agg_defs[0].0
+            && args.len() == 1
+        {
+            match &args[0] {
+                e if column(e).is_some() => {
+                    let cn = column(e).unwrap_or("");
+                    matches!(proto_tc.cols.get(cn), Some(Col::Float(..)))
+                        .then_some(SumF64Shape::Single(cn))
+                }
+                Expression::Binary {
+                    left,
+                    op: Operator::Mul,
+                    right,
+                } => match (column(left), column(right)) {
+                    (Some(ca), Some(cb))
+                        if matches!(proto_tc.cols.get(ca), Some(Col::Float(..)))
+                            && matches!(proto_tc.cols.get(cb), Some(Col::Float(..))) =>
+                    {
+                        Some(SumF64Shape::Mul(ca, cb))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some(shape) = sum_f64_shape {
+            let n_workers = rayon::current_num_threads()
+                .min(32)
+                .min(active_segs.len())
+                .max(1);
+            let chunk_len = active_segs.len().div_ceil(n_workers).max(1);
+            let bail = std::sync::atomic::AtomicBool::new(false);
+            let need_cache_col = |cname: &str| -> bool {
+                match shape {
+                    SumF64Shape::Single(ca) => ca == cname,
+                    SumF64Shape::Mul(ca, cb) => ca == cname || cb == cname,
+                }
+            };
+
+            let worker_accs: Vec<Acc> = active_segs
+                .par_chunks(chunk_len)
+                .map(|seg_chunk| {
+                    let mut w_acc = Acc::default();
+                    let mut rows: Vec<u32> = Vec::new();
+                    let mut next_rows: Vec<u32> = Vec::new();
+                    let mut fbuf_a: Vec<f64> = Vec::new();
+                    let mut fbuf_b: Vec<f64> = Vec::new();
+                    let mut cached_name: Option<&str> = None;
+                    let mut cached_vals: Vec<f64> = Vec::new();
+
+                    for &(si, verdict) in seg_chunk {
+                        if bail.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let seg_len = dt.segments[si].len as usize;
+                        if seg_len == 0 {
+                            continue;
+                        }
+                        rows.clear();
+                        cached_name = None;
+                        cached_vals.clear();
+
+                        let mut full_seg = verdict == SegVerdict::AllMatch;
+                        if !full_seg && !raw_text_cmp_only_cols.is_empty() {
+                            let mut has_sel = false;
+                            let mut empty_seg = false;
+                            for &tcol in &raw_text_cmp_only_cols {
+                                let Ok(Some(ts)) = dt.read_raw_text_slice(si, tcol) else {
+                                    bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                };
+                                if ts.dict_len == 0 {
+                                    empty_seg = true;
+                                    break;
+                                }
+                                let mut ok = vec![true; ts.dict_len];
+                                for p in &raw_preds {
+                                    if let Pred::Cmp {
+                                        col,
+                                        op,
+                                        lit: Lit::S(lit_s),
+                                    } = p
+                                        && *col == tcol
+                                    {
+                                        let lb = lit_s.as_bytes();
+                                        for (di, slot) in ok.iter_mut().enumerate() {
+                                            if *slot {
+                                                let db = ts.dict_bytes(di);
+                                                *slot = match op {
+                                                    Operator::Eq => db == lb,
+                                                    Operator::Ne => db != lb,
+                                                    Operator::Lt => db < lb,
+                                                    Operator::Le => db <= lb,
+                                                    Operator::Gt => db > lb,
+                                                    Operator::Ge => db >= lb,
+                                                    _ => false,
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                                if !ok.iter().any(|&b| b) {
+                                    empty_seg = true;
+                                    break;
+                                }
+                                let no_nulls = dt
+                                    .col_index
+                                    .get(tcol)
+                                    .is_some_and(|&ci| dt.segments[si].cols[ci].null_count == 0);
+                                if no_nulls && ok.iter().all(|&b| b) {
+                                    continue;
+                                }
+                                let codes_raw = &ts.raw[ts.codes_off..];
+                                let ok_len = ok.len();
+                                next_rows.clear();
+                                if has_sel {
+                                    for &r in &rows {
+                                        if let Some(c) = ts.code_at(r as usize)
+                                            && (c as usize) < ok_len
+                                            && ok[c as usize]
+                                        {
+                                            next_rows.push(r);
+                                        }
+                                    }
+                                } else {
+                                    next_rows.reserve(ts.seg_len / 4);
+                                    match ts.code_width {
+                                        1 => {
+                                            for (ri, &b) in
+                                                codes_raw[..ts.seg_len].iter().enumerate()
+                                            {
+                                                if b != 0xFF
+                                                    && (b as usize) < ok_len
+                                                    && ok[b as usize]
+                                                {
+                                                    next_rows.push(ri as u32);
+                                                }
+                                            }
+                                        }
+                                        2 => {
+                                            for (ri, ch) in codes_raw[..ts.seg_len * 2]
+                                                .chunks_exact(2)
+                                                .enumerate()
+                                            {
+                                                let u = u16::from_le_bytes([ch[0], ch[1]]);
+                                                if u != 0xFFFF
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next_rows.push(ri as u32);
+                                                }
+                                            }
+                                        }
+                                        4 => {
+                                            for (ri, ch) in codes_raw[..ts.seg_len * 4]
+                                                .chunks_exact(4)
+                                                .enumerate()
+                                            {
+                                                let u = u32::from_le_bytes([
+                                                    ch[0], ch[1], ch[2], ch[3],
+                                                ]);
+                                                if u != NULL_CODE
+                                                    && (u as usize) < ok_len
+                                                    && ok[u as usize]
+                                                {
+                                                    next_rows.push(ri as u32);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                    has_sel = true;
+                                }
+                                std::mem::swap(&mut rows, &mut next_rows);
+                                if rows.is_empty() {
+                                    empty_seg = true;
+                                    break;
+                                }
+                            }
+                            if bail.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            if empty_seg {
+                                continue;
+                            }
+                            if !has_sel {
+                                full_seg = true;
+                            }
+                        } else if !full_seg {
+                            full_seg = true;
+                        }
+
+                        if full_seg {
+                            rows.extend(0..seg_len as u32);
+                        }
+                        if rows.is_empty() {
+                            continue;
+                        }
+
+                        let mut empty_after_float = false;
+                        for &wcol in &non_raw_where_cols {
+                            let Ok(Some(())) =
+                                dt.gather_nonnull_f64_selected(si, wcol, &rows, &mut fbuf_a)
+                            else {
+                                bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            };
+                            let capture_this = cached_name.is_none() && need_cache_col(wcol);
+                            let compact_existing = cached_name.is_some();
+                            next_rows.clear();
+                            let mut write_c = 0usize;
+                            for (idx, (&r, &val)) in rows.iter().zip(fbuf_a.iter()).enumerate() {
+                                let mut pass = !val.is_nan();
+                                if pass {
+                                    for p in &non_raw_preds {
+                                        if let Pred::Cmp {
+                                            col,
+                                            op,
+                                            lit: Lit::N(num),
+                                        } = p
+                                            && *col == wcol
+                                        {
+                                            let rhs = match *num {
+                                                Num::I(iv) => iv as f64,
+                                                Num::F(fv) => fv,
+                                            };
+                                            let ok = match op {
+                                                Operator::Eq => val == rhs,
+                                                Operator::Ne => val != rhs,
+                                                Operator::Lt => val < rhs,
+                                                Operator::Le => val <= rhs,
+                                                Operator::Gt => val > rhs,
+                                                Operator::Ge => val >= rhs,
+                                                _ => false,
+                                            };
+                                            if !ok {
+                                                pass = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if pass {
+                                    next_rows.push(r);
+                                    if capture_this {
+                                        cached_vals.push(val);
+                                    } else if compact_existing {
+                                        cached_vals[write_c] = cached_vals[idx];
+                                        write_c += 1;
+                                    }
+                                }
+                            }
+                            if capture_this {
+                                cached_name = Some(wcol);
+                            } else if compact_existing {
+                                cached_vals.truncate(write_c);
+                            }
+                            std::mem::swap(&mut rows, &mut next_rows);
+                            if rows.is_empty() {
+                                empty_after_float = true;
+                                break;
+                            }
+                        }
+                        if bail.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        if empty_after_float || rows.is_empty() {
+                            continue;
+                        }
+
+                        let mut seg_sum = 0.0f64;
+                        let mut seg_comp = 0.0f64;
+                        match shape {
+                            SumF64Shape::Single(ca) => {
+                                let vals_ref: &[f64] = if cached_name == Some(ca) {
+                                    &cached_vals
+                                } else {
+                                    let Ok(Some(())) =
+                                        dt.gather_nonnull_f64_selected(si, ca, &rows, &mut fbuf_a)
+                                    else {
+                                        bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    &fbuf_a
+                                };
+                                for tile in vals_ref.chunks(512) {
+                                    let ts: f64 = tile.iter().sum();
+                                    neumaier(&mut seg_sum, &mut seg_comp, ts);
+                                }
+                            }
+                            SumF64Shape::Mul(ca, cb) => {
+                                if cached_name == Some(cb) && ca != cb {
+                                    let Ok(Some(())) =
+                                        dt.gather_nonnull_f64_selected(si, ca, &rows, &mut fbuf_a)
+                                    else {
+                                        bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    for (ta, tb) in fbuf_a.chunks(512).zip(cached_vals.chunks(512))
+                                    {
+                                        let ts: f64 =
+                                            ta.iter().zip(tb.iter()).map(|(&a, &b)| a * b).sum();
+                                        neumaier(&mut seg_sum, &mut seg_comp, ts);
+                                    }
+                                } else if cached_name == Some(ca) && ca != cb {
+                                    let Ok(Some(())) =
+                                        dt.gather_nonnull_f64_selected(si, cb, &rows, &mut fbuf_a)
+                                    else {
+                                        bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    for (ta, tb) in cached_vals.chunks(512).zip(fbuf_a.chunks(512))
+                                    {
+                                        let ts: f64 =
+                                            ta.iter().zip(tb.iter()).map(|(&a, &b)| a * b).sum();
+                                        neumaier(&mut seg_sum, &mut seg_comp, ts);
+                                    }
+                                } else {
+                                    let Ok(Some(())) =
+                                        dt.gather_nonnull_f64_selected(si, ca, &rows, &mut fbuf_a)
+                                    else {
+                                        bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    let Ok(Some(())) =
+                                        dt.gather_nonnull_f64_selected(si, cb, &rows, &mut fbuf_b)
+                                    else {
+                                        bail.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        break;
+                                    };
+                                    for (ta, tb) in fbuf_a.chunks(512).zip(fbuf_b.chunks(512)) {
+                                        let ts: f64 =
+                                            ta.iter().zip(tb.iter()).map(|(&a, &b)| a * b).sum();
+                                        neumaier(&mut seg_sum, &mut seg_comp, ts);
+                                    }
+                                }
+                            }
+                        }
+                        let seg_acc = Acc {
+                            count: rows.len() as u64,
+                            fsum: seg_sum,
+                            fcomp: seg_comp,
+                            ..Acc::default()
+                        };
+                        w_acc.merge(&seg_acc);
+                    }
+                    w_acc
+                })
+                .collect();
+
+            if !bail.load(std::sync::atomic::Ordering::Relaxed) {
+                let mut total_acc = Acc::default();
+                for wa in &worker_accs {
+                    total_acc.merge(wa);
+                }
+                let (_, kind, ca, is_int, is_txt) = agg_defs[0];
+                let rendered = render_acc_cell(&total_acc, kind, ca, is_int, is_txt);
+                let row: Vec<serde_json::Value> = (0..visible_no)
+                    .map(|oi| match &outs[oi] {
+                        OutCol::Group(_) => serde_json::Value::Null,
+                        OutCol::Agg(_) => rendered.clone().json(),
+                    })
+                    .collect();
+                let all_rows = vec![row];
+                let end = take.unwrap_or(usize::MAX).min(all_rows.len());
+                return Some(VecResult {
+                    columns: names,
+                    rows: all_rows[off.min(end)..end].to_vec(),
+                });
+            }
+        }
+
         const D_SHARDS: usize = 64;
         let has_distinct = agg_defs
             .iter()
@@ -7411,7 +7820,7 @@ pub fn execute_segmented(
                     return Some((0..nagg).map(|_| Acc::default()).collect());
                 }
                 if !rest_cols.is_empty() {
-                    dt.load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                    dt.load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                         .ok()?;
                 }
                 let specs: Vec<(AggKind, Option<VCol>, i64)> = agg_defs
@@ -7983,7 +8392,7 @@ pub fn execute_segmented(
                         return None;
                     };
 
-                let seg_tc = dt.load_segment_columns(si, agg_only_cols).ok()?;
+                let seg_tc = dt.load_segment_columns_no_zones(si, agg_only_cols).ok()?;
                 let seg_aggs: Vec<(AggKind, Option<VCol>)> = agg_defs
                     .iter()
                     .map(|(ae, _, _, _, _)| {
@@ -8510,7 +8919,7 @@ pub fn execute_segmented(
             return Some((0, Vec::new()));
         }
         if !rest_cols.is_empty() {
-            dt.load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+            dt.load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                 .ok()?;
         }
         let key_vcols: Vec<VCol> = key_exprs
@@ -9666,7 +10075,7 @@ pub fn execute_segmented(
                     return Some(Vec::new());
                 }
                 if !rest_cols.is_empty() {
-                    dt.load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                    dt.load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                         .ok()?;
                 }
                 let kvc = build_vcol(&seg_tc, key_exprs[0])?;
@@ -9883,7 +10292,7 @@ pub fn execute_segmented(
                     }
                     if !rest_cols.is_empty()
                         && dt
-                            .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                            .load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                             .is_err()
                     {
                         med_err.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -10190,7 +10599,7 @@ pub fn execute_segmented(
                     return Some(());
                 }
                 if !rest_cols.is_empty() {
-                    dt.load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                    dt.load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                         .ok()?;
                 }
                 let key_vcols: Vec<VCol> = key_exprs
@@ -10862,7 +11271,7 @@ pub fn execute_segmented_to_table_columns(
                             if where_needed_later_vec.is_empty() {
                                 return Some((empty_tc(), None));
                             }
-                            let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
+                            let tc = dt.load_segment_columns_no_zones(si, &where_needed_later_vec).ok()?;
                             return Some((tc, None));
                         }
                         if raw_text_cmp_only_cols.is_empty() {
@@ -11045,7 +11454,7 @@ pub fn execute_segmented_to_table_columns(
                     }
                     if !rest_cols.is_empty()
                         && dt
-                            .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                            .load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                             .is_err()
                     {
                         any_err.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -11291,7 +11700,7 @@ pub fn execute_segmented_to_table_columns(
                         if where_needed_later_vec.is_empty() {
                             return Some((empty_tc(), None));
                         }
-                        let tc = dt.load_segment_columns(si, &where_needed_later_vec).ok()?;
+                        let tc = dt.load_segment_columns_no_zones(si, &where_needed_later_vec).ok()?;
                         return Some((tc, None));
                     }
                     if raw_text_cmp_only_cols.is_empty() {
@@ -11424,7 +11833,7 @@ pub fn execute_segmented_to_table_columns(
                 }
                 if !rest_cols.is_empty()
                     && dt
-                        .load_columns_into_selected(si, &rest_cols, sel.as_deref(), &mut seg_tc)
+                        .load_columns_into_selected_no_zones(si, &rest_cols, sel.as_deref(), &mut seg_tc)
                         .is_err()
                 {
                     any_err.store(true, std::sync::atomic::Ordering::Relaxed);

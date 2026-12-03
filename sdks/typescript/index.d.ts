@@ -528,6 +528,47 @@ export declare class JouleDBClient {
       forceCompact?: boolean;
     }
   ): Promise<Record<string, unknown>>;
+  multidimPgmBuild(
+    name: string,
+    options?: {
+      epsilon?: number;
+      points?: Array<[number, number, number, number]>;
+      table?: string | null;
+      xColumn?: string | null;
+      yColumn?: string | null;
+      zColumn?: string | null;
+      valueColumn?: string | null;
+      sessionId?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  multidimPgmQuery(
+    name: string,
+    xLo: number,
+    xHi: number,
+    yLo: number,
+    yHi: number,
+    zLo: number,
+    zHi: number
+  ): Promise<Record<string, unknown>>;
+  fastlanesCascadeScan(
+    handle: string,
+    options?: {
+      action?: "encode" | "scan" | "encode_and_scan" | string;
+      values?: number[];
+      table?: string | null;
+      column?: string | null;
+      lo?: number;
+      hi?: number;
+      sessionId?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  inspectProtobufOpenvdbEbpfSpans(
+    path: string,
+    options?: {
+      world?: string;
+      maxSpans?: number;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.42.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.43.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.42.0"
+const Version = "0.43.0"
 
-// Client connects to a JouleDB v0.42.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.43.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -755,5 +755,74 @@ func (c *Client) DbspMultiJoinDeltaCheckpoint(ctx context.Context, session, acti
 	}
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/dbsp/multi-join/delta-checkpoint", body, &out)
+	return out, err
+}
+
+// MultiDimPgmBuild builds a PVLDB 2020 §5 MultiDimPGM 3D Z-order + BIGMIN learned spatial index.
+func (c *Client) MultiDimPgmBuild(ctx context.Context, name string, epsilon int, points [][4]float64) (map[string]any, error) {
+	if epsilon <= 0 {
+		epsilon = 64
+	}
+	ptList := make([][]any, 0, len(points))
+	for _, p := range points {
+		ptList = append(ptList, []any{int64(p[0]), int64(p[1]), int64(p[2]), p[3]})
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/multidim-pgm/build", map[string]any{
+		"name":    name,
+		"epsilon": epsilon,
+		"points":  ptList,
+	}, &out)
+	return out, err
+}
+
+// MultiDimPgmQuery executes an exact 3D orthogonal box COUNT + SUM query on a MultiDimPGM-Index.
+func (c *Client) MultiDimPgmQuery(ctx context.Context, name string, xLo, xHi, yLo, yHi, zLo, zHi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/multidim-pgm/query", map[string]any{
+		"name": name,
+		"x_lo": xLo,
+		"x_hi": xHi,
+		"y_lo": yLo,
+		"y_hi": yHi,
+		"z_lo": zLo,
+		"z_hi": zHi,
+	}, &out)
+	return out, err
+}
+
+// FastLanesCascadeScan encodes into or range-scans a SIGMOD 2023 × BtrBlocks Cascaded FastLanes-1024 (JFL3\x01) column.
+func (c *Client) FastLanesCascadeScan(ctx context.Context, handle, action string, values []int64, lo, hi int64) (map[string]any, error) {
+	if action == "" {
+		action = "encode_and_scan"
+	}
+	if values == nil {
+		values = []int64{}
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/fastlanes-cascade/scan", map[string]any{
+		"handle": handle,
+		"action": action,
+		"values": values,
+		"lo":     lo,
+		"hi":     hi,
+	}, &out)
+	return out, err
+}
+
+// InspectProtobufOpenvdbEbpfSpans inspects zero-ETL headers and HTTP 206 byte spans across the 91-format Binary CAS.
+func (c *Client) InspectProtobufOpenvdbEbpfSpans(ctx context.Context, world, path string, maxSpans int) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	if maxSpans <= 0 {
+		maxSpans = 64
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", map[string]any{
+		"world":     world,
+		"path":      path,
+		"max_spans": maxSpans,
+	}, &out)
 	return out, err
 }

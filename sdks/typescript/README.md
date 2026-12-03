@@ -1,6 +1,6 @@
-# `@openie/jouledb` (`v0.42.0`)
+# `@openie/jouledb` (`v0.43.0`)
 
-Official zero-dependency TypeScript / JavaScript / Deno / Bun / Edge SDK for **[JouleDB v0.42.0](https://jouledb.org)**.
+Official zero-dependency TypeScript / JavaScript / Deno / Bun / Edge SDK for **[JouleDB v0.43.0](https://jouledb.org)**.
 
 ```js
 import { connect } from "@openie/jouledb";

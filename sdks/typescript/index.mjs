@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.42.0
+ * @openie/jouledb v0.43.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.42.0";
+export const VERSION = "0.43.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -821,6 +821,57 @@ export class JouleDBClient {
       delta_path: options.deltaPath ?? options.delta_path ?? null,
       max_delta_frames: options.maxDeltaFrames ?? options.max_delta_frames ?? 16,
       force_compact: options.forceCompact ?? options.force_compact ?? false,
+    });
+  }
+
+  /** Build a PVLDB 2020 §5 MultiDimPGM 3D Z-order + BIGMIN learned spatial index. */
+  async multidimPgmBuild(name, options = {}) {
+    return this._request("POST", "/api/v1/index/multidim-pgm/build", {
+      name,
+      epsilon: options.epsilon ?? 64,
+      points: options.points ?? [],
+      table: options.table ?? null,
+      x_column: options.xColumn ?? options.x_column ?? null,
+      y_column: options.yColumn ?? options.y_column ?? null,
+      z_column: options.zColumn ?? options.z_column ?? null,
+      value_column: options.valueColumn ?? options.value_column ?? null,
+      session_id: options.sessionId ?? options.session_id ?? null,
+    });
+  }
+
+  /** Query a MultiDimPGM-Index over an exact 3D orthogonal box [xLo..xHi] × [yLo..yHi] × [zLo..zHi]. */
+  async multidimPgmQuery(name, xLo, xHi, yLo, yHi, zLo, zHi) {
+    return this._request("POST", "/api/v1/index/multidim-pgm/query", {
+      name,
+      x_lo: xLo,
+      x_hi: xHi,
+      y_lo: yLo,
+      y_hi: yHi,
+      z_lo: zLo,
+      z_hi: zHi,
+    });
+  }
+
+  /** Encode into or range-scan a SIGMOD 2023 × BtrBlocks Cascaded FastLanes-1024 (JFL3\x01) column. */
+  async fastlanesCascadeScan(handle, options = {}) {
+    return this._request("POST", "/api/v1/index/fastlanes-cascade/scan", {
+      handle,
+      action: options.action ?? "encode_and_scan",
+      values: options.values ?? [],
+      table: options.table ?? null,
+      column: options.column ?? null,
+      lo: options.lo ?? 0,
+      hi: options.hi ?? 0,
+      session_id: options.sessionId ?? options.session_id ?? null,
+    });
+  }
+
+  /** Inspect zero-ETL headers and HTTP 206 spans across the 91-format Universal Binary CAS. */
+  async inspectProtobufOpenvdbEbpfSpans(path, options = {}) {
+    return this._request("POST", "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", {
+      world: options.world ?? "main",
+      path,
+      max_spans: options.maxSpans ?? options.max_spans ?? 64,
     });
   }
 }

@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.42.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.43.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.42.0";
+    public static final String VERSION = "0.43.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -361,6 +361,32 @@ public final class JouleDbClient {
         int mdf = maxDeltaFrames > 0 ? maxDeltaFrames : 16;
         String body = "{\"session\":\"" + escapeJson(session) + "\",\"action\":\"" + escapeJson(act) + "\",\"max_delta_frames\":" + mdf + ",\"force_compact\":" + forceCompact + "}";
         return postJson("/api/v1/dbsp/multi-join/delta-checkpoint", body);
+    }
+
+    public String multidimPgmBuildRawJson(String name, int epsilon, String pointsJson) throws IOException, InterruptedException {
+        int eps = epsilon > 0 ? epsilon : 64;
+        String pts = (pointsJson == null || pointsJson.isEmpty()) ? "[]" : pointsJson;
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"epsilon\":" + eps + ",\"points\":" + pts + "}";
+        return postJson("/api/v1/index/multidim-pgm/build", body);
+    }
+
+    public String multidimPgmQueryRawJson(String name, long xLo, long xHi, long yLo, long yHi, long zLo, long zHi) throws IOException, InterruptedException {
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"x_lo\":" + xLo + ",\"x_hi\":" + xHi + ",\"y_lo\":" + yLo + ",\"y_hi\":" + yHi + ",\"z_lo\":" + zLo + ",\"z_hi\":" + zHi + "}";
+        return postJson("/api/v1/index/multidim-pgm/query", body);
+    }
+
+    public String fastlanesCascadeScanRawJson(String handle, String action, String valuesJson, long lo, long hi) throws IOException, InterruptedException {
+        String act = (action == null || action.isEmpty()) ? "encode_and_scan" : action;
+        String vals = (valuesJson == null || valuesJson.isEmpty()) ? "[]" : valuesJson;
+        String body = "{\"handle\":\"" + escapeJson(handle) + "\",\"action\":\"" + escapeJson(act) + "\",\"values\":" + vals + ",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/fastlanes-cascade/scan", body);
+    }
+
+    public String inspectProtobufOpenvdbEbpfSpansRawJson(String world, String path, int maxSpans) throws IOException, InterruptedException {
+        String w = (world == null || world.isEmpty()) ? "main" : world;
+        int ms = maxSpans > 0 ? maxSpans : 64;
+        String body = "{\"world\":\"" + escapeJson(w) + "\",\"path\":\"" + escapeJson(path) + "\",\"max_spans\":" + ms + "}";
+        return postJson("/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", body);
     }
 
     private static String escapeJson(String s) {

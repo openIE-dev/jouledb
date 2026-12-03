@@ -7100,6 +7100,74 @@ struct DbspMultiJoinDeltaCheckpointHttpReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct MultiDimPgmBuildHttpReq {
+    name: String,
+    #[serde(default = "default_pgm_epsilon")]
+    epsilon: usize,
+    #[serde(default)]
+    points: Vec<(i64, i64, i64, f64)>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    x_column: Option<String>,
+    #[serde(default)]
+    y_column: Option<String>,
+    #[serde(default)]
+    z_column: Option<String>,
+    #[serde(default)]
+    value_column: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MultiDimPgmQueryHttpReq {
+    name: String,
+    x_lo: i64,
+    x_hi: i64,
+    y_lo: i64,
+    y_hi: i64,
+    z_lo: i64,
+    z_hi: i64,
+}
+
+fn default_jfl3_action() -> String {
+    "encode_and_scan".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+struct FastLanesCascadeHttpReq {
+    handle: String,
+    #[serde(default = "default_jfl3_action")]
+    action: String,
+    #[serde(default)]
+    values: Vec<i64>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default)]
+    lo: i64,
+    #[serde(default)]
+    hi: i64,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+fn default_max_spans_64() -> usize {
+    64
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectProtobufOpenvdbEbpfHttpReq {
+    #[serde(default)]
+    world: Option<String>,
+    path: String,
+    #[serde(default = "default_max_spans_64")]
+    max_spans: usize,
+}
+
+#[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
     #[serde(default)]
@@ -8987,6 +9055,93 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                         req.delta_path.as_deref(),
                         req.max_delta_frames,
                         req.force_compact,
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/multidim-pgm/build",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<MultiDimPgmBuildHttpReq>| async move {
+                    match st.executor.build_multidim_pgm_index(
+                        &req.name,
+                        req.epsilon,
+                        &req.points,
+                        req.table.as_deref(),
+                        req.x_column.as_deref(),
+                        req.y_column.as_deref(),
+                        req.z_column.as_deref(),
+                        req.value_column.as_deref(),
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/multidim-pgm/query",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<MultiDimPgmQueryHttpReq>| async move {
+                    match st.executor.query_multidim_pgm_index(
+                        &req.name,
+                        (req.x_lo, req.x_hi),
+                        (req.y_lo, req.y_hi),
+                        (req.z_lo, req.z_hi),
+                    ) {
+                        Ok(result) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "name": req.name,
+                                "result": result,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/fastlanes-cascade/scan",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<FastLanesCascadeHttpReq>| async move {
+                    match st.executor.scan_fastlanes_cascade(
+                        &req.handle,
+                        &req.action,
+                        &req.values,
+                        req.table.as_deref(),
+                        req.column.as_deref(),
+                        req.lo,
+                        req.hi,
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<InspectProtobufOpenvdbEbpfHttpReq>| async move {
+                    let world = req.world.as_deref().unwrap_or("main");
+                    let max_spans = req.max_spans.clamp(1, 512);
+                    match crate::binary_media_cas::inspect_protobuf_openvdb_ebpf_spans(
+                        &st.world_rt,
+                        world,
+                        &req.path,
+                        max_spans,
                     ) {
                         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
                         Err(e) => lore_err_resp(e),

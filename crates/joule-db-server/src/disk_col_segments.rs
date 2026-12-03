@@ -3338,7 +3338,19 @@ impl DiskColumnTable {
         cols_needed: &[&str],
         target: &mut TableColumns,
     ) -> io::Result<()> {
-        self.load_columns_into_selected(seg_idx, cols_needed, None, target)
+        self.load_columns_into_impl(seg_idx, cols_needed, None, true, target)
+    }
+
+    /// Read and decode `cols_needed` densely from segment `seg_idx` into `target` **without**
+    /// computing `TableColumns::zones` (for post-`WHERE` payload columns & `columnar_join` scans
+    /// where `tc.zones` is never queried — avoiding `65,536`-row `zone_of` re-scans per column!).
+    pub fn load_columns_into_no_zones(
+        &self,
+        seg_idx: usize,
+        cols_needed: &[&str],
+        target: &mut TableColumns,
+    ) -> io::Result<()> {
+        self.load_columns_into_impl(seg_idx, cols_needed, None, false, target)
     }
 
     /// Read and decode `cols_needed` from segment `seg_idx` into `target`, sparsely
@@ -3348,6 +3360,29 @@ impl DiskColumnTable {
         seg_idx: usize,
         cols_needed: &[&str],
         sel: Option<&[u32]>,
+        target: &mut TableColumns,
+    ) -> io::Result<()> {
+        self.load_columns_into_impl(seg_idx, cols_needed, sel, sel.is_none(), target)
+    }
+
+    /// Same as [`Self::load_columns_into_selected`], but never computes `TableColumns::zones`
+    /// even when `sel.is_none()`.
+    pub fn load_columns_into_selected_no_zones(
+        &self,
+        seg_idx: usize,
+        cols_needed: &[&str],
+        sel: Option<&[u32]>,
+        target: &mut TableColumns,
+    ) -> io::Result<()> {
+        self.load_columns_into_impl(seg_idx, cols_needed, sel, false, target)
+    }
+
+    fn load_columns_into_impl(
+        &self,
+        seg_idx: usize,
+        cols_needed: &[&str],
+        sel: Option<&[u32]>,
+        build_zones: bool,
         target: &mut TableColumns,
     ) -> io::Result<()> {
         let seg = self
@@ -3396,7 +3431,7 @@ impl DiskColumnTable {
             }
             decoded.push((cn.to_string(), col));
         }
-        if sel.is_some() {
+        if !build_zones || sel.is_some() {
             target.insert_decoded_columns_no_zones(seg_len, decoded);
         } else {
             target.insert_decoded_columns(seg_len, decoded);
@@ -3410,6 +3445,84 @@ impl DiskColumnTable {
         cols_needed: &[&str],
     ) -> io::Result<TableColumns> {
         self.load_segment_columns_selected(seg_idx, cols_needed, None)
+    }
+
+    /// Load `cols_needed` from segment `seg_idx` without running `zone_of` min/max scans.
+    pub fn load_segment_columns_no_zones(
+        &self,
+        seg_idx: usize,
+        cols_needed: &[&str],
+    ) -> io::Result<TableColumns> {
+        let seg = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment index OOB"))?;
+        let mut tc = TableColumns::empty_with_len(seg.len as usize, self.col_order.clone());
+        self.load_columns_into_impl(seg_idx, cols_needed, None, false, &mut tc)?;
+        Ok(tc)
+    }
+
+    /// Zero-`512 KB`-page-fault compact gather for non-null `.jcol` `F64` (`ALP1` or raw IEEE-754)
+    /// columns at sorted ascending row indices `rows`, writing `rows.len()` floats into `out`!
+    pub fn gather_nonnull_f64_selected(
+        &self,
+        seg_idx: usize,
+        col_name: &str,
+        rows: &[u32],
+        out: &mut Vec<f64>,
+    ) -> io::Result<Option<()>> {
+        out.clear();
+        if rows.is_empty() {
+            return Ok(Some(()));
+        }
+        let seg = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment index OOB"))?;
+        let seg_len = seg.len as usize;
+        let Some(&ci) = self.col_index.get(col_name) else {
+            return Ok(None);
+        };
+        let meta = &seg.cols[ci];
+        if meta.kind != DiskColKind::F64 || meta.has_nulls || meta.null_count > 0 || meta.byte_len == 0
+        {
+            return Ok(None);
+        }
+        let file = open_jcol_cached(&seg.path)?;
+        let raw = read_slice_at(&file, meta.offset, meta.byte_len as usize)?;
+        if crc32_bytes(&raw) != meta.crc32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt .jcol slice (CRC32 mismatch)",
+            ));
+        }
+        if raw.len() < seg_len * 8 && raw.starts_with(b"ALP1") {
+            AlpCodec::gather_selected(&raw, rows, out)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            Ok(Some(()))
+        } else if raw.len() >= seg_len * 8 {
+            out.reserve(rows.len());
+            for &ri_u32 in rows {
+                let ri = ri_u32 as usize;
+                if ri >= seg_len {
+                    return Ok(None);
+                }
+                let o = ri * 8;
+                out.push(f64::from_le_bytes([
+                    raw[o],
+                    raw[o + 1],
+                    raw[o + 2],
+                    raw[o + 3],
+                    raw[o + 4],
+                    raw[o + 5],
+                    raw[o + 6],
+                    raw[o + 7],
+                ]));
+            }
+            Ok(Some(()))
+        } else {
+            Ok(None)
+        }
     }
 
     pub fn load_segment_columns_selected(

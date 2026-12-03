@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.42.0"
+version = "0.43.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.42.0 pre-1.0 preview) — 83-Format Universal Binary CAS (.lance, .duckdb, .mlmodel, .dpx/.cin, .3mf/.ifc, .capnp/.fb, .uf2/.hex/.srec, .rrd/.wsp, .vortex, .shp/.fgb, .tflite, .mdb/.bolt, .abc/.drc, .jxl/.djvu, .aiff/.avi, .gz/.bz2/.lz4, .mkv/.webm, .avif/.heic, .vmdk/.qcow2, .sqfs, .sst, .blosc, .cbor/.msgpack, .psd, .woff2, .dwg, .onnx/.safetensors/.gguf, .fbx/.blend/.usdc/GLB, .mcap/.las/.ply, .bam/.bcf, .h5/.nc/.fits/.dcm, .parquet/.orc/.arrow/.avro, .wasm/.elf/.macho/.exe, .mp4/.flac/WAV, .pdf, .sqlite), VLDB'20 DynamicPGM & PGM-Index, JMDL Append-Only Delta-Log & JMJD Durable DBSP, FastLanes-1024, ACORN-RaBitQ, 140-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, 5-Sort WorldCommit, & NVMe Ledger. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.43.0 pre-1.0 preview) — 91-Format Universal Binary CAS (.pb, .pt/.ckpt, .vdb, .dng/.cr3, .gbr/.def/.lef, .btf/.bpf, .rdb/.aof, .grib2, .lance, .duckdb, .mlmodel, .dpx, .3mf/.ifc, .capnp/.fb, .uf2/.hex, .rrd, .vortex, .shp/.fgb, .tflite, .mdb/.bolt, .abc/.drc, .jxl, .mkv/.webm, .avif/.heic, .vmdk/.qcow2, .sqfs, .sst, .blosc, .cbor/.msgpack, .psd, .woff2, .dwg, .onnx/.safetensors/.gguf, .fbx/.blend/.usdc/GLB, .mcap/.las/.ply, .bam/.bcf, .h5/.nc/.fits/.dcm, .parquet/.orc/.arrow/.avro, .wasm/.elf/.macho/.exe, .mp4/.flac, .pdf, .sqlite), MultiDimPGM + DynamicPGM + PGM-Index, JFL3 Cascaded FastLanes-1024, JMDL + JMJD DBSP, ACORN-RaBitQ, 144-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, & 5-Sort WorldCommit. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

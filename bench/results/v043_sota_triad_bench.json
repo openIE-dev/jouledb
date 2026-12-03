@@ -1,0 +1,92 @@
+{
+  "benchmark": "jouledb_v043_sota_triad_bench",
+  "version": "0.43.0",
+  "host": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "cpu_cores": 32,
+    "meter_backend": "powermetrics-combined",
+    "evidence_class": "reported_j",
+    "idle_package_watts": 1.215,
+    "load_avg_1m": 3.133
+  },
+  "binary_cas_91_formats": {
+    "catalog_format_count": 91,
+    "new_v043_formats_verified": 8,
+    "artifacts_ingested": 14,
+    "index_wall_ms": 1.627,
+    "index_reported_j": 0.0135,
+    "spans_extracted": 20,
+    "morphic_states_ingested": 20,
+    "sparse_header_quartet_us": 600.62,
+    "webdav_http206_triad_us": 429.63
+  },
+  "multidim_pgm_3d_spatial_index": {
+    "total_points": 131072,
+    "epsilon": 32,
+    "mpg1_wire_bytes": 6982224,
+    "stats": {
+      "bounding_box_max": [
+        767999,
+        767998,
+        767999
+      ],
+      "bounding_box_min": [
+        0,
+        0,
+        0
+      ],
+      "epsilon": 32,
+      "hierarchy_levels": 3,
+      "leaf_segments": 540,
+      "model_compression_vs_raw_coords": 280.0683760683761,
+      "pgm_model_bytes": 11232,
+      "total_rows": 131072,
+      "unique_morton_keys": 72000
+    },
+    "build_wall_ms": 111.417,
+    "build_reported_j": 0.9021,
+    "queries_evaluated": 100,
+    "multidim_pgm_100q_wall_ms": 19.641,
+    "multidim_pgm_p50_us": 171.17,
+    "multidim_pgm_reported_j": 0.1215,
+    "sql_3d_between_100q_wall_ms": 14346.304,
+    "sql_3d_between_p50_us": 139010.6,
+    "sql_3d_between_reported_j": 108.9305,
+    "speedup_vs_sql_3d_between_x": 730.417,
+    "energy_ratio_vs_sql_3d_x": 896.252,
+    "total_octant_bigmin_jumps": 767,
+    "total_rows_skipped_by_jumps": 420753,
+    "max_sum_drift_vs_sql": 0.0
+  },
+  "fastlanes_jfl3_cascade": {
+    "total_rows": 131072,
+    "encode_receipt": {
+      "compression_ratio": 21.40300457217505,
+      "constant_blocks": 26,
+      "delta_blocks": 25,
+      "dict_blocks": 26,
+      "for_blocks": 25,
+      "gain_over_pure_for_ratio": 3.4774657086871326,
+      "handle": "olap_mixed_131k",
+      "jfl3_wire_bytes": 48992,
+      "pure_for_bytes": 170368,
+      "raw_i64_bytes": 1048576,
+      "rle_blocks": 26,
+      "total_blocks": 128,
+      "total_rows": 131072
+    },
+    "encode_wall_ms": 6.804,
+    "encode_reported_j": 0.107,
+    "queries_evaluated": 100,
+    "jfl3_100q_wall_ms": 52.205,
+    "jfl3_p50_us": 516.48,
+    "jfl3_reported_j": 0.8212,
+    "sql_between_100q_wall_ms": 9471.99,
+    "sql_between_p50_us": 91582.65,
+    "sql_between_reported_j": 72.6863,
+    "speedup_vs_sql_between_x": 181.439,
+    "energy_ratio_vs_sql_between_x": 88.514,
+    "exact_count_drift": 0
+  }
+}

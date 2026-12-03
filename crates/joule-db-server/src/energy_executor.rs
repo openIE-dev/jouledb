@@ -442,6 +442,60 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_multidim_pgm_index(
+        &self,
+        name: &str,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.build_multidim_pgm_index(
+            name,
+            epsilon,
+            points,
+            table,
+            x_column,
+            y_column,
+            z_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_multidim_pgm_index(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::MultiDimPgmQueryResult, QueryErrorResponse> {
+        self.inner
+            .query_multidim_pgm_index(name, x_range, y_range, z_range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_fastlanes_cascade(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.scan_fastlanes_cascade(
+            handle, action, values, table, column, lo, hi, session_id,
+        )
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);

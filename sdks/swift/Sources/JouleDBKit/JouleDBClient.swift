@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.42.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.43.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.42.0"
+    public static let version = "0.43.0"
     private let baseURL: URL
     private let token: String?
 
@@ -394,6 +394,49 @@ public actor JouleDBClient {
         if let basePath = basePath { payload["base_path"] = basePath }
         if let deltaPath = deltaPath { payload["delta_path"] = deltaPath }
         return try await postJSON(path: "/api/v1/dbsp/multi-join/delta-checkpoint", body: payload)
+    }
+
+    public func multidimPgmBuild(name: String, epsilon: Int = 64, points: [[Double]] = []) async throws -> [String: Any] {
+        let formattedPoints: [[Any]] = points.compactMap { pt in
+            guard pt.count >= 3 else { return nil }
+            let val = pt.count >= 4 ? pt[3] : 1.0
+            return [Int64(pt[0]), Int64(pt[1]), Int64(pt[2]), val]
+        }
+        return try await postJSON(path: "/api/v1/index/multidim-pgm/build", body: [
+            "name": name,
+            "epsilon": epsilon,
+            "points": formattedPoints,
+        ])
+    }
+
+    public func multidimPgmQuery(name: String, xLo: Int64, xHi: Int64, yLo: Int64, yHi: Int64, zLo: Int64, zHi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/multidim-pgm/query", body: [
+            "name": name,
+            "x_lo": xLo,
+            "x_hi": xHi,
+            "y_lo": yLo,
+            "y_hi": yHi,
+            "z_lo": zLo,
+            "z_hi": zHi,
+        ])
+    }
+
+    public func fastlanesCascadeScan(handle: String, action: String = "encode_and_scan", values: [Int64] = [], lo: Int64 = 0, hi: Int64 = 0) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/fastlanes-cascade/scan", body: [
+            "handle": handle,
+            "action": action,
+            "values": values,
+            "lo": lo,
+            "hi": hi,
+        ])
+    }
+
+    public func inspectProtobufOpenvdbEbpfSpans(path: String, world: String = "main", maxSpans: Int = 64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", body: [
+            "world": world,
+            "path": path,
+            "max_spans": maxSpans,
+        ])
     }
 
     private func getJSON(path: String) async throws -> [String: Any] {

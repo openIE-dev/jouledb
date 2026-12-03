@@ -216,38 +216,142 @@ impl AlpCodec {
             });
         }
 
-        let mut out = Vec::with_capacity(count);
+        let mut out = vec![0.0f64; count];
         let mut pos = 18usize;
         let data_bytes = &bytes[pos..pos + count * width];
         let inv_check_base = min_int as i128;
+        let fast_i64_safe = min_int >= -(i64::MAX / 2) && min_int <= (i64::MAX / 2);
         match width {
             1 => {
-                for &b in data_bytes {
-                    let val_int = (inv_check_base + (b as i128)) as i64;
-                    out.push((val_int as f64) / scale);
+                // Exact 256-entry L1 lookup table: executes IEEE-754 `fdiv` at most 256 times
+                // per segment instead of `65,536` times (`256x` fewer `fdiv`s on `l_quantity`, `l_discount`, `l_tax`)!
+                let mut lut = [0.0f64; 256];
+                if exp == 0 {
+                    for (b, slot) in lut.iter_mut().enumerate() {
+                        *slot = ((inv_check_base + (b as i128)) as i64) as f64;
+                    }
+                } else {
+                    for (b, slot) in lut.iter_mut().enumerate() {
+                        *slot = (((inv_check_base + (b as i128)) as i64) as f64) / scale;
+                    }
+                }
+                let mut dst_chunks = out.chunks_exact_mut(8);
+                let mut src_chunks = data_bytes.chunks_exact(8);
+                for (dst, src) in (&mut dst_chunks).zip(&mut src_chunks) {
+                    dst[0] = lut[src[0] as usize];
+                    dst[1] = lut[src[1] as usize];
+                    dst[2] = lut[src[2] as usize];
+                    dst[3] = lut[src[3] as usize];
+                    dst[4] = lut[src[4] as usize];
+                    dst[5] = lut[src[5] as usize];
+                    dst[6] = lut[src[6] as usize];
+                    dst[7] = lut[src[7] as usize];
+                }
+                for (d_slot, &b) in dst_chunks
+                    .into_remainder()
+                    .iter_mut()
+                    .zip(src_chunks.remainder().iter())
+                {
+                    *d_slot = lut[b as usize];
                 }
             }
             2 => {
-                for ch in data_bytes.chunks_exact(2) {
-                    let d = u16::from_le_bytes([ch[0], ch[1]]) as i128;
-                    let val_int = (inv_check_base + d) as i64;
-                    out.push((val_int as f64) / scale);
+                if fast_i64_safe {
+                    if exp == 0 {
+                        for (d_slot, ch) in out.iter_mut().zip(data_bytes.chunks_exact(2)) {
+                            let d = i64::from(u16::from_le_bytes([ch[0], ch[1]]));
+                            *d_slot = (min_int + d) as f64;
+                        }
+                    } else {
+                        let mut dst_chunks = out.chunks_exact_mut(8);
+                        let mut src_chunks = data_bytes.chunks_exact(16);
+                        for (dst, src) in (&mut dst_chunks).zip(&mut src_chunks) {
+                            let v0 = (min_int + i64::from(u16::from_le_bytes([src[0], src[1]]))) as f64;
+                            let v1 = (min_int + i64::from(u16::from_le_bytes([src[2], src[3]]))) as f64;
+                            let v2 = (min_int + i64::from(u16::from_le_bytes([src[4], src[5]]))) as f64;
+                            let v3 = (min_int + i64::from(u16::from_le_bytes([src[6], src[7]]))) as f64;
+                            let v4 = (min_int + i64::from(u16::from_le_bytes([src[8], src[9]]))) as f64;
+                            let v5 = (min_int + i64::from(u16::from_le_bytes([src[10], src[11]]))) as f64;
+                            let v6 = (min_int + i64::from(u16::from_le_bytes([src[12], src[13]]))) as f64;
+                            let v7 = (min_int + i64::from(u16::from_le_bytes([src[14], src[15]]))) as f64;
+                            dst[0] = v0 / scale;
+                            dst[1] = v1 / scale;
+                            dst[2] = v2 / scale;
+                            dst[3] = v3 / scale;
+                            dst[4] = v4 / scale;
+                            dst[5] = v5 / scale;
+                            dst[6] = v6 / scale;
+                            dst[7] = v7 / scale;
+                        }
+                        for (d_slot, ch) in dst_chunks
+                            .into_remainder()
+                            .iter_mut()
+                            .zip(src_chunks.remainder().chunks_exact(2))
+                        {
+                            let d = i64::from(u16::from_le_bytes([ch[0], ch[1]]));
+                            *d_slot = ((min_int + d) as f64) / scale;
+                        }
+                    }
+                } else {
+                    for (d_slot, ch) in out.iter_mut().zip(data_bytes.chunks_exact(2)) {
+                        let d = u16::from_le_bytes([ch[0], ch[1]]) as i128;
+                        let val_int = (inv_check_base + d) as i64;
+                        *d_slot = (val_int as f64) / scale;
+                    }
                 }
             }
             4 => {
-                for ch in data_bytes.chunks_exact(4) {
-                    let d = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as i128;
-                    let val_int = (inv_check_base + d) as i64;
-                    out.push((val_int as f64) / scale);
+                if fast_i64_safe {
+                    if exp == 0 {
+                        for (d_slot, ch) in out.iter_mut().zip(data_bytes.chunks_exact(4)) {
+                            let d = i64::from(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                            *d_slot = (min_int + d) as f64;
+                        }
+                    } else {
+                        let mut dst_chunks = out.chunks_exact_mut(8);
+                        let mut src_chunks = data_bytes.chunks_exact(32);
+                        for (dst, src) in (&mut dst_chunks).zip(&mut src_chunks) {
+                            let v0 = (min_int + i64::from(u32::from_le_bytes([src[0], src[1], src[2], src[3]]))) as f64;
+                            let v1 = (min_int + i64::from(u32::from_le_bytes([src[4], src[5], src[6], src[7]]))) as f64;
+                            let v2 = (min_int + i64::from(u32::from_le_bytes([src[8], src[9], src[10], src[11]]))) as f64;
+                            let v3 = (min_int + i64::from(u32::from_le_bytes([src[12], src[13], src[14], src[15]]))) as f64;
+                            let v4 = (min_int + i64::from(u32::from_le_bytes([src[16], src[17], src[18], src[19]]))) as f64;
+                            let v5 = (min_int + i64::from(u32::from_le_bytes([src[20], src[21], src[22], src[23]]))) as f64;
+                            let v6 = (min_int + i64::from(u32::from_le_bytes([src[24], src[25], src[26], src[27]]))) as f64;
+                            let v7 = (min_int + i64::from(u32::from_le_bytes([src[28], src[29], src[30], src[31]]))) as f64;
+                            dst[0] = v0 / scale;
+                            dst[1] = v1 / scale;
+                            dst[2] = v2 / scale;
+                            dst[3] = v3 / scale;
+                            dst[4] = v4 / scale;
+                            dst[5] = v5 / scale;
+                            dst[6] = v6 / scale;
+                            dst[7] = v7 / scale;
+                        }
+                        for (d_slot, ch) in dst_chunks
+                            .into_remainder()
+                            .iter_mut()
+                            .zip(src_chunks.remainder().chunks_exact(4))
+                        {
+                            let d = i64::from(u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+                            *d_slot = ((min_int + d) as f64) / scale;
+                        }
+                    }
+                } else {
+                    for (d_slot, ch) in out.iter_mut().zip(data_bytes.chunks_exact(4)) {
+                        let d = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as i128;
+                        let val_int = (inv_check_base + d) as i64;
+                        *d_slot = (val_int as f64) / scale;
+                    }
                 }
             }
             _ => {
-                for ch in data_bytes.chunks_exact(8) {
+                for (d_slot, ch) in out.iter_mut().zip(data_bytes.chunks_exact(8)) {
                     let d = u64::from_le_bytes([
                         ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
                     ]) as i128;
                     let val_int = (inv_check_base + d) as i64;
-                    out.push((val_int as f64) / scale);
+                    *d_slot = (val_int as f64) / scale;
                 }
             }
         }
@@ -372,56 +476,79 @@ impl AlpCodec {
         let data_bytes = &bytes[18..crumb_pos];
         let inv_check_base = min_int as i128;
 
-        for &ri_u32 in rows {
-            let ri = ri_u32 as usize;
-            if ri >= count {
-                continue;
+        if width == 1 && !has_crumbs && rows.len() >= 64 {
+            let mut lut = [0.0f64; 256];
+            if exp == 0 {
+                for (b, slot) in lut.iter_mut().enumerate() {
+                    *slot = ((inv_check_base + (b as i128)) as i64) as f64;
+                }
+            } else {
+                for (b, slot) in lut.iter_mut().enumerate() {
+                    *slot = (((inv_check_base + (b as i128)) as i64) as f64) / scale;
+                }
             }
-            let d: i128 = match width {
-                1 => data_bytes[ri] as i128,
-                2 => {
-                    let o = ri * 2;
-                    u16::from_le_bytes([data_bytes[o], data_bytes[o + 1]]) as i128
+            for &ri_u32 in rows {
+                let ri = ri_u32 as usize;
+                if ri < count {
+                    out[ri] = lut[data_bytes[ri] as usize];
                 }
-                4 => {
-                    let o = ri * 4;
-                    u32::from_le_bytes([
-                        data_bytes[o],
-                        data_bytes[o + 1],
-                        data_bytes[o + 2],
-                        data_bytes[o + 3],
-                    ]) as i128
+            }
+        } else {
+            for &ri_u32 in rows {
+                let ri = ri_u32 as usize;
+                if ri >= count {
+                    continue;
                 }
-                _ => {
-                    let o = ri * 8;
-                    u64::from_le_bytes([
-                        data_bytes[o],
-                        data_bytes[o + 1],
-                        data_bytes[o + 2],
-                        data_bytes[o + 3],
-                        data_bytes[o + 4],
-                        data_bytes[o + 5],
-                        data_bytes[o + 6],
-                        data_bytes[o + 7],
-                    ]) as i128
-                }
-            };
-            let val_int = (inv_check_base + d) as i64;
-            let mut val = (val_int as f64) / scale;
-            if has_crumbs {
-                let packed = bytes[crumb_pos + (ri >> 2)];
-                let crumb = (packed >> ((ri & 3) * 2)) & 0x03;
-                let ulp_delta: i64 = match crumb {
-                    0 => 0,
-                    1 => 1,
-                    2 => -1,
-                    _ => 2,
+                let d: i128 = match width {
+                    1 => data_bytes[ri] as i128,
+                    2 => {
+                        let o = ri * 2;
+                        u16::from_le_bytes([data_bytes[o], data_bytes[o + 1]]) as i128
+                    }
+                    4 => {
+                        let o = ri * 4;
+                        u32::from_le_bytes([
+                            data_bytes[o],
+                            data_bytes[o + 1],
+                            data_bytes[o + 2],
+                            data_bytes[o + 3],
+                        ]) as i128
+                    }
+                    _ => {
+                        let o = ri * 8;
+                        u64::from_le_bytes([
+                            data_bytes[o],
+                            data_bytes[o + 1],
+                            data_bytes[o + 2],
+                            data_bytes[o + 3],
+                            data_bytes[o + 4],
+                            data_bytes[o + 5],
+                            data_bytes[o + 6],
+                            data_bytes[o + 7],
+                        ]) as i128
+                    }
                 };
-                if ulp_delta != 0 {
-                    val = f64::from_bits(val.to_bits().wrapping_add_signed(ulp_delta));
+                let val_int = (inv_check_base + d) as i64;
+                let mut val = if exp == 0 {
+                    val_int as f64
+                } else {
+                    (val_int as f64) / scale
+                };
+                if has_crumbs {
+                    let packed = bytes[crumb_pos + (ri >> 2)];
+                    let crumb = (packed >> ((ri & 3) * 2)) & 0x03;
+                    let ulp_delta: i64 = match crumb {
+                        0 => 0,
+                        1 => 1,
+                        2 => -1,
+                        _ => 2,
+                    };
+                    if ulp_delta != 0 {
+                        val = f64::from_bits(val.to_bits().wrapping_add_signed(ulp_delta));
+                    }
                 }
+                out[ri] = val;
             }
-            out[ri] = val;
         }
 
         let mut pc_b = [0u8; 4];
@@ -455,6 +582,211 @@ impl AlpCodec {
             out[idx] = f64::from_bits(u64::from_le_bytes(raw_b));
         }
         Ok(out)
+    }
+
+    /// Compactly decode **only** `rows.len()` values from an [`AlpCodec::encode`] buffer into
+    /// `out_compact` (`rows` must be sorted ascending `u32` indices), eliminating `512 KB`/segment
+    /// `vec![0.0f64; 65536]` zero-fill page faults on selective scans (`TPC-H Q06`, `Q14`)!
+    pub fn gather_selected(
+        bytes: &[u8],
+        rows: &[u32],
+        out_compact: &mut Vec<f64>,
+    ) -> Result<(), CodecError> {
+        out_compact.clear();
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() < 8 || &bytes[0..4] != b"ALP1" {
+            return Err(CodecError::InvalidFormat {
+                reason: "invalid ALP1 header".into(),
+            });
+        }
+        let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+        if count == 0 {
+            return Ok(());
+        }
+        if bytes.len() < 18 {
+            return Err(CodecError::UnexpectedEof {
+                expected: 18,
+                actual: bytes.len(),
+            });
+        }
+        let exp = bytes[8] as usize;
+        let has_crumbs = (bytes[9] & 0x80) != 0;
+        let width = (bytes[9] & 0x7F) as usize;
+        if exp >= ALP_POW10.len() || !matches!(width, 1 | 2 | 4 | 8) {
+            return Err(CodecError::InvalidFormat {
+                reason: "invalid ALP exponent or byte width".into(),
+            });
+        }
+        let scale = ALP_POW10[exp];
+        let min_int = i64::from_le_bytes([
+            bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16], bytes[17],
+        ]);
+        let crumb_bytes = if has_crumbs { count.div_ceil(4) } else { 0 };
+        let data_bytes_len = count
+            .checked_mul(width)
+            .ok_or_else(|| CodecError::InvalidFormat {
+                reason: "ALP count/width overflow".into(),
+            })?;
+        let crumb_pos =
+            18usize
+                .checked_add(data_bytes_len)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP data offset overflow".into(),
+                })?;
+        let patch_hdr_pos =
+            crumb_pos
+                .checked_add(crumb_bytes)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP crumb offset overflow".into(),
+                })?;
+        let min_required =
+            patch_hdr_pos
+                .checked_add(4)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP header size overflow".into(),
+                })?;
+        if bytes.len() < min_required {
+            return Err(CodecError::UnexpectedEof {
+                expected: min_required,
+                actual: bytes.len(),
+            });
+        }
+
+        let data_bytes = &bytes[18..crumb_pos];
+        let inv_check_base = min_int as i128;
+        out_compact.reserve(rows.len());
+
+        if width == 1 && !has_crumbs {
+            let mut lut = [0.0f64; 256];
+            if exp == 0 {
+                for (b, slot) in lut.iter_mut().enumerate() {
+                    *slot = ((inv_check_base + (b as i128)) as i64) as f64;
+                }
+            } else {
+                for (b, slot) in lut.iter_mut().enumerate() {
+                    *slot = (((inv_check_base + (b as i128)) as i64) as f64) / scale;
+                }
+            }
+            for &ri_u32 in rows {
+                let ri = ri_u32 as usize;
+                if ri >= count {
+                    return Err(CodecError::InvalidFormat {
+                        reason: "gather_selected row index out of bounds".into(),
+                    });
+                }
+                out_compact.push(lut[data_bytes[ri] as usize]);
+            }
+        } else {
+            for &ri_u32 in rows {
+                let ri = ri_u32 as usize;
+                if ri >= count {
+                    return Err(CodecError::InvalidFormat {
+                        reason: "gather_selected row index out of bounds".into(),
+                    });
+                }
+                let d: i128 = match width {
+                    1 => data_bytes[ri] as i128,
+                    2 => {
+                        let o = ri * 2;
+                        u16::from_le_bytes([data_bytes[o], data_bytes[o + 1]]) as i128
+                    }
+                    4 => {
+                        let o = ri * 4;
+                        u32::from_le_bytes([
+                            data_bytes[o],
+                            data_bytes[o + 1],
+                            data_bytes[o + 2],
+                            data_bytes[o + 3],
+                        ]) as i128
+                    }
+                    _ => {
+                        let o = ri * 8;
+                        u64::from_le_bytes([
+                            data_bytes[o],
+                            data_bytes[o + 1],
+                            data_bytes[o + 2],
+                            data_bytes[o + 3],
+                            data_bytes[o + 4],
+                            data_bytes[o + 5],
+                            data_bytes[o + 6],
+                            data_bytes[o + 7],
+                        ]) as i128
+                    }
+                };
+                let val_int = (inv_check_base + d) as i64;
+                let mut val = if exp == 0 {
+                    val_int as f64
+                } else {
+                    (val_int as f64) / scale
+                };
+                if has_crumbs {
+                    let packed = bytes[crumb_pos + (ri >> 2)];
+                    let crumb = (packed >> ((ri & 3) * 2)) & 0x03;
+                    let ulp_delta: i64 = match crumb {
+                        0 => 0,
+                        1 => 1,
+                        2 => -1,
+                        _ => 2,
+                    };
+                    if ulp_delta != 0 {
+                        val = f64::from_bits(val.to_bits().wrapping_add_signed(ulp_delta));
+                    }
+                }
+                out_compact.push(val);
+            }
+        }
+
+        let patch_count = u32::from_le_bytes([
+            bytes[patch_hdr_pos],
+            bytes[patch_hdr_pos + 1],
+            bytes[patch_hdr_pos + 2],
+            bytes[patch_hdr_pos + 3],
+        ]) as usize;
+        if patch_count > 0 {
+            let pos_patches = patch_hdr_pos + 4;
+            let patch_bytes = patch_count
+                .checked_mul(12)
+                .ok_or_else(|| CodecError::InvalidFormat {
+                    reason: "ALP patch count overflow".into(),
+                })?;
+            if bytes.len().saturating_sub(pos_patches) < patch_bytes {
+                return Err(CodecError::UnexpectedEof {
+                    expected: pos_patches.saturating_add(patch_bytes),
+                    actual: bytes.len(),
+                });
+            }
+            let mut pcur = pos_patches;
+            for _ in 0..patch_count {
+                let idx = u32::from_le_bytes([
+                    bytes[pcur],
+                    bytes[pcur + 1],
+                    bytes[pcur + 2],
+                    bytes[pcur + 3],
+                ]);
+                let raw_bits = u64::from_le_bytes([
+                    bytes[pcur + 4],
+                    bytes[pcur + 5],
+                    bytes[pcur + 6],
+                    bytes[pcur + 7],
+                    bytes[pcur + 8],
+                    bytes[pcur + 9],
+                    bytes[pcur + 10],
+                    bytes[pcur + 11],
+                ]);
+                pcur += 12;
+                if (idx as usize) >= count {
+                    return Err(CodecError::InvalidFormat {
+                        reason: format!("ALP patch index {idx} out of bounds for len {count}"),
+                    });
+                }
+                if let Ok(sel_pos) = rows.binary_search(&idx) {
+                    out_compact[sel_pos] = f64::from_bits(raw_bits);
+                }
+            }
+        }
+        Ok(())
     }
 }
 

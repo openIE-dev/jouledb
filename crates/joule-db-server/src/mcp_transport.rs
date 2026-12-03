@@ -2035,7 +2035,80 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_lakehouse_firmware_bim_spans",
-        "Inspect zero-ETL binary headers, spatial BIM centroids, flash address maps, and seekable WebDAV HTTP 206 byte spans for Lance (.lance), DuckDB (.duckdb), Core ML (.mlmodel), Cinema DPX/Cineon (.dpx/.cin), 3MF & IFC BIM (.3mf/.ifc), Cap'n Proto & FlatBuffers (.capnp/.fb/.binfb), MCU Firmware (.uf2/.hex/.srec), and RRDtool/Whisper TSDB (.rrd/.wsp) across all 83 Binary CAS formats",
+        "Inspect zero-ETL binary headers, spatial BIM centroids, flash address maps, and seekable WebDAV HTTP 206 byte spans for Lance (.lance), DuckDB (.duckdb), Core ML (.mlmodel), Cinema DPX/Cineon (.dpx/.cin), 3MF & IFC BIM (.3mf/.ifc), Cap'n Proto & FlatBuffers (.capnp/.fb/.binfb), MCU Firmware (.uf2/.hex/.srec), and RRDtool/Whisper TSDB (.rrd/.wsp) across all 91 Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" },
+                "max_spans": { "type": "integer", "description": "Maximum spans to extract (default 64)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.multidim_pgm_build",
+        "Build a PVLDB 2020 §5 Multi-Dimensional Z-Order Learned PGM Spatial Index (21-bit monotonic axis quantization -> 63-bit 3D Morton Z-curve + epsilon-bounded PLA PgmIndex + Tropf-Herzog BIGMIN octant pruning + MPG1 CRC-32 serialization)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "MultiDimPGM-Index handle name" },
+                "epsilon": { "type": "integer", "description": "PLA rank prediction error bound epsilon >= 1 (default 64)" },
+                "points": {
+                    "type": "array",
+                    "description": "Array of [x_i64, y_i64, z_i64, value_f64] 3D points",
+                    "items": { "type": "array" }
+                },
+                "table": { "type": "string", "description": "Optional SQL table name to populate 3D points from" },
+                "x_column": { "type": "string", "description": "Optional SQL X integer column name" },
+                "y_column": { "type": "string", "description": "Optional SQL Y integer column name" },
+                "z_column": { "type": "string", "description": "Optional SQL Z integer column name" },
+                "value_column": { "type": "string", "description": "Optional SQL numeric measure column name (defaults to 1.0)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.multidim_pgm_query",
+        "Execute an exact 3D orthogonal box [x_lo..=x_hi] x [y_lo..=y_hi] x [z_lo..=z_hi] COUNT + SUM query on a PVLDB 2020 §5 MultiDimPGM-Index using learned PGM rank bounds and Tropf-Herzog BIGMIN Z-order octant jumps (0 drift vs SQL 3D BETWEEN)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name", "x_lo", "x_hi", "y_lo", "y_hi", "z_lo", "z_hi"],
+            "properties": {
+                "name": { "type": "string", "description": "Registered MultiDimPGM-Index handle name" },
+                "x_lo": { "type": "integer", "description": "Inclusive lower X bound" },
+                "x_hi": { "type": "integer", "description": "Inclusive upper X bound" },
+                "y_lo": { "type": "integer", "description": "Inclusive lower Y bound" },
+                "y_hi": { "type": "integer", "description": "Inclusive upper Y bound" },
+                "z_lo": { "type": "integer", "description": "Inclusive lower Z bound" },
+                "z_hi": { "type": "integer", "description": "Inclusive upper Z bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.fastlanes_cascade_scan",
+        "Encode into or range-scan a SIGMOD 2023 x BtrBlocks Cascaded FastLanes-1024 column (JFL3\\x01 frame auto-selecting Constant, RLE, DictFastLanes, DeltaFastLanes, or ForFastLanes per 1,024-row block with O(1) disjoint/full-cover skip and 0 drift vs SQL BETWEEN)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["handle"],
+            "properties": {
+                "handle": { "type": "string", "description": "FastLanesCascade column handle name" },
+                "action": { "type": "string", "description": "encode | scan | encode_and_scan (default 'encode_and_scan')" },
+                "values": {
+                    "type": "array",
+                    "description": "Optional array of i64 values to compress into JFL3\\x01",
+                    "items": { "type": "integer" }
+                },
+                "table": { "type": "string", "description": "Optional SQL table name to compress from" },
+                "column": { "type": "string", "description": "Optional SQL integer column name" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound for range scan" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound for range scan" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_protobuf_openvdb_ebpf_spans",
+        "Inspect zero-ETL binary headers, voxel tree topologies, raw EXIF sensor frames, and seekable WebDAV HTTP 206 byte spans for Protobuf (.pb/.desc/.fds), PyTorch/NPZ (.pt/.pth/.ckpt/.npz), OpenVDB & Blender BPHYS (.vdb/.bphys), Camera RAW (.dng/.cr3/.arw/.nef), PCB Gerber/DEF/LEF (.gbr/.gtl/.def/.lef), Linux eBPF/BTF (.btf/.bpf), Redis RDB/AOF (.rdb/.aof), and WMO GRIB2 (.grib2/.grb2) across all 91 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],

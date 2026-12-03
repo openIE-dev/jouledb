@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.42.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.43.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.42.0"
+#define JOULEDB_SDK_VERSION "0.43.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -752,6 +752,91 @@ static inline int jouledb_dbsp_multi_join_delta_checkpoint_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/dbsp/multi-join/delta-checkpoint", body, out_buf, out_cap);
+}
+
+/* Builds a PVLDB 2020 §5 MultiDimPGM 3D Z-order + BIGMIN spatial index on 127.0.0.1:`port`. */
+static inline int jouledb_multidim_pgm_build_local(
+    unsigned short port,
+    const char *name,
+    unsigned int epsilon,
+    const char *points_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (epsilon == 0) epsilon = 64;
+    if (!points_json) points_json = "[]";
+    char body[4096];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"epsilon\":%u,\"points\":%s}",
+        name,
+        epsilon,
+        points_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/multidim-pgm/build", body, out_buf, out_cap);
+}
+
+/* Queries a MultiDimPGM-Index over [x_lo..x_hi] x [y_lo..y_hi] x [z_lo..z_hi] on 127.0.0.1:`port`. */
+static inline int jouledb_multidim_pgm_query_local(
+    unsigned short port,
+    const char *name,
+    long long x_lo,
+    long long x_hi,
+    long long y_lo,
+    long long y_hi,
+    long long z_lo,
+    long long z_hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    char body[512];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"x_lo\":%lld,\"x_hi\":%lld,\"y_lo\":%lld,\"y_hi\":%lld,\"z_lo\":%lld,\"z_hi\":%lld}",
+        name,
+        x_lo,
+        x_hi,
+        y_lo,
+        y_hi,
+        z_lo,
+        z_hi
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/multidim-pgm/query", body, out_buf, out_cap);
+}
+
+/* Encodes into or scans a SIGMOD 2023 x BtrBlocks Cascaded FastLanes-1024 (JFL3\x01) column on 127.0.0.1:`port`. */
+static inline int jouledb_fastlanes_cascade_scan_local(
+    unsigned short port,
+    const char *handle,
+    const char *action,
+    const char *values_json,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!handle) return -1;
+    if (!action) action = "encode_and_scan";
+    if (!values_json) values_json = "[]";
+    char body[4096];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"handle\":\"%s\",\"action\":\"%s\",\"values\":%s,\"lo\":%lld,\"hi\":%lld}",
+        handle,
+        action,
+        values_json,
+        lo,
+        hi
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/fastlanes-cascade/scan", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

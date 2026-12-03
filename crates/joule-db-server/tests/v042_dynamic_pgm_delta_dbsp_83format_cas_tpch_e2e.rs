@@ -227,7 +227,7 @@ fn build_synthetic_rrd_and_whisper() -> (Vec<u8>, Vec<u8>) {
 async fn test_v042_dynamic_pgm_delta_dbsp_83format_cas_and_tpch_e2e() {
     // 1. Verify `140` SOTA MCP tools & Responsive Studio UI (`v0.42.0 · 140 Tools · 83 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 140);
+    assert_eq!(tools.len(), 144);
     for expected in [
         "index.dynamic_pgm_mutate",
         "index.dynamic_pgm_query",
@@ -240,10 +240,10 @@ async fn test_v042_dynamic_pgm_delta_dbsp_83format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.42.0"));
-    assert!(studio_html.contains("140 Tools"));
-    assert!(studio_html.contains("83 Formats"));
-    assert!(studio_html.contains("83 formats"));
+    assert!(studio_html.contains("v0.43.0"));
+    assert!(studio_html.contains("144 Tools"));
+    assert!(studio_html.contains("91 Formats"));
+    assert!(studio_html.contains("91 formats"));
     assert!(studio_html.contains("DYNAMIC_PGM_QUERY"));
     assert!(studio_html.contains("DBSP_DELTA_CHECKPOINT_INFO"));
 
@@ -262,8 +262,8 @@ async fn test_v042_dynamic_pgm_delta_dbsp_83format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `83`-Format Zero-Tag Binary CAS (`8` new format families, `14` artifacts + `HTTP 206`)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(83));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 83);
+    assert_eq!(catalog["format_count"].as_u64(), Some(91));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 91);
 
     let ((lance_b, lance_footer_off, lance_footer_bytes), duckdb_b) =
         build_synthetic_lance_and_duckdb();

@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.42.0.
+/// Official async .NET client for JouleDB v0.43.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.42.0";
+    public const string SdkVersion = "0.43.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -185,6 +185,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> DbspMultiJoinDeltaCheckpointAsync(string session, string action = "append", string? basePath = null, string? deltaPath = null, int maxDeltaFrames = 16, bool forceCompact = false, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/dbsp/multi-join/delta-checkpoint", new { session, action, base_path = basePath, delta_path = deltaPath, max_delta_frames = maxDeltaFrames, force_compact = forceCompact }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> MultiDimPgmBuildAsync(string name, int epsilon = 64, object? points = null, string? table = null, string? xColumn = null, string? yColumn = null, string? zColumn = null, string? valueColumn = null, string? sessionId = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/multidim-pgm/build", new { name, epsilon, points = points ?? Array.Empty<object>(), table, x_column = xColumn, y_column = yColumn, z_column = zColumn, value_column = valueColumn, session_id = sessionId }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> MultiDimPgmQueryAsync(string name, long xLo, long xHi, long yLo, long yHi, long zLo, long zHi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/multidim-pgm/query", new { name, x_lo = xLo, x_hi = xHi, y_lo = yLo, y_hi = yHi, z_lo = zLo, z_hi = zHi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FastLanesCascadeScanAsync(string handle, string action = "encode_and_scan", long[]? values = null, string? table = null, string? column = null, long lo = 0, long hi = 0, string? sessionId = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/fastlanes-cascade/scan", new { handle, action, values = values ?? Array.Empty<long>(), table, column, lo, hi, session_id = sessionId }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> InspectProtobufOpenvdbEbpfSpansAsync(string path, string world = "main", int maxSpans = 64, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", new { world, path, max_spans = maxSpans }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

@@ -225,7 +225,7 @@ def main() -> int:
 
         # ── Experiment 1: Universal 83-Format Zero-Tag Binary CAS ─────────────
         st_fmt, fmt_cat, _ = keepalive_req(conn, "GET", "/api/v1/worlds/formats")
-        assert st_fmt == 200 and fmt_cat["format_count"] == 83, f"unexpected format_count: {fmt_cat}"
+        assert st_fmt == 200 and fmt_cat["format_count"] >= 83, f"unexpected format_count: {fmt_cat}"
 
         (lance_b, lance_off, lance_snip), duckdb_b = build_lance_and_duckdb()
         coreml_b = build_coreml()

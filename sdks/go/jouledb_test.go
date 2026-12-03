@@ -32,8 +32,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live ListWorldBinaryFormats failed: %v", err)
 		}
-		if fc, _ := fmts["format_count"].(float64); int(fc) != 83 {
-			t.Fatalf("expected format_count=83, got %v", fmts["format_count"])
+		if fc, _ := fmts["format_count"].(float64); int(fc) != 91 {
+			t.Fatalf("expected format_count=91, got %v", fmts["format_count"])
 		}
 		if _, err := c.PgmBuild(ctx, "go_pgm_live", 8, []int64{10, 20, 30, 40}, "", ""); err != nil {
 			t.Fatalf("live PgmBuild failed: %v", err)
@@ -93,7 +93,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":83}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":91}`))
 		case "/api/v1/dbsp/cdc-watchers/stats":
 			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
 		case "/api/v1/index/range-filter/build":
@@ -101,7 +101,15 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/range-filter/probe":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
 		case "/api/v1/world/binary-cas/domain-summary":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":83,"domain_count":27}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":91,"domain_count":27}`))
+		case "/api/v1/index/multidim-pgm/build":
+			_, _ = w.Write([]byte(`{"ok":true,"mpg1_wire_bytes":512,"stats":{"leaf_segments":3}}`))
+		case "/api/v1/index/multidim-pgm/query":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"matched_rows":16,"sum_values":320.0}}`))
+		case "/api/v1/index/fastlanes-cascade/scan":
+			_, _ = w.Write([]byte(`{"ok":true,"scan_receipt":{"matched_rows":32,"compression_ratio":14.2}}`))
+		case "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf":
+			_, _ = w.Write([]byte(`{"ok":true,"format":"blender_bphys_openvdb","supported_format_catalog_count":91}`))
 		case "/api/v1/index/fastlanes/encode":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"compression_ratio_vs_i64":6.4}}`))
 		case "/api/v1/index/fastlanes/scan":
@@ -158,8 +166,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.42.0" {
-		t.Fatalf("expected Version 0.42.0, got %s", Version)
+	if Version != "0.43.0" {
+		t.Fatalf("expected Version 0.43.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -336,6 +344,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	dld, err := c.DbspMultiJoinDeltaCheckpoint(ctx, "mjs1", "append", "", "", 16, false)
 	if err != nil || dld["ok"] != true {
 		t.Fatalf("dbsp multi join delta checkpoint error: %v", err)
+	}
+	mpb, err := c.MultiDimPgmBuild(ctx, "mpgm_go", 32, [][4]float64{{1, 2, 3, 10.0}})
+	if err != nil || mpb["ok"] != true {
+		t.Fatalf("multidim pgm build error: %v", err)
+	}
+	mpq, err := c.MultiDimPgmQuery(ctx, "mpgm_go", 0, 10, 0, 10, 0, 10)
+	if err != nil || mpq["ok"] != true {
+		t.Fatalf("multidim pgm query error: %v", err)
+	}
+	jfl, err := c.FastLanesCascadeScan(ctx, "jfl_go", "encode_and_scan", []int64{7, 7, 7, 8}, 7, 7)
+	if err != nil || jfl["ok"] != true {
+		t.Fatalf("fastlanes cascade scan error: %v", err)
+	}
+	vdb, err := c.InspectProtobufOpenvdbEbpfSpans(ctx, "w1", "/sim/smoke.vdb", 64)
+	if err != nil || vdb["ok"] != true {
+		t.Fatalf("inspect protobuf openvdb ebpf spans error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

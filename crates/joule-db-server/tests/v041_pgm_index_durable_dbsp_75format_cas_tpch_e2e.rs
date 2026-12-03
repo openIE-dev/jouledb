@@ -244,7 +244,7 @@ fn build_synthetic_vortex() -> (Vec<u8>, u64, Vec<u8>) {
 async fn test_v041_pgm_index_durable_dbsp_75format_cas_and_tpch_e2e() {
     // 1. Verify `136` SOTA MCP tools & Responsive Studio UI (`v0.41.0 · 136 Tools`, `75 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 140);
+    assert_eq!(tools.len(), 144);
     for expected in [
         "index.pgm_build",
         "index.pgm_query",
@@ -257,10 +257,10 @@ async fn test_v041_pgm_index_durable_dbsp_75format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.42.0"));
-    assert!(studio_html.contains("140 Tools"));
-    assert!(studio_html.contains("83 Formats"));
-    assert!(studio_html.contains("83 formats"));
+    assert!(studio_html.contains("v0.43.0"));
+    assert!(studio_html.contains("144 Tools"));
+    assert!(studio_html.contains("91 Formats"));
+    assert!(studio_html.contains("91 formats"));
     assert!(studio_html.contains("PGM_INDEX_QUERY"));
     assert!(studio_html.contains("DBSP_CHECKPOINT_INFO"));
 
@@ -279,8 +279,8 @@ async fn test_v041_pgm_index_durable_dbsp_75format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `75`-Format Zero-Tag Binary CAS (`8` new format families, `15` artifacts + `HTTP 206`)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(83));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 83);
+    assert_eq!(catalog["format_count"].as_u64(), Some(91));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 91);
 
     let (gz_b, bz2_b, lz4_b) = build_synthetic_gzip_bz2_lz4();
     let (jxl_b, djvu_b) = build_synthetic_jxl_and_djvu();

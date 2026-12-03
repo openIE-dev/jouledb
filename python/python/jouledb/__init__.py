@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.42.0"
+__version__ = "0.43.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1839,6 +1839,102 @@ class Connection:
                 "max_delta_frames": int(max_delta_frames),
                 "force_compact": bool(force_compact),
             },
+        )
+
+    # ── v0.43.0: PVLDB 2020 §5 MultiDimPGM Spatial Index, JFL3\x01 Cascaded FastLanes-1024, & 91-Format CAS ──
+
+    def multidim_pgm_build(
+        self,
+        name: str,
+        epsilon: int = 64,
+        points: Optional[List[List[float]]] = None,
+        table: Optional[str] = None,
+        x_column: Optional[str] = None,
+        y_column: Optional[str] = None,
+        z_column: Optional[str] = None,
+        value_column: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build a PVLDB 2020 §5 MultiDimPGM 3D Z-order + BIGMIN learned spatial index."""
+        pts = [
+            [int(p[0]), int(p[1]), int(p[2]), float(p[3]) if len(p) > 3 else 1.0]
+            for p in (points or [])
+        ]
+        return self._json_request(
+            "POST",
+            "/api/v1/index/multidim-pgm/build",
+            {
+                "name": name,
+                "epsilon": int(epsilon),
+                "points": pts,
+                "table": table,
+                "x_column": x_column,
+                "y_column": y_column,
+                "z_column": z_column,
+                "value_column": value_column,
+            },
+        )
+
+    def multidim_pgm_query(
+        self,
+        name: str,
+        x_lo: int,
+        x_hi: int,
+        y_lo: int,
+        y_hi: int,
+        z_lo: int,
+        z_hi: int,
+    ) -> Dict[str, Any]:
+        """Execute an exact 3D orthogonal box COUNT + SUM query on a MultiDimPGM-Index."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/multidim-pgm/query",
+            {
+                "name": name,
+                "x_lo": int(x_lo),
+                "x_hi": int(x_hi),
+                "y_lo": int(y_lo),
+                "y_hi": int(y_hi),
+                "z_lo": int(z_lo),
+                "z_hi": int(z_hi),
+            },
+        )
+
+    def fastlanes_cascade_scan(
+        self,
+        handle: str,
+        action: str = "encode_and_scan",
+        values: Optional[List[int]] = None,
+        table: Optional[str] = None,
+        column: Optional[str] = None,
+        lo: int = 0,
+        hi: int = 0,
+    ) -> Dict[str, Any]:
+        """Encode into or range-scan a SIGMOD 2023 × BtrBlocks Cascaded FastLanes-1024 (JFL3\\x01) column."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/fastlanes-cascade/scan",
+            {
+                "handle": handle,
+                "action": action,
+                "values": [int(v) for v in (values or [])],
+                "table": table,
+                "column": column,
+                "lo": int(lo),
+                "hi": int(hi),
+            },
+        )
+
+    def inspect_protobuf_openvdb_ebpf_spans(
+        self,
+        path: str,
+        world: str = "main",
+        max_spans: int = 64,
+    ) -> Dict[str, Any]:
+        """Inspect zero-ETL binary headers and HTTP 206 byte spans across the 91-format Binary CAS."""
+        return self._json_request(
+            "POST",
+            "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf",
+            {"world": world, "path": path, "max_spans": int(max_spans)},
         )
 
     def close(self) -> None:  # stateless HTTP; kept for DB-API-style use

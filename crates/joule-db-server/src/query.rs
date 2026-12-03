@@ -428,6 +428,53 @@ pub trait QueryExecutor: Send + Sync {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_multidim_pgm_index(
+        &self,
+        _name: &str,
+        _epsilon: usize,
+        _points: &[(i64, i64, i64, f64)],
+        _table: Option<&str>,
+        _x_column: Option<&str>,
+        _y_column: Option<&str>,
+        _z_column: Option<&str>,
+        _value_column: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "build_multidim_pgm_index unsupported on this executor",
+        ))
+    }
+
+    fn query_multidim_pgm_index(
+        &self,
+        _name: &str,
+        _x_range: (i64, i64),
+        _y_range: (i64, i64),
+        _z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::MultiDimPgmQueryResult, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "query_multidim_pgm_index unsupported on this executor",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_fastlanes_cascade(
+        &self,
+        _handle: &str,
+        _action: &str,
+        _values: &[i64],
+        _table: Option<&str>,
+        _column: Option<&str>,
+        _lo: i64,
+        _hi: i64,
+        _session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "scan_fastlanes_cascade unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -738,6 +785,11 @@ pub struct SotaFrontierRuntime {
     pub pgm_indexes: std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::PgmIndex>>,
     pub dynamic_pgm_indexes:
         std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::DynamicPgmIndex>>,
+    pub multidim_pgm_indexes:
+        std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::MultiDimPgmIndex>>,
+    pub fastlanes_cascade_cols: std::sync::RwLock<
+        HashMap<String, joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn>,
+    >,
 }
 
 impl SimpleQueryExecutor {
@@ -4261,6 +4313,460 @@ impl SimpleQueryExecutor {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_multidim_pgm_index_impl(
+        &self,
+        name: &str,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let idx_name = name.trim();
+        if idx_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "MultiDimPGM-Index `name` must be non-empty",
+            ));
+        }
+        let eps = epsilon.max(1);
+        let loaded_points: Vec<(i64, i64, i64, f64)> = if let (Some(rt), Some(rx), Some(ry), Some(rz)) =
+            (table, x_column, y_column, z_column)
+            && !rt.trim().is_empty()
+            && !rx.trim().is_empty()
+            && !ry.trim().is_empty()
+            && !rz.trim().is_empty()
+        {
+            let clean = |raw: &str| -> String {
+                raw.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            };
+            let tbl = clean(rt);
+            let xc = clean(rx);
+            let yc = clean(ry);
+            let zc = clean(rz);
+            let vc_opt = value_column.map(clean).filter(|s| !s.is_empty());
+            if tbl.is_empty() || xc.is_empty() || yc.is_empty() || zc.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "MultiDimPGM-Index table and coordinate columns must be valid SQL identifiers",
+                ));
+            }
+            let sql = if let Some(ref vc) = vc_opt {
+                format!("SELECT {xc}, {yc}, {zc}, {vc} FROM {tbl}")
+            } else {
+                format!("SELECT {xc}, {yc}, {zc} FROM {tbl}")
+            };
+            let resp = self.execute_inner_mode(
+                &QueryRequest {
+                    sql,
+                    session_id: session_id.map(String::from),
+                    ..Default::default()
+                },
+                Instant::now(),
+                false,
+            )?;
+            let parse_i64_cell = |c: &serde_json::Value| -> Option<i64> {
+                c.as_i64()
+                    .or_else(|| c.as_f64().map(|f| f as i64))
+                    .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            };
+            let mut out = Vec::with_capacity(resp.rows.len());
+            for row in &resp.rows {
+                let (Some(x), Some(y), Some(z)) = (
+                    row.first().and_then(parse_i64_cell),
+                    row.get(1).and_then(parse_i64_cell),
+                    row.get(2).and_then(parse_i64_cell),
+                ) else {
+                    continue;
+                };
+                let v = if vc_opt.is_some() {
+                    row.get(3)
+                        .and_then(|c| {
+                            c.as_f64()
+                                .or_else(|| c.as_i64().map(|i| i as f64))
+                                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                        })
+                        .unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                out.push((x, y, z, v));
+            }
+            out
+        } else {
+            points.to_vec()
+        };
+
+        let idx = joule_db_query::pgm_index::MultiDimPgmIndex::build(&loaded_points, eps);
+        let stats = idx.stats();
+        let wire_bytes = idx.to_bytes().map(|b| b.len()).unwrap_or(0);
+        let mut wmap = self
+            .sota_frontier
+            .multidim_pgm_indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        wmap.insert(idx_name.to_string(), idx);
+        Ok(serde_json::json!({
+            "ok": true,
+            "name": idx_name,
+            "mpg1_wire_bytes": wire_bytes,
+            "stats": stats,
+        }))
+    }
+
+    pub fn query_multidim_pgm_index_impl(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::MultiDimPgmQueryResult, QueryErrorResponse> {
+        let idx_name = name.trim();
+        let rmap = self
+            .sota_frontier
+            .multidim_pgm_indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rmap.get(idx_name) else {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "MultiDimPGM-Index '{idx_name}' not found"
+            )));
+        };
+        Ok(idx.query_box(x_range, y_range, z_range))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_fastlanes_cascade_impl(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let h_name = handle.trim();
+        if h_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "FastLanesCascade `handle` must be non-empty",
+            ));
+        }
+        let norm_act = action.trim().to_ascii_lowercase();
+        let act = if norm_act.is_empty() {
+            "encode_and_scan"
+        } else {
+            norm_act.as_str()
+        };
+
+        let has_input = !values.is_empty()
+            || (table.is_some_and(|t| !t.trim().is_empty())
+                && column.is_some_and(|c| !c.trim().is_empty()));
+
+        let mut encode_receipt = None;
+        if act == "encode" || (act == "encode_and_scan" && has_input) {
+            let loaded_vals: Vec<i64> = if let (Some(rt), Some(rc)) = (table, column)
+                && !rt.trim().is_empty()
+                && !rc.trim().is_empty()
+            {
+                let clean = |raw: &str| -> String {
+                    raw.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect()
+                };
+                let tbl = clean(rt);
+                let col = clean(rc);
+                if tbl.is_empty() || col.is_empty() {
+                    return Err(QueryErrorResponse::execution_error(
+                        "FastLanesCascade table and column must be valid SQL identifiers",
+                    ));
+                }
+                let resp = self.execute_inner_mode(
+                    &QueryRequest {
+                        sql: format!("SELECT {col} FROM {tbl}"),
+                        session_id: session_id.map(String::from),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                    false,
+                )?;
+                let mut out = Vec::with_capacity(resp.rows.len());
+                for row in &resp.rows {
+                    let Some(c) = row.first() else {
+                        continue;
+                    };
+                    if let Some(v) = c
+                        .as_i64()
+                        .or_else(|| c.as_f64().map(|f| f as i64))
+                        .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    {
+                        out.push(v);
+                    }
+                }
+                out
+            } else {
+                values.to_vec()
+            };
+            let (col_obj, rcpt) =
+                joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn::encode(
+                    h_name,
+                    &loaded_vals,
+                );
+            let mut wmap = self
+                .sota_frontier
+                .fastlanes_cascade_cols
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wmap.insert(h_name.to_string(), col_obj);
+            encode_receipt = Some(rcpt);
+        }
+
+        if act == "encode" {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "encode",
+                "handle": h_name,
+                "encode_receipt": encode_receipt,
+            }));
+        }
+
+        if act != "scan" && act != "encode_and_scan" {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "invalid FastLanesCascade `action` '{act}': expected 'encode', 'scan', or 'encode_and_scan'"
+            )));
+        }
+
+        let scan_receipt = {
+            let rmap = self
+                .sota_frontier
+                .fastlanes_cascade_cols
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(col_obj) = rmap.get(h_name) else {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "FastLanesCascade column '{h_name}' not found"
+                )));
+            };
+            col_obj.scan_between(lo, hi)
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "action": act,
+            "handle": h_name,
+            "encode_receipt": encode_receipt,
+            "scan_receipt": scan_receipt,
+            "matched_sum_str": scan_receipt.matched_sum.to_string(),
+        }))
+    }
+
+    /// Execute `PVLDB 2020 §5` `MultiDimPGM-Index` 3D Z-Order + `BIGMIN` Learned Spatial Box Query TVF:
+    /// `SELECT * FROM MULTIDIM_PGM_QUERY('idx_name', x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)`
+    pub fn try_execute_multidim_pgm_query_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "multidim_pgm_query")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 7 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "MULTIDIM_PGM_QUERY expects 7 arguments: MULTIDIM_PGM_QUERY('index_name', x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let name = raw_args[0].trim();
+        let mut parsed_coords = [0i64; 6];
+        for (idx_a, slot) in parsed_coords.iter_mut().enumerate() {
+            let Ok(v) = raw_args[idx_a + 1].trim().parse::<i64>() else {
+                return Some(Err(QueryErrorResponse::execution_error(
+                    "MULTIDIM_PGM_QUERY coordinate bounds must be valid i64 integers",
+                )));
+            };
+            *slot = v;
+        }
+        let (res, stats) = {
+            let rmap = self
+                .sota_frontier
+                .multidim_pgm_indexes
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(idx) = rmap.get(name) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "MultiDimPGM-Index '{name}' not found"
+                ))));
+            };
+            (
+                idx.query_box(
+                    (parsed_coords[0], parsed_coords[1]),
+                    (parsed_coords[2], parsed_coords[3]),
+                    (parsed_coords[4], parsed_coords[5]),
+                ),
+                idx.stats(),
+            )
+        };
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "index_name".to_string(),
+                "x_lo".to_string(),
+                "x_hi".to_string(),
+                "y_lo".to_string(),
+                "y_hi".to_string(),
+                "z_lo".to_string(),
+                "z_hi".to_string(),
+                "matched_rows".to_string(),
+                "sum_values".to_string(),
+                "morton_lo".to_string(),
+                "morton_hi".to_string(),
+                "candidate_points_inspected".to_string(),
+                "octant_bigmin_jumps".to_string(),
+                "rows_skipped_by_jumps".to_string(),
+                "pgm_model_bytes".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(name),
+                serde_json::json!(parsed_coords[0]),
+                serde_json::json!(parsed_coords[1]),
+                serde_json::json!(parsed_coords[2]),
+                serde_json::json!(parsed_coords[3]),
+                serde_json::json!(parsed_coords[4]),
+                serde_json::json!(parsed_coords[5]),
+                serde_json::json!(res.matched_rows as i64),
+                serde_json::json!(res.sum_values),
+                serde_json::json!(res.morton_lo as i64),
+                serde_json::json!(res.morton_hi as i64),
+                serde_json::json!(res.candidate_points_inspected as i64),
+                serde_json::json!(res.octant_bigmin_jumps as i64),
+                serde_json::json!(res.rows_skipped_by_jumps as i64),
+                serde_json::json!(stats.pgm_model_bytes as i64),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("PVLDB2020_MultiDim_ZOrder_BIGMIN_Learned_PGM_Index".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute `SIGMOD 2023` × `BtrBlocks` Cascaded `FastLanes-1024` (`JFL3\x01`) Scan TVF:
+    /// `SELECT * FROM FASTLANES_CASCADE_SCAN('handle', lo, hi)`
+    pub fn try_execute_fastlanes_cascade_scan_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "fastlanes_cascade_scan")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "FASTLANES_CASCADE_SCAN expects 3 arguments: FASTLANES_CASCADE_SCAN('handle', lo, hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let handle = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "FASTLANES_CASCADE_SCAN `lo` must be a valid i64 integer",
+            )));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "FASTLANES_CASCADE_SCAN `hi` must be a valid i64 integer",
+            )));
+        };
+        let rcpt = {
+            let rmap = self
+                .sota_frontier
+                .fastlanes_cascade_cols
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(col_obj) = rmap.get(handle) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "FastLanesCascade column '{handle}' not found"
+                ))));
+            };
+            col_obj.scan_between(lo, hi)
+        };
+        let sum_json = i64::try_from(rcpt.matched_sum)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| serde_json::json!(rcpt.matched_sum.to_string()));
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "handle".to_string(),
+                "query_lo".to_string(),
+                "query_hi".to_string(),
+                "matched_rows".to_string(),
+                "matched_sum".to_string(),
+                "total_rows".to_string(),
+                "total_blocks".to_string(),
+                "blocks_skipped_disjoint".to_string(),
+                "blocks_full_cover_o1".to_string(),
+                "blocks_boundary_evaluated".to_string(),
+                "jfl3_wire_bytes".to_string(),
+                "compression_ratio".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(handle),
+                serde_json::json!(lo),
+                serde_json::json!(hi),
+                serde_json::json!(rcpt.matched_rows as i64),
+                sum_json,
+                serde_json::json!(rcpt.total_rows as i64),
+                serde_json::json!(rcpt.total_blocks as i64),
+                serde_json::json!(rcpt.blocks_skipped_disjoint as i64),
+                serde_json::json!(rcpt.blocks_full_cover_o1 as i64),
+                serde_json::json!(rcpt.blocks_boundary_evaluated as i64),
+                serde_json::json!(rcpt.jfl3_wire_bytes as i64),
+                serde_json::json!(rcpt.compression_ratio),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2023_BtrBlocks_FastLanes_JFL3_Cascaded_Frame".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
     /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
     /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])`
     pub fn try_execute_dbsp_join_sync_sql(
@@ -5203,6 +5709,59 @@ impl QueryExecutor for SimpleQueryExecutor {
             delta_path,
             max_delta_frames,
             force_compact,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_multidim_pgm_index(
+        &self,
+        name: &str,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.build_multidim_pgm_index_impl(
+            name,
+            epsilon,
+            points,
+            table,
+            x_column,
+            y_column,
+            z_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_multidim_pgm_index(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::MultiDimPgmQueryResult, QueryErrorResponse> {
+        self.query_multidim_pgm_index_impl(name, x_range, y_range, z_range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_fastlanes_cascade(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.scan_fastlanes_cascade_impl(
+            handle, action, values, table, column, lo, hi, session_id,
         )
     }
 
@@ -7082,6 +7641,38 @@ impl SimpleQueryExecutor {
                     start,
                 ) {
                     return dckpt_res;
+                }
+            }
+
+            // Native PVLDB 2020 §5 `MultiDimPGM-Index` 3D Z-Order + `BIGMIN` Learned Spatial Box Query TVF
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"multidim_pgm_query(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(mpgm_res) = self.try_execute_multidim_pgm_query_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return mpgm_res;
+                }
+            }
+
+            // Native SIGMOD 2023 × BtrBlocks Cascaded `FastLanes-1024` (`JFL3\x01`) Scan TVF
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"fastlanes_cascade_scan(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(jfl3_res) = self.try_execute_fastlanes_cascade_scan_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return jfl3_res;
                 }
             }
         }

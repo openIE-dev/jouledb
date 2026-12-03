@@ -461,7 +461,7 @@ impl ColRel {
     fn load_segment<'a>(&'a self, seg_idx: usize, cols: &[&str]) -> Option<SegData<'a>> {
         match self {
             ColRel::Disk(dt) => dt
-                .load_segment_columns(seg_idx, cols)
+                .load_segment_columns_no_zones(seg_idx, cols)
                 .ok()
                 .map(SegData::Owned),
             ColRel::Mem(tc) => {
@@ -584,7 +584,6 @@ impl ColRel {
                     let mut int_lfs: Vec<LocalFilter> = Vec::new();
                     let mut raw_txt_lfs: Vec<(String, Expression)> = Vec::new();
                     let mut rest_lfs: Vec<LocalFilter> = Vec::new();
-                    let mut rest_cols = HashSet::new();
                     for lf in filters {
                         if matches!(
                             lf,
@@ -593,11 +592,9 @@ impl ColRel {
                             int_lfs.push(lf.clone());
                         } else if let LocalFilter::Expr(e) = lf
                             && let Some(tcol) = extract_raw_text_filter_col(self, dt, e)
-                            && !payload_cols.iter().any(|p| p.eq_ignore_ascii_case(&tcol))
                         {
                             raw_txt_lfs.push((tcol, e.clone()));
                         } else {
-                            lf.collect_cols(self, &mut rest_cols);
                             rest_lfs.push(lf.clone());
                         }
                     }
@@ -606,7 +603,7 @@ impl ColRel {
                     int_lfs[0].collect_cols(self, &mut first_cols);
                     let first_vec: Vec<String> = first_cols.into_iter().collect();
                     let first_refs: Vec<&str> = first_vec.iter().map(String::as_str).collect();
-                    let mut tc = dt.load_segment_columns(seg_idx, &first_refs).ok()?;
+                    let mut tc = dt.load_segment_columns_no_zones(seg_idx, &first_refs).ok()?;
                     let mut sel_1a = filter_segment_rows(&tc, &int_lfs[..1])?;
                     if sel_1a.is_empty() {
                         return Some(None);
@@ -620,7 +617,7 @@ impl ColRel {
                         if !rem_int_cols.is_empty() {
                             let rem_vec: Vec<String> = rem_int_cols.into_iter().collect();
                             let rem_refs: Vec<&str> = rem_vec.iter().map(String::as_str).collect();
-                            dt.load_columns_into_selected(
+                            dt.load_columns_into_selected_no_zones(
                                 seg_idx,
                                 &rem_refs,
                                 Some(&sel_1a),
@@ -642,22 +639,49 @@ impl ColRel {
                                 }
                                 sel_1a = next_sel;
                                 for flf in fallback_lfs {
-                                    flf.collect_cols(self, &mut rest_cols);
                                     rest_lfs.push(flf);
                                 }
                             }
                             Ok((None, _)) => return Some(None),
-                            Err(fallback_lfs) => {
+                            Err(_) => {
                                 return None;
                             }
                         }
+                    }
+                    if !rest_lfs.is_empty() {
+                        match apply_raw_text_iso_col_cmp_filters(
+                            self,
+                            dt,
+                            seg_idx,
+                            &rest_lfs,
+                            Some(sel_1a),
+                        ) {
+                            Ok((Some(next_sel), rem_lfs)) => {
+                                if next_sel.is_empty() {
+                                    return Some(None);
+                                }
+                                sel_1a = next_sel;
+                                rest_lfs = rem_lfs;
+                            }
+                            Ok((None, _)) => return Some(None),
+                            Err(()) => return None,
+                        }
+                    }
+                    let mut rest_cols = HashSet::new();
+                    for lf in &rest_lfs {
+                        lf.collect_cols(self, &mut rest_cols);
                     }
                     rest_cols.retain(|c| !tc.cols.contains_key(c));
                     if !rest_cols.is_empty() {
                         let rest_vec: Vec<String> = rest_cols.into_iter().collect();
                         let rest_refs: Vec<&str> = rest_vec.iter().map(String::as_str).collect();
-                        dt.load_columns_into_selected(seg_idx, &rest_refs, Some(&sel_1a), &mut tc)
-                            .ok()?;
+                        dt.load_columns_into_selected_no_zones(
+                            seg_idx,
+                            &rest_refs,
+                            Some(&sel_1a),
+                            &mut tc,
+                        )
+                        .ok()?;
                     }
                     let sel_1b = if rest_lfs.is_empty() {
                         sel_1a
@@ -676,7 +700,7 @@ impl ColRel {
                     int_lfs[0].collect_cols(self, &mut first_cols);
                     let first_vec: Vec<String> = first_cols.into_iter().collect();
                     let first_refs: Vec<&str> = first_vec.iter().map(String::as_str).collect();
-                    let mut tc = dt.load_segment_columns(seg_idx, &first_refs).ok()?;
+                    let mut tc = dt.load_segment_columns_no_zones(seg_idx, &first_refs).ok()?;
                     let mut sel = filter_segment_rows(&tc, &int_lfs[..1])?;
                     if sel.is_empty() {
                         return Some(None);
@@ -689,8 +713,13 @@ impl ColRel {
                     if !rem_cols.is_empty() {
                         let rem_vec: Vec<String> = rem_cols.into_iter().collect();
                         let rem_refs: Vec<&str> = rem_vec.iter().map(String::as_str).collect();
-                        dt.load_columns_into_selected(seg_idx, &rem_refs, Some(&sel), &mut tc)
-                            .ok()?;
+                        dt.load_columns_into_selected_no_zones(
+                            seg_idx,
+                            &rem_refs,
+                            Some(&sel),
+                            &mut tc,
+                        )
+                        .ok()?;
                     }
                     sel = filter_segment_rows_subset(&tc, &int_lfs[1..], Some(&sel))?;
                     if sel.is_empty() {
@@ -704,7 +733,6 @@ impl ColRel {
                     let mut single_lfs: Vec<LocalFilter> = Vec::new();
                     let mut multi_lfs: Vec<LocalFilter> = Vec::new();
                     let mut single_cols = HashSet::new();
-                    let mut multi_cols = HashSet::new();
                     for lf in filters {
                         if let LocalFilter::Expr(e) = lf
                             && let Some(tcol) = extract_raw_text_filter_col(self, dt, e)
@@ -718,7 +746,6 @@ impl ColRel {
                             single_cols.extend(cset);
                             single_lfs.push(lf.clone());
                         } else {
-                            multi_cols.extend(cset);
                             multi_lfs.push(lf.clone());
                         }
                     }
@@ -746,7 +773,7 @@ impl ColRel {
                     if !single_lfs.is_empty() {
                         let s_vec: Vec<String> = single_cols.iter().cloned().collect();
                         let s_refs: Vec<&str> = s_vec.iter().map(String::as_str).collect();
-                        dt.load_columns_into_selected(
+                        dt.load_columns_into_selected_no_zones(
                             seg_idx,
                             &s_refs,
                             cur_sel.as_deref(),
@@ -762,11 +789,35 @@ impl ColRel {
                     }
 
                     if !multi_lfs.is_empty() {
+                        match apply_raw_text_iso_col_cmp_filters(
+                            self,
+                            dt,
+                            seg_idx,
+                            &multi_lfs,
+                            cur_sel,
+                        ) {
+                            Ok((Some(next_sel), rem_multi)) => {
+                                if next_sel.is_empty() {
+                                    return Some(None);
+                                }
+                                cur_sel = Some(next_sel);
+                                multi_lfs = rem_multi;
+                            }
+                            Ok((None, _)) => return Some(None),
+                            Err(()) => return None,
+                        }
+                    }
+
+                    if !multi_lfs.is_empty() {
+                        let mut multi_cols = HashSet::new();
+                        for lf in &multi_lfs {
+                            lf.collect_cols(self, &mut multi_cols);
+                        }
                         multi_cols.retain(|c| !tc.cols.contains_key(c));
                         if !multi_cols.is_empty() {
                             let m_vec: Vec<String> = multi_cols.into_iter().collect();
                             let m_refs: Vec<&str> = m_vec.iter().map(String::as_str).collect();
-                            dt.load_columns_into_selected(
+                            dt.load_columns_into_selected_no_zones(
                                 seg_idx,
                                 &m_refs,
                                 cur_sel.as_deref(),
@@ -795,8 +846,13 @@ impl ColRel {
                     .filter(|&c| !tc.cols.contains_key(c))
                     .collect();
                 if !missing_payload.is_empty() {
-                    dt.load_columns_into_selected(seg_idx, &missing_payload, Some(&sel), &mut tc)
-                        .ok()?;
+                    dt.load_columns_into_selected_no_zones(
+                        seg_idx,
+                        &missing_payload,
+                        Some(&sel),
+                        &mut tc,
+                    )
+                    .ok()?;
                 }
                 Some(Some((SegData::Owned(tc), sel)))
             }
@@ -1516,6 +1572,151 @@ fn apply_raw_text_dict_filters(
     }
     let out_sel = cur_sel.unwrap_or_else(|| (0..seg_len as u32).collect());
     Ok((Some(out_sel), fallback_lfs))
+}
+
+#[inline]
+fn parse_iso_ymd_bytes_to_i32(b: &[u8]) -> Option<i32> {
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let d = |c: u8| -> Option<i32> { c.is_ascii_digit().then(|| i32::from(c - b'0')) };
+    let y = d(b[0])? * 1000 + d(b[1])? * 100 + d(b[2])? * 10 + d(b[3])?;
+    let m = d(b[5])? * 10 + d(b[6])?;
+    let day = d(b[8])? * 10 + d(b[9])?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((y << 9) | (m << 5) | day)
+}
+
+/// Evaluate 2-column `.jcol` ISO-date comparisons (`l_commitdate < l_receiptdate`,
+/// `l_shipdate < l_commitdate` in `TPC-H Q04`, `Q12`, `Q21`) directly over `RawTextSlice`
+/// without allocating `256 KB` `Vec<u32>` or `Arc<str>` dictionaries!
+fn apply_raw_text_iso_col_cmp_filters(
+    rel: &ColRel,
+    dt: &DiskColumnTable,
+    seg_idx: usize,
+    lfs: &[LocalFilter],
+    initial_sel: Option<Vec<u32>>,
+) -> Result<(Option<Vec<u32>>, Vec<LocalFilter>), ()> {
+    let resolve_plain_text_col = |ex: &Expression| -> Option<String> {
+        let raw_c = match ex {
+            Expression::Column(c) => c.as_str(),
+            Expression::QualifiedColumn { column, .. } => column.as_str(),
+            _ => return None,
+        };
+        let canon = rel.resolve_col_name(raw_c)?;
+        let &ci = dt.col_index.get(&canon)?;
+        matches!(dt.inferred_col_kind(ci), DiskColKind::Text).then_some(canon)
+    };
+
+    let mut cand_cmps: Vec<(String, Operator, String, LocalFilter)> = Vec::new();
+    let mut rem_lfs: Vec<LocalFilter> = Vec::new();
+    for lf in lfs {
+        if let LocalFilter::Expr(Expression::Binary { left, op, right }) = lf
+            && matches!(
+                op,
+                Operator::Eq
+                    | Operator::Ne
+                    | Operator::Lt
+                    | Operator::Le
+                    | Operator::Gt
+                    | Operator::Ge
+            )
+            && let (Some(ca), Some(cb)) =
+                (resolve_plain_text_col(left), resolve_plain_text_col(right))
+            && ca != cb
+        {
+            cand_cmps.push((ca, *op, cb, lf.clone()));
+        } else {
+            rem_lfs.push(lf.clone());
+        }
+    }
+    let seg_len = dt.segments.get(seg_idx).ok_or(())?.len as usize;
+    if cand_cmps.is_empty() {
+        let out = initial_sel.unwrap_or_else(|| (0..seg_len as u32).collect());
+        return Ok((Some(out), rem_lfs));
+    }
+
+    let mut loaded: Vec<(String, crate::disk_col_segments::RawTextSlice, Vec<i32>)> = Vec::new();
+    let mut ensure_iso_col = |cname: &str| -> Option<usize> {
+        if let Some(idx) = loaded.iter().position(|(n, _, _)| n == cname) {
+            return Some(idx);
+        }
+        let ts = dt.read_raw_text_slice(seg_idx, cname).ok()??;
+        let mut keys = Vec::with_capacity(ts.dict_len);
+        for di in 0..ts.dict_len {
+            keys.push(parse_iso_ymd_bytes_to_i32(ts.dict_bytes(di))?);
+        }
+        let idx = loaded.len();
+        loaded.push((cname.to_string(), ts, keys));
+        Some(idx)
+    };
+
+    let mut active_cmps: Vec<(usize, Operator, usize)> = Vec::with_capacity(cand_cmps.len());
+    for (ca, op, cb, orig_lf) in cand_cmps {
+        if let (Some(ia), Some(ib)) = (ensure_iso_col(&ca), ensure_iso_col(&cb)) {
+            active_cmps.push((ia, op, ib));
+        } else {
+            rem_lfs.push(orig_lf);
+        }
+    }
+    if active_cmps.is_empty() {
+        let out = initial_sel.unwrap_or_else(|| (0..seg_len as u32).collect());
+        return Ok((Some(out), rem_lfs));
+    }
+
+    let row_ok = |ri: usize| -> bool {
+        for &(ia, op, ib) in &active_cmps {
+            let (_, ref tsa, ref ka) = loaded[ia];
+            let (_, ref tsb, ref kb) = loaded[ib];
+            let (Some(ca), Some(cb)) = (tsa.code_at(ri), tsb.code_at(ri)) else {
+                return false;
+            };
+            let (Some(&va), Some(&vb)) = (ka.get(ca as usize), kb.get(cb as usize)) else {
+                return false;
+            };
+            let pass = match op {
+                Operator::Eq => va == vb,
+                Operator::Ne => va != vb,
+                Operator::Lt => va < vb,
+                Operator::Le => va <= vb,
+                Operator::Gt => va > vb,
+                Operator::Ge => va >= vb,
+                _ => false,
+            };
+            if !pass {
+                return false;
+            }
+        }
+        true
+    };
+
+    let next_sel: Vec<u32> = match initial_sel {
+        Some(prev) => {
+            let mut out = Vec::with_capacity(prev.len());
+            for r in prev {
+                if row_ok(r as usize) {
+                    out.push(r);
+                }
+            }
+            out
+        }
+        None => {
+            let mut out = Vec::new();
+            for ri in 0..seg_len {
+                if row_ok(ri) {
+                    out.push(ri as u32);
+                }
+            }
+            out
+        }
+    };
+    if next_sel.is_empty() {
+        Ok((None, Vec::new()))
+    } else {
+        Ok((Some(next_sel), rem_lfs))
+    }
 }
 
 /// Owned scalar value for compact build rows, group keys, and output assembly.
@@ -8717,25 +8918,38 @@ fn decorrelate_conjunct(
                 match fast_res {
                     FastCorrMap::M1(m) => {
                         let tcol = map_to_target_col(out_ri0, out_c0)?;
-                        let arc_m = Arc::new(m);
-                        if let (Some(col_order), Some(segs)) = (fused_self_cols_opt, fused_segs_opt)
-                        {
-                            let surviving_rows: usize = segs.iter().map(|tc| tc.len).sum();
-                            let mut int_cols = HashSet::new();
-                            for c in &col_order {
-                                if outer_rels[target_outer_ri].rel.col_is_int(c) {
-                                    int_cols.insert(c.clone());
+                        let outer_tot = outer_rels[target_outer_ri].rel.total_rows().max(1);
+                        let did_fuse =
+                            if let (Some(col_order), Some(segs)) = (fused_self_cols_opt, fused_segs_opt)
+                            {
+                                let surviving_rows: usize = segs.iter().map(|tc| tc.len).sum();
+                                let mut int_cols = HashSet::new();
+                                for c in &col_order {
+                                    if outer_rels[target_outer_ri].rel.col_is_int(c) {
+                                        int_cols.insert(c.clone());
+                                    }
                                 }
-                            }
-                            outer_rels[target_outer_ri].rel =
-                                ColRel::PreFilteredSegs(Arc::new(PreFilteredRel {
-                                    total_rows: surviving_rows,
-                                    col_order,
-                                    int_cols,
-                                    segs,
-                                }));
-                            local_filters[target_outer_ri].clear();
+                                outer_rels[target_outer_ri].rel =
+                                    ColRel::PreFilteredSegs(Arc::new(PreFilteredRel {
+                                        total_rows: surviving_rows,
+                                        col_order,
+                                        int_cols,
+                                        segs,
+                                    }));
+                                local_filters[target_outer_ri].clear();
+                                true
+                            } else {
+                                false
+                            };
+                        if !did_fuse && m.len().saturating_mul(4) <= outer_tot {
+                            let kset = IntKeySet::from_vec(m.keys().copied().collect());
+                            push_intersect_key_in(
+                                &mut local_filters[target_outer_ri],
+                                tcol.clone(),
+                                kset,
+                            );
                         }
+                        let arc_m = Arc::new(m);
                         local_filters[target_outer_ri].push(LocalFilter::CorrScalar1 {
                             key_col: tcol,
                             lhs_expr: outer_lhs,
@@ -8799,6 +9013,15 @@ fn decorrelate_conjunct(
                 ) {
                     m.insert(k, v);
                 }
+            }
+            let outer_tot = outer_rels[target_outer_ri].rel.total_rows().max(1);
+            if m.len().saturating_mul(4) <= outer_tot {
+                let kset = IntKeySet::from_vec(m.keys().copied().collect());
+                push_intersect_key_in(
+                    &mut local_filters[target_outer_ri],
+                    tcol.clone(),
+                    kset,
+                );
             }
             local_filters[target_outer_ri].push(LocalFilter::CorrScalar1 {
                 key_col: tcol,

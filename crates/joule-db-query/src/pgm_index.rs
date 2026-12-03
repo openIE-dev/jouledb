@@ -1642,6 +1642,565 @@ impl DynamicPgmIndex {
     }
 }
 
+// ============================================================================
+// PVLDB 2020 §5 Multi-Dimensional Z-Order Learned PGM Spatial Index (`MPG1`)
+// ============================================================================
+
+const MPGM_WIRE_MAGIC: &[u8; 4] = b"MPG1";
+const MORTON3D_MAX_COORD: u32 = (1u32 << 21) - 1;
+
+#[inline]
+fn spread_bits_3d_21(v: u32) -> u64 {
+    let mut x = u64::from(v & MORTON3D_MAX_COORD);
+    x = (x | (x << 32)) & 0x001f_0000_0000_ffff;
+    x = (x | (x << 16)) & 0x001f_0000_ff00_00ff;
+    x = (x | (x << 8)) & 0x100f_00f0_0f00_f00f;
+    x = (x | (x << 4)) & 0x10c3_0c30_c30c_30c3;
+    x = (x | (x << 2)) & 0x1249_2492_4924_9249;
+    x
+}
+
+#[inline]
+fn compact_bits_3d_21(mut x: u64) -> u32 {
+    x &= 0x1249_2492_4924_9249;
+    x = (x ^ (x >> 2)) & 0x10c3_0c30_c30c_30c3;
+    x = (x ^ (x >> 4)) & 0x100f_00f0_0f00_f00f;
+    x = (x ^ (x >> 8)) & 0x001f_0000_ff00_00ff;
+    x = (x ^ (x >> 16)) & 0x001f_0000_0000_ffff;
+    x = (x ^ (x >> 32)) & 0x0000_0000_001f_ffff;
+    x as u32
+}
+
+/// Interleave three 21-bit unsigned coordinates `(qx, qy, qz)` into a 63-bit Morton Z-order key
+/// (`qx` at bits $3b$, `qy` at bits $3b+1$, `qz` at bits $3b+2$; always fits in non-negative `i64`).
+#[inline]
+pub fn morton3d_encode(qx: u32, qy: u32, qz: u32) -> u64 {
+    spread_bits_3d_21(qx) | (spread_bits_3d_21(qy) << 1) | (spread_bits_3d_21(qz) << 2)
+}
+
+/// Decode a 63-bit Morton Z-order key back into `(qx, qy, qz)` (`21` bits each).
+#[inline]
+pub fn morton3d_decode(code: u64) -> (u32, u32, u32) {
+    (
+        compact_bits_3d_21(code),
+        compact_bits_3d_21(code >> 1),
+        compact_bits_3d_21(code >> 2),
+    )
+}
+
+/// Tropf–Herzog `BIGMIN` over a 63-bit 3D Morton Z-order curve:
+/// Given `cur_code` outside `box_lo..=box_hi`, computes in $O(63)$ bit operations the **smallest
+/// Morton key `>= cur_code`** whose decoded `(qx, qy, qz)` lies inside `[box_lo..=box_hi]`, or `None`
+/// if no code `>= cur_code` intersects the query box.
+#[inline]
+pub fn morton3d_bigmin(cur_code: u64, box_lo: [u32; 3], box_hi: [u32; 3]) -> Option<u64> {
+    let (px, py, pz) = morton3d_decode(cur_code);
+    let pt = [px, py, pz];
+    if pt[0] >= box_lo[0]
+        && pt[0] <= box_hi[0]
+        && pt[1] >= box_lo[1]
+        && pt[1] <= box_hi[1]
+        && pt[2] >= box_lo[2]
+        && pt[2] <= box_hi[2]
+    {
+        return Some(cur_code);
+    }
+
+    let mut lo = box_lo;
+    let mut hi = box_hi;
+    let mut bigmin: Option<[u32; 3]> = None;
+
+    for bit_pos in (0..21u32).rev() {
+        let mask_bit = 1u32 << bit_pos;
+        let low_ones = mask_bit - 1;
+        // Iterate from MSB axis `2` (`qz`) down to `0` (`qx`) matching Morton bit order `3*bit_pos + d`!
+        for d in (0..3usize).rev() {
+            let c_b = (pt[d] >> bit_pos) & 1;
+            let lo_b = (lo[d] >> bit_pos) & 1;
+            let hi_b = (hi[d] >> bit_pos) & 1;
+            match (c_b, lo_b, hi_b) {
+                (0, 0, 0) | (1, 1, 1) => {}
+                (0, 0, 1) => {
+                    // `cur` goes into the `0`-subhalf; the `1`-subhalf starts at `(lo with bit=1, low bits=0)`
+                    // which is strictly `> cur` on this highest diverging bit and still inside `[lo, hi]`!
+                    let mut cand = lo;
+                    cand[d] = (lo[d] & !low_ones) | mask_bit;
+                    bigmin = Some(cand);
+                    // Restrict active search box to the `0`-subhalf for deeper bits:
+                    hi[d] = (hi[d] & !mask_bit) | low_ones;
+                }
+                (1, 0, 1) => {
+                    // `cur` is in the `1`-subhalf; restrict `lo[d]` to the `1`-subhalf:
+                    lo[d] = (lo[d] & !low_ones) | mask_bit;
+                }
+                (0, 1, 1) => {
+                    // `cur` is strictly below `lo[d]` at this bit: `lo` itself is the minimal valid suffix!
+                    return Some(morton3d_encode(lo[0], lo[1], lo[2]));
+                }
+                (1, 0, 0) => {
+                    // `cur` exceeds `hi[d]` at this bit: return the most recent `bigmin` candidate!
+                    return bigmin.map(|bm| morton3d_encode(bm[0], bm[1], bm[2]));
+                }
+                _ => return None,
+            }
+        }
+    }
+    bigmin.map(|bm| morton3d_encode(bm[0], bm[1], bm[2]))
+}
+
+#[inline]
+fn quantize_axis_21(val: i64, min_v: i64, max_v: i64) -> u32 {
+    if val <= min_v || min_v >= max_v {
+        return 0;
+    }
+    if val >= max_v {
+        let range = min_v.abs_diff(max_v);
+        return if range <= u64::from(MORTON3D_MAX_COORD) {
+            range as u32
+        } else {
+            MORTON3D_MAX_COORD
+        };
+    }
+    let off = min_v.abs_diff(val);
+    let range = min_v.abs_diff(max_v);
+    if range <= u64::from(MORTON3D_MAX_COORD) {
+        off as u32
+    } else {
+        (((off as u128) * u128::from(MORTON3D_MAX_COORD)) / (range as u128)) as u32
+    }
+}
+
+/// Statistics for a built [`MultiDimPgmIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiDimPgmStats {
+    pub total_rows: usize,
+    pub unique_morton_keys: usize,
+    pub epsilon: usize,
+    pub leaf_segments: usize,
+    pub hierarchy_levels: usize,
+    pub pgm_model_bytes: usize,
+    pub bounding_box_min: [i64; 3],
+    pub bounding_box_max: [i64; 3],
+    pub model_compression_vs_raw_coords: f64,
+}
+
+/// Diagnostic & aggregate result for a 3D orthogonal range query over [`MultiDimPgmIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiDimPgmQueryResult {
+    pub x_range: [i64; 2],
+    pub y_range: [i64; 2],
+    pub z_range: [i64; 2],
+    pub matched_rows: u64,
+    pub sum_values: f64,
+    pub morton_lo: u64,
+    pub morton_hi: u64,
+    pub candidate_points_inspected: usize,
+    pub octant_bigmin_jumps: usize,
+    pub rows_skipped_by_jumps: usize,
+}
+
+/// `PVLDB 2020 §5` Mapped 3D Morton Z-Order Learned `PGM-Index` (`MPG1`).
+///
+/// Maps arbitrary signed 3D integer coordinates `(x, y, z)` (such as `(lat_e6, lon_e6, epoch_s)`)
+/// monotonically onto a 63-bit Morton Z-order curve, learns an $\varepsilon$-bounded shrinking-cone
+/// PLA `PgmIndex` over the sorted Morton keys, and accelerates 3D orthogonal box queries via
+/// Tropf–Herzog `BIGMIN` octant jump-ahead fused with $O(\log_\varepsilon N)$ learned rank jumps.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiDimPgmIndex {
+    pub epsilon: usize,
+    pub min_bounds: [i64; 3],
+    pub max_bounds: [i64; 3],
+    pub pgm: PgmIndex,
+    pub morton_keys: Vec<u64>,
+    pub xs: Vec<i64>,
+    pub ys: Vec<i64>,
+    pub zs: Vec<i64>,
+    pub values: Vec<f64>,
+}
+
+impl MultiDimPgmIndex {
+    /// Build a 3D Z-order learned `MultiDimPgmIndex` from `(x, y, z, value)` points.
+    pub fn build(points: &[(i64, i64, i64, f64)], epsilon: usize) -> Self {
+        let eps = epsilon.max(1);
+        if points.is_empty() {
+            return Self {
+                epsilon: eps,
+                min_bounds: [0; 3],
+                max_bounds: [0; 3],
+                pgm: PgmIndex::build_with_values(&[], eps),
+                morton_keys: Vec::new(),
+                xs: Vec::new(),
+                ys: Vec::new(),
+                zs: Vec::new(),
+                values: Vec::new(),
+            };
+        }
+
+        let mut min_b = [i64::MAX; 3];
+        let mut max_b = [i64::MIN; 3];
+        for &(x, y, z, _) in points {
+            min_b[0] = min_b[0].min(x);
+            min_b[1] = min_b[1].min(y);
+            min_b[2] = min_b[2].min(z);
+            max_b[0] = max_b[0].max(x);
+            max_b[1] = max_b[1].max(y);
+            max_b[2] = max_b[2].max(z);
+        }
+
+        let mut tagged: Vec<(u64, i64, i64, i64, f64)> = points
+            .iter()
+            .map(|&(x, y, z, v)| {
+                let qx = quantize_axis_21(x, min_b[0], max_b[0]);
+                let qy = quantize_axis_21(y, min_b[1], max_b[1]);
+                let qz = quantize_axis_21(z, min_b[2], max_b[2]);
+                (morton3d_encode(qx, qy, qz), x, y, z, v)
+            })
+            .collect();
+        tagged.sort_unstable_by(|a, b| (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3)));
+
+        let n = tagged.len();
+        let mut morton_keys = Vec::with_capacity(n);
+        let mut xs = Vec::with_capacity(n);
+        let mut ys = Vec::with_capacity(n);
+        let mut zs = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(n);
+        let mut pgm_pairs = Vec::with_capacity(n);
+        for (mc, x, y, z, v) in tagged {
+            morton_keys.push(mc);
+            xs.push(x);
+            ys.push(y);
+            zs.push(z);
+            values.push(v);
+            pgm_pairs.push((mc as i64, v));
+        }
+
+        let pgm = PgmIndex::build_with_values(&pgm_pairs, eps);
+        Self {
+            epsilon: eps,
+            min_bounds: min_b,
+            max_bounds: max_b,
+            pgm,
+            morton_keys,
+            xs,
+            ys,
+            zs,
+            values,
+        }
+    }
+
+    /// Model footprint & compression statistics for this 3D Z-order PGM index.
+    pub fn stats(&self) -> MultiDimPgmStats {
+        let p_st = self.pgm.stats();
+        let raw_coord_bytes = (self.xs.len() * 24).max(1);
+        let model_bytes = p_st.model_bytes.saturating_add(64);
+        MultiDimPgmStats {
+            total_rows: self.xs.len(),
+            unique_morton_keys: p_st.distinct_keys,
+            epsilon: self.epsilon,
+            leaf_segments: p_st.leaf_segments,
+            hierarchy_levels: p_st.num_levels,
+            pgm_model_bytes: model_bytes,
+            bounding_box_min: self.min_bounds,
+            bounding_box_max: self.max_bounds,
+            model_compression_vs_raw_coords: if self.xs.is_empty() {
+                1.0
+            } else {
+                raw_coord_bytes as f64 / (model_bytes.max(1) as f64)
+            },
+        }
+    }
+
+    /// Map a Morton key `target` to the first row index `i` in `self.morton_keys` with `morton_keys[i] >= target`,
+    /// using the learned `PgmIndex` `prefix_counts` table in $O(\log_\varepsilon U + \log_2 \varepsilon)$.
+    #[inline]
+    fn lower_bound_row_for_morton(&self, target: u64) -> usize {
+        let (_, u_idx, _, _) = self.pgm.lower_bound_index(target as i64);
+        if u_idx >= self.pgm.unique_keys.len() {
+            self.morton_keys.len()
+        } else {
+            self.pgm.prefix_counts[u_idx] as usize
+        }
+    }
+
+    /// Execute an exact 3D orthogonal box `[x_lo..=x_hi] × [y_lo..=y_hi] × [z_lo..=z_hi]` `COUNT + SUM` query
+    /// using learned `PgmIndex` bracket prediction + Tropf–Herzog `BIGMIN` Z-order octant jumps!
+    pub fn query_box(
+        &self,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> MultiDimPgmQueryResult {
+        let (x_lo, x_hi) = x_range;
+        let (y_lo, y_hi) = y_range;
+        let (z_lo, z_hi) = z_range;
+        let empty_res = |m_lo: u64, m_hi: u64| MultiDimPgmQueryResult {
+            x_range: [x_lo, x_hi],
+            y_range: [y_lo, y_hi],
+            z_range: [z_lo, z_hi],
+            matched_rows: 0,
+            sum_values: 0.0,
+            morton_lo: m_lo,
+            morton_hi: m_hi,
+            candidate_points_inspected: 0,
+            octant_bigmin_jumps: 0,
+            rows_skipped_by_jumps: 0,
+        };
+
+        if self.morton_keys.is_empty()
+            || x_lo > x_hi
+            || y_lo > y_hi
+            || z_lo > z_hi
+            || x_hi < self.min_bounds[0]
+            || x_lo > self.max_bounds[0]
+            || y_hi < self.min_bounds[1]
+            || y_lo > self.max_bounds[1]
+            || z_hi < self.min_bounds[2]
+            || z_lo > self.max_bounds[2]
+        {
+            return empty_res(0, 0);
+        }
+
+        let cx_lo = x_lo.max(self.min_bounds[0]);
+        let cx_hi = x_hi.min(self.max_bounds[0]);
+        let cy_lo = y_lo.max(self.min_bounds[1]);
+        let cy_hi = y_hi.min(self.max_bounds[1]);
+        let cz_lo = z_lo.max(self.min_bounds[2]);
+        let cz_hi = z_hi.min(self.max_bounds[2]);
+
+        let box_qlo = [
+            quantize_axis_21(cx_lo, self.min_bounds[0], self.max_bounds[0]),
+            quantize_axis_21(cy_lo, self.min_bounds[1], self.max_bounds[1]),
+            quantize_axis_21(cz_lo, self.min_bounds[2], self.max_bounds[2]),
+        ];
+        let box_qhi = [
+            quantize_axis_21(cx_hi, self.min_bounds[0], self.max_bounds[0]),
+            quantize_axis_21(cy_hi, self.min_bounds[1], self.max_bounds[1]),
+            quantize_axis_21(cz_hi, self.min_bounds[2], self.max_bounds[2]),
+        ];
+        let morton_lo = morton3d_encode(box_qlo[0], box_qlo[1], box_qlo[2]);
+        let morton_hi = morton3d_encode(box_qhi[0], box_qhi[1], box_qhi[2]);
+
+        let start_row = self.lower_bound_row_for_morton(morton_lo);
+        let end_row = if morton_hi >= (1u64 << 63) - 1 {
+            self.morton_keys.len()
+        } else {
+            self.lower_bound_row_for_morton(morton_hi + 1)
+        };
+        if start_row >= end_row {
+            return empty_res(morton_lo, morton_hi);
+        }
+
+        let mut matched_rows = 0u64;
+        let mut sum = 0.0f64;
+        let mut comp = 0.0f64;
+        let mut inspected = 0usize;
+        let mut jumps = 0usize;
+        let mut skipped = 0usize;
+
+        let mut i = start_row;
+        while i < end_row {
+            let mc = self.morton_keys[i];
+            if mc > morton_hi {
+                break;
+            }
+            inspected += 1;
+            let x = self.xs[i];
+            let y = self.ys[i];
+            let z = self.zs[i];
+            if x >= cx_lo && x <= cx_hi && y >= cy_lo && y <= cy_hi && z >= cz_lo && z <= cz_hi {
+                matched_rows += 1;
+                let v = self.values[i];
+                let t = sum + v;
+                if sum.abs() >= v.abs() {
+                    comp += (sum - t) + v;
+                } else {
+                    comp += (v - t) + sum;
+                }
+                sum = t;
+                i += 1;
+                continue;
+            }
+
+            // If `mc` itself is outside the quantized Morton box `[box_qlo..=box_qhi]`, compute exact
+            // Tropf–Herzog `BIGMIN` and jump over the dead Morton octant via the learned `PgmIndex`!
+            let (qx, qy, qz) = morton3d_decode(mc);
+            if qx < box_qlo[0]
+                || qx > box_qhi[0]
+                || qy < box_qlo[1]
+                || qy > box_qhi[1]
+                || qz < box_qlo[2]
+                || qz > box_qhi[2]
+            {
+                let Some(next_mc) = morton3d_bigmin(mc, box_qlo, box_qhi) else {
+                    skipped += end_row.saturating_sub(i + 1);
+                    break;
+                };
+                if next_mc > morton_hi {
+                    skipped += end_row.saturating_sub(i + 1);
+                    break;
+                }
+                // Only invoke learned `PGM` rank jump when `i + 16` is still `< next_mc`!
+                if i + 16 < end_row && self.morton_keys[i + 16] < next_mc {
+                    let jumped = self.lower_bound_row_for_morton(next_mc).min(end_row);
+                    if jumped > i + 1 {
+                        jumps += 1;
+                        skipped += jumped - (i + 1);
+                        i = jumped;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+        }
+
+        MultiDimPgmQueryResult {
+            x_range: [x_lo, x_hi],
+            y_range: [y_lo, y_hi],
+            z_range: [z_lo, z_hi],
+            matched_rows,
+            sum_values: sum + comp,
+            morton_lo,
+            morton_hi,
+            candidate_points_inspected: inspected,
+            octant_bigmin_jumps: jumps,
+            rows_skipped_by_jumps: skipped,
+        }
+    }
+
+    /// Serialize into self-framing `MPG1` + `CRC-32` bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let pgm_bytes = self.pgm.to_bytes()?;
+        let n = self.morton_keys.len();
+        let mut body = Vec::with_capacity(80 + pgm_bytes.len() + n * 40);
+        body.extend_from_slice(&(self.epsilon as u64).to_le_bytes());
+        for d in 0..3 {
+            body.extend_from_slice(&self.min_bounds[d].to_le_bytes());
+        }
+        for d in 0..3 {
+            body.extend_from_slice(&self.max_bounds[d].to_le_bytes());
+        }
+        body.extend_from_slice(&(pgm_bytes.len() as u64).to_le_bytes());
+        body.extend_from_slice(&pgm_bytes);
+        body.extend_from_slice(&(n as u64).to_le_bytes());
+        for &mc in &self.morton_keys {
+            body.extend_from_slice(&mc.to_le_bytes());
+        }
+        for &x in &self.xs {
+            body.extend_from_slice(&x.to_le_bytes());
+        }
+        for &y in &self.ys {
+            body.extend_from_slice(&y.to_le_bytes());
+        }
+        for &z in &self.zs {
+            body.extend_from_slice(&z.to_le_bytes());
+        }
+        for &v in &self.values {
+            body.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+
+        let crc = crc32_ieee(&body);
+        let mut out = Vec::with_capacity(12 + body.len());
+        out.extend_from_slice(MPGM_WIRE_MAGIC);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Deserialize from `MPG1` + `CRC-32` bytes, rejecting tampered or truncated payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 12 || &bytes[0..4] != MPGM_WIRE_MAGIC {
+            return Err("invalid MPG1 magic header".to_string());
+        }
+        let expected_crc = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let body_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if bytes.len() != 12 + body_len {
+            return Err(format!(
+                "MPG1 payload length mismatch: expected {}, got {}",
+                12 + body_len,
+                bytes.len()
+            ));
+        }
+        let body = &bytes[12..];
+        let actual_crc = crc32_ieee(body);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "MPG1 CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            ));
+        }
+
+        let read_u64 = |buf: &[u8], pos: &mut usize| -> Result<u64, String> {
+            let s = buf
+                .get(*pos..*pos + 8)
+                .ok_or_else(|| "unexpected EOF in MPG1 body".to_string())?;
+            *pos += 8;
+            Ok(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        };
+
+        let mut pos = 0usize;
+        let epsilon = (read_u64(body, &mut pos)? as usize).max(1);
+        let mut min_bounds = [0i64; 3];
+        let mut max_bounds = [0i64; 3];
+        for slot in &mut min_bounds {
+            *slot = read_u64(body, &mut pos)? as i64;
+        }
+        for slot in &mut max_bounds {
+            *slot = read_u64(body, &mut pos)? as i64;
+        }
+        let pgm_len = read_u64(body, &mut pos)? as usize;
+        let pgm_end = pos
+            .checked_add(pgm_len)
+            .ok_or_else(|| "MPG1 PGM slice overflow".to_string())?;
+        let pgm_slice = body
+            .get(pos..pgm_end)
+            .ok_or_else(|| "unexpected EOF reading PGM1 inside MPG1".to_string())?;
+        pos = pgm_end;
+        let pgm = PgmIndex::from_bytes(pgm_slice)?;
+
+        let n = read_u64(body, &mut pos)? as usize;
+        let needed = n
+            .checked_mul(40)
+            .ok_or_else(|| "MPG1 point count overflow".to_string())?;
+        if body.len().saturating_sub(pos) != needed {
+            return Err("corrupt MPG1 point arrays length".to_string());
+        }
+        let mut morton_keys = Vec::with_capacity(n);
+        for _ in 0..n {
+            morton_keys.push(read_u64(body, &mut pos)?);
+        }
+        let mut xs = Vec::with_capacity(n);
+        for _ in 0..n {
+            xs.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut ys = Vec::with_capacity(n);
+        for _ in 0..n {
+            ys.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut zs = Vec::with_capacity(n);
+        for _ in 0..n {
+            zs.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut values = Vec::with_capacity(n);
+        for _ in 0..n {
+            values.push(f64::from_bits(read_u64(body, &mut pos)?));
+        }
+
+        Ok(Self {
+            epsilon,
+            min_bounds,
+            max_bounds,
+            pgm,
+            morton_keys,
+            xs,
+            ys,
+            zs,
+            values,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1807,5 +2366,101 @@ mod tests {
         assert_eq!(st.b0_entries, 0);
         assert_eq!(st.occupied_levels, 1);
         verify_ranges(&dyn_idx);
+    }
+
+    #[test]
+    fn test_multidim_pgm_3d_morton_bigmin_and_mpg1_roundtrip() {
+        for &(qx, qy, qz) in &[
+            (0u32, 0u32, 0u32),
+            (MORTON3D_MAX_COORD, MORTON3D_MAX_COORD, MORTON3D_MAX_COORD),
+            (123_456, 654_321, 2_000_001),
+            (1, 0, 2_097_151),
+        ] {
+            let mc = morton3d_encode(qx, qy, qz);
+            assert_eq!(morton3d_decode(mc), (qx, qy, qz));
+        }
+
+        // Verify Tropf-Herzog BIGMIN exactness against exhaustive small 3D lattice `[0..16]^3`
+        let lo = [3u32, 5, 2];
+        let hi = [9u32, 12, 11];
+        for cur in 0..4096u64 {
+            let got = morton3d_bigmin(cur, lo, hi);
+            let expected = (cur..4096).find(|&c| {
+                let (x, y, z) = morton3d_decode(c);
+                x >= lo[0] && x <= hi[0] && y >= lo[1] && y <= hi[1] && z >= lo[2] && z <= hi[2]
+            });
+            assert_eq!(got, expected, "BIGMIN mismatch at cur={cur}");
+        }
+
+        // Build 30,000-point 3D spatiotemporal cloud (with negative coords, clustered cities, & large span)
+        let mut pts = Vec::with_capacity(30_000);
+        for i in 0..30_000i64 {
+            let cluster = i % 5;
+            let x = match cluster {
+                0 => -122_419_400 + (i * 37 % 40_000),
+                1 => -74_006_000 + (i * 53 % 45_000),
+                2 => -2_352_200 + (i * 29 % 30_000),
+                3 => 139_691_700 + (i * 41 % 50_000),
+                _ => -180_000_000 + (i * 12_007),
+            };
+            let y = match cluster {
+                0 => 37_774_900 + (i * 19 % 35_000),
+                1 => 40_712_800 + (i * 23 % 35_000),
+                2 => 48_856_600 + (i * 31 % 30_000),
+                3 => 35_689_500 + (i * 43 % 40_000),
+                _ => -90_000_000 + (i * 6_007),
+            };
+            let z = 1_700_000_000 + (i * 97 % 86_400);
+            let v = ((i % 251) as f64) * 1.5 + 0.25;
+            pts.push((x, y, z, v));
+        }
+
+        let idx = MultiDimPgmIndex::build(&pts, 32);
+        let st = idx.stats();
+        assert_eq!(st.total_rows, 30_000);
+        assert!(st.model_compression_vs_raw_coords > 50.0);
+
+        for &(xr, yr, zr) in &[
+            (
+                (-74_010_000i64, -73_960_000i64),
+                (40_710_000i64, 40_750_000i64),
+                (1_700_010_000i64, 1_700_050_000i64),
+            ),
+            (
+                (-125_000_000, -70_000_000),
+                (35_000_000, 42_000_000),
+                (1_700_000_000, 1_700_030_000),
+            ),
+            (
+                (139_690_000, 139_750_000),
+                (35_680_000, 35_740_000),
+                (1_700_020_000, 1_700_080_000),
+            ),
+            ((900_000_000, 950_000_000), (0, 100), (0, 100)),
+        ] {
+            let res = idx.query_box(xr, yr, zr);
+            let mut ref_cnt = 0u64;
+            let mut ref_sum = 0.0f64;
+            for &(x, y, z, v) in &pts {
+                if x >= xr.0
+                    && x <= xr.1
+                    && y >= yr.0
+                    && y <= yr.1
+                    && z >= zr.0
+                    && z <= zr.1
+                {
+                    ref_cnt += 1;
+                    ref_sum += v;
+                }
+            }
+            assert_eq!(res.matched_rows, ref_cnt);
+            assert!((res.sum_values - ref_sum).abs() <= 1e-5);
+        }
+
+        let mut wire = idx.to_bytes().expect("MPG1 encode");
+        let restored = MultiDimPgmIndex::from_bytes(&wire).expect("MPG1 decode");
+        assert_eq!(restored, idx);
+        wire[20] ^= 0x5A;
+        assert!(MultiDimPgmIndex::from_bytes(&wire).is_err());
     }
 }
