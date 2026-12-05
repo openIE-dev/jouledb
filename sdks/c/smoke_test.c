@@ -2,7 +2,7 @@
 #include <stdlib.h>
 
 int main(void) {
-    if (strcmp(JOULEDB_SDK_VERSION, "0.43.0") != 0) {
+    if (strcmp(JOULEDB_SDK_VERSION, "0.44.0") != 0) {
         return 1;
     }
     const char *port_env = getenv("JOULEDB_PORT");
@@ -36,6 +36,18 @@ int main(void) {
         int rc7 = jouledb_fastlanes_cascade_scan_local(port, "c_jfl3", "encode_and_scan", "[7,7,7,8,9]", 7, 8, buf, sizeof(buf));
         if (rc7 != 0 || strstr(buf, "scan_receipt") == NULL) {
             return 8;
+        }
+        int rc8 = jouledb_flood_build_local(port, "c_flood", 8, 8, 16, "[[1,2,3,10.0],[4,5,6,20.0]]", buf, sizeof(buf));
+        if (rc8 != 0 || strstr(buf, "jfld_wire_bytes") == NULL) {
+            return 9;
+        }
+        int rc9 = jouledb_flood_query_local(port, "c_flood", 0, 5, 0, 5, 0, 5, buf, sizeof(buf));
+        if (rc9 != 0 || strstr(buf, "matched_rows") == NULL) {
+            return 10;
+        }
+        int rc10 = jouledb_jcol_v3_scan_local(port, "c_j3", "encode_and_scan", "[7,7,7,8,9]", 16384, 7, 8, buf, sizeof(buf));
+        if (rc10 != 0 || strstr(buf, "scan_receipt") == NULL) {
+            return 11;
         }
     }
     return 0;

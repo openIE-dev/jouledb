@@ -7167,6 +7167,82 @@ struct InspectProtobufOpenvdbEbpfHttpReq {
     max_spans: usize,
 }
 
+fn default_flood_grid_bins() -> usize {
+    16
+}
+
+#[derive(Debug, Deserialize)]
+struct FloodBuildHttpReq {
+    name: String,
+    #[serde(default = "default_flood_grid_bins")]
+    grid_bins_0: usize,
+    #[serde(default = "default_flood_grid_bins")]
+    grid_bins_1: usize,
+    #[serde(default)]
+    sort_axis: Option<u8>,
+    #[serde(default = "default_pgm_epsilon")]
+    epsilon: usize,
+    #[serde(default)]
+    points: Vec<(i64, i64, i64, f64)>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    x_column: Option<String>,
+    #[serde(default)]
+    y_column: Option<String>,
+    #[serde(default)]
+    z_column: Option<String>,
+    #[serde(default)]
+    value_column: Option<String>,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FloodQueryHttpReq {
+    name: String,
+    x_lo: i64,
+    x_hi: i64,
+    y_lo: i64,
+    y_hi: i64,
+    z_lo: i64,
+    z_hi: i64,
+}
+
+fn default_jcol_v3_seg_rows() -> usize {
+    16_384
+}
+
+#[derive(Debug, Deserialize)]
+struct JcolV3CascadeHttpReq {
+    handle: String,
+    #[serde(default = "default_jfl3_action")]
+    action: String,
+    #[serde(default)]
+    values: Vec<i64>,
+    #[serde(default)]
+    table: Option<String>,
+    #[serde(default)]
+    column: Option<String>,
+    #[serde(default = "default_jcol_v3_seg_rows")]
+    seg_rows: usize,
+    #[serde(default)]
+    lo: i64,
+    #[serde(default)]
+    hi: i64,
+    #[serde(default)]
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct InspectQuantumCadProteomicsHttpReq {
+    #[serde(default)]
+    world: Option<String>,
+    path: String,
+    #[serde(default = "default_max_spans_64")]
+    max_spans: usize,
+}
+
 #[derive(Debug, Deserialize)]
 struct AbacusCalibrateHttpReq {
     session: String,
@@ -9138,6 +9214,95 @@ pub fn world_commit_router(state: WorldHttpState) -> Router {
                     let world = req.world.as_deref().unwrap_or("main");
                     let max_spans = req.max_spans.clamp(1, 512);
                     match crate::binary_media_cas::inspect_protobuf_openvdb_ebpf_spans(
+                        &st.world_rt,
+                        world,
+                        &req.path,
+                        max_spans,
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/flood/build",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<FloodBuildHttpReq>| async move {
+                    match st.executor.build_flood_index(
+                        &req.name,
+                        req.grid_bins_0,
+                        req.grid_bins_1,
+                        req.sort_axis,
+                        req.epsilon,
+                        &req.points,
+                        req.table.as_deref(),
+                        req.x_column.as_deref(),
+                        req.y_column.as_deref(),
+                        req.z_column.as_deref(),
+                        req.value_column.as_deref(),
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/flood/query",
+            post(
+                |State(st): State<WorldHttpState>, Json(req): Json<FloodQueryHttpReq>| async move {
+                    match st.executor.query_flood_index(
+                        &req.name,
+                        (req.x_lo, req.x_hi),
+                        (req.y_lo, req.y_hi),
+                        (req.z_lo, req.z_hi),
+                    ) {
+                        Ok(result) => (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "ok": true,
+                                "name": req.name,
+                                "result": result,
+                            })),
+                        )
+                            .into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/index/jcol-v3/scan",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<JcolV3CascadeHttpReq>| async move {
+                    match st.executor.scan_jcol_v3_cascade(
+                        &req.handle,
+                        &req.action,
+                        &req.values,
+                        req.table.as_deref(),
+                        req.column.as_deref(),
+                        req.seg_rows,
+                        req.lo,
+                        req.hi,
+                        req.session_id.as_deref(),
+                    ) {
+                        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+                        Err(e) => lore_err_resp(e),
+                    }
+                },
+            ),
+        )
+        .route(
+            "/api/v1/worlds/media/inspect-quantum-cad-proteomics",
+            post(
+                |State(st): State<WorldHttpState>,
+                 Json(req): Json<InspectQuantumCadProteomicsHttpReq>| async move {
+                    let world = req.world.as_deref().unwrap_or("main");
+                    let max_spans = req.max_spans.clamp(1, 512);
+                    match crate::binary_media_cas::inspect_quantum_cad_proteomics_spans(
                         &st.world_rt,
                         world,
                         &req.path,

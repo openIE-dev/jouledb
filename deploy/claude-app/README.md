@@ -1,13 +1,13 @@
-# JouleDB Claude App & MCP Bundle (`.mcpb`, `v0.43.0`)
+# JouleDB Claude App & MCP Bundle (`.mcpb`, `v0.44.0`)
 
-This directory packages **JouleDB** (`144` SOTA MCP tools) as both:
+This directory packages **JouleDB** (`148` SOTA MCP tools) as both:
 1. A one-click **Claude Desktop `.mcpb` Bundle** (`manifest_version: "0.3"`), and
 2. A multi-device **MCP App (`SEP-1865`, `ui://jouledb/studio.html`, `text/html;profile=mcp-app`)** rendering inline inside **Claude Desktop**, **claude.ai**, **Claude Cowork**, **VS Code**, **Google Antigravity**, and mobile/tablet/spatial browsers (`Desktop`, `Laptop`, `Tablet`, `Phone`, and `Headset`).
 
 ## Quick Install Options
 
 ### Option A — One-Click `.mcpb` Bundle in Claude Desktop
-Download `jouledb-0.43.0-aarch64-apple-darwin.mcpb` (or `x86_64`) from [GitHub Releases](https://github.com/openIE-dev/jouledb/releases/tag/v0.43.0) and double-click or drag it into **Claude Desktop -> Settings -> Extensions**.
+Download `jouledb-0.44.0-aarch64-apple-darwin.mcpb` (or `x86_64`) from [GitHub Releases](https://github.com/openIE-dev/jouledb/releases/tag/v0.44.0) and double-click or drag it into **Claude Desktop -> Settings -> Extensions**.
 
 ### Option B — Claude Code CLI (`claude mcp add`)
 ```bash

@@ -569,6 +569,51 @@ export declare class JouleDBClient {
       maxSpans?: number;
     }
   ): Promise<Record<string, unknown>>;
+  floodBuild(
+    name: string,
+    options?: {
+      gridBins0?: number;
+      gridBins1?: number;
+      sortAxis?: number | null;
+      epsilon?: number;
+      points?: Array<[number, number, number, number]>;
+      table?: string | null;
+      xColumn?: string | null;
+      yColumn?: string | null;
+      zColumn?: string | null;
+      valueColumn?: string | null;
+      sessionId?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  floodQuery(
+    name: string,
+    xLo: number,
+    xHi: number,
+    yLo: number,
+    yHi: number,
+    zLo: number,
+    zHi: number
+  ): Promise<Record<string, unknown>>;
+  jcolV3Scan(
+    handle: string,
+    options?: {
+      action?: "encode" | "scan" | "encode_and_scan" | string;
+      values?: number[];
+      table?: string | null;
+      column?: string | null;
+      segRows?: number;
+      lo?: number;
+      hi?: number;
+      sessionId?: string | null;
+    }
+  ): Promise<Record<string, unknown>>;
+  inspectQuantumCadProteomicsSpans(
+    path: string,
+    options?: {
+      world?: string;
+      maxSpans?: number;
+    }
+  ): Promise<Record<string, unknown>>;
 }
 
 export declare function connect(

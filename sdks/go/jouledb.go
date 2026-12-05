@@ -1,4 +1,4 @@
-// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.43.0.
+// Package jouledb provides the official zero-dependency Go SDK for JouleDB v0.44.0.
 package jouledb
 
 import (
@@ -13,9 +13,9 @@ import (
 	"time"
 )
 
-const Version = "0.43.0"
+const Version = "0.44.0"
 
-// Client connects to a JouleDB v0.43.0 server over HTTP/JSON.
+// Client connects to a JouleDB v0.44.0 server over HTTP/JSON.
 type Client struct {
 	BaseURL    string
 	Token      string
@@ -810,7 +810,7 @@ func (c *Client) FastLanesCascadeScan(ctx context.Context, handle, action string
 	return out, err
 }
 
-// InspectProtobufOpenvdbEbpfSpans inspects zero-ETL headers and HTTP 206 byte spans across the 91-format Binary CAS.
+// InspectProtobufOpenvdbEbpfSpans inspects zero-ETL headers and HTTP 206 byte spans across the 100-format Binary CAS.
 func (c *Client) InspectProtobufOpenvdbEbpfSpans(ctx context.Context, world, path string, maxSpans int) (map[string]any, error) {
 	if world == "" {
 		world = "main"
@@ -820,6 +820,87 @@ func (c *Client) InspectProtobufOpenvdbEbpfSpans(ctx context.Context, world, pat
 	}
 	var out map[string]any
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", map[string]any{
+		"world":     world,
+		"path":      path,
+		"max_spans": maxSpans,
+	}, &out)
+	return out, err
+}
+
+// FloodBuild builds a SIGMOD 2020 Flood multi-dimensional learned grid + PLA spatial index.
+func (c *Client) FloodBuild(ctx context.Context, name string, gridBins0, gridBins1, epsilon int, points [][4]float64) (map[string]any, error) {
+	if gridBins0 <= 0 {
+		gridBins0 = 16
+	}
+	if gridBins1 <= 0 {
+		gridBins1 = 16
+	}
+	if epsilon <= 0 {
+		epsilon = 32
+	}
+	ptList := make([][]any, 0, len(points))
+	for _, p := range points {
+		ptList = append(ptList, []any{int64(p[0]), int64(p[1]), int64(p[2]), p[3]})
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/flood/build", map[string]any{
+		"name":        name,
+		"grid_bins_0": gridBins0,
+		"grid_bins_1": gridBins1,
+		"epsilon":     epsilon,
+		"points":      ptList,
+	}, &out)
+	return out, err
+}
+
+// FloodQuery executes an exact 3D orthogonal box COUNT + SUM query on a FloodIndex.
+func (c *Client) FloodQuery(ctx context.Context, name string, xLo, xHi, yLo, yHi, zLo, zHi int64) (map[string]any, error) {
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/flood/query", map[string]any{
+		"name": name,
+		"x_lo": xLo,
+		"x_hi": xHi,
+		"y_lo": yLo,
+		"y_hi": yHi,
+		"z_lo": zLo,
+		"z_hi": zHi,
+	}, &out)
+	return out, err
+}
+
+// JcolV3Scan encodes into or range-scans an out-of-core .jcol v3 (JCL3\x01 + JFL3\x01) column.
+func (c *Client) JcolV3Scan(ctx context.Context, handle, action string, values []int64, segRows int, lo, hi int64) (map[string]any, error) {
+	if action == "" {
+		action = "encode_and_scan"
+	}
+	if values == nil {
+		values = []int64{}
+	}
+	if segRows <= 0 {
+		segRows = 16384
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/index/jcol-v3/scan", map[string]any{
+		"handle":   handle,
+		"action":   action,
+		"values":   values,
+		"seg_rows": segRows,
+		"lo":       lo,
+		"hi":       hi,
+	}, &out)
+	return out, err
+}
+
+// InspectQuantumCadProteomicsSpans inspects zero-ETL headers and HTTP 206 byte spans across the 100-format Binary CAS.
+func (c *Client) InspectQuantumCadProteomicsSpans(ctx context.Context, world, path string, maxSpans int) (map[string]any, error) {
+	if world == "" {
+		world = "main"
+	}
+	if maxSpans <= 0 {
+		maxSpans = 64
+	}
+	var out map[string]any
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/worlds/media/inspect-quantum-cad-proteomics", map[string]any{
 		"world":     world,
 		"path":      path,
 		"max_spans": maxSpans,

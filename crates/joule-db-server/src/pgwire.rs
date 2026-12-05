@@ -2335,12 +2335,18 @@ async fn write_statement_result<W: AsyncWriteExt + Unpin>(
             // Avoid `Vec<i32>` heap allocation when `override_oids` already matches or when
             // Extended-Protocol text-format (`!describe && formats.is_empty()`) needs no OIDs!
             let all_text = formats.iter().all(|&f| f == 0);
+            let ncols = response.columns.len();
+            let mut stack_oids = [25i32; 16];
             let dyn_oids_slot: Vec<i32>;
             let oids_slice: &[i32] = match override_oids {
-                Some(ov) if ov.len() == response.columns.len() => ov,
+                Some(ov) if ov.len() == ncols => ov,
                 _ if !describe && all_text => &[],
+                _ if ncols <= stack_oids.len() => {
+                    fill_column_oids(&response.rows, ncols, formats, &mut stack_oids[..ncols]);
+                    &stack_oids[..ncols]
+                }
                 _ => {
-                    dyn_oids_slot = column_oids(&response.rows, response.columns.len(), formats);
+                    dyn_oids_slot = column_oids(&response.rows, ncols, formats);
                     &dyn_oids_slot
                 }
             };
@@ -2396,32 +2402,19 @@ async fn run_statement_async(
     conn_state: &mut ConnectionState,
     query_timeout_ms: Option<u64>,
 ) -> Result<QueryResponse, QueryErrorResponse> {
-    let lead = sql.trim_start().as_bytes();
-    let is_commit_lead = lead.len() >= 6 && lead[..6].eq_ignore_ascii_case(b"COMMIT")
-        || (lead.len() >= 3
-            && lead[..3].eq_ignore_ascii_case(b"END")
-            && lead
-                .get(3)
-                .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_'));
-    if is_commit_lead
-        && conn_state.session_id.is_some()
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let is_commit_stmt = trimmed.eq_ignore_ascii_case("COMMIT")
+        || trimmed.eq_ignore_ascii_case("COMMIT TRANSACTION")
+        || trimmed.eq_ignore_ascii_case("COMMIT WORK")
+        || trimmed.eq_ignore_ascii_case("END")
+        || trimmed.eq_ignore_ascii_case("END TRANSACTION");
+    if is_commit_stmt
         && conn_state.active_branch.is_none()
         && !conn_state.has_custom_guardrails
-        && !contains_ascii_ci(lead, b"jouledb.")
+        && let Some(sid) = conn_state.session_id.as_deref()
     {
         crate::query::check_write_permission(&conn_state.user_id, &conn_state.roles, sql)?;
-        let request = QueryRequest {
-            sql: sql.to_string(),
-            params: HashMap::new(),
-            args: Vec::new(),
-            explain: false,
-            limit: None,
-            session_id: conn_state.session_id.clone(),
-            query_timeout_ms,
-            branch_id: None,
-            tenant_id: None,
-        };
-        if let Some(prep_res) = executor.try_commit_wire_deferred(&request) {
+        if let Some(prep_res) = executor.try_commit_session_deferred(sid, query_timeout_ms) {
             conn_state.session_id = None;
             return match prep_res {
                 Ok((resp, sync_handle)) => match sync_handle.wait_durable_async().await {
@@ -3530,46 +3523,50 @@ fn result_format(formats: &[i16], i: usize) -> i16 {
     }
 }
 
+fn fill_column_oids(rows: &[Vec<serde_json::Value>], ncols: usize, formats: &[i16], dst: &mut [i32]) {
+    for (c, slot) in dst.iter_mut().enumerate().take(ncols) {
+        let (mut ints, mut nums, mut bools, mut other, mut wide) = (0, 0, 0, 0, false);
+        let mut first_other: Option<&serde_json::Value> = None;
+        for r in rows {
+            match r.get(c) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(serde_json::Value::Bool(_)) => bools += 1,
+                Some(serde_json::Value::Number(n)) => {
+                    if let Some(i) = n.as_i64() {
+                        ints += 1;
+                        wide |= i32::try_from(i).is_err();
+                    } else {
+                        nums += 1;
+                    }
+                }
+                Some(v) => {
+                    other += 1;
+                    first_other.get_or_insert(v);
+                }
+            }
+        }
+        let binary = result_format(formats, c) == 1;
+        *slot = if other == 0 && bools == 0 && nums == 0 && ints > 0 {
+            if wide { 20 } else { 23 }
+        } else if other == 0 && bools == 0 && nums > 0 {
+            701
+        } else if other == 0 && bools > 0 && ints + nums == 0 {
+            16
+        } else if other > 0 && ints + nums + bools == 0 && !binary {
+            first_other.map(value_to_pg_oid).unwrap_or(25)
+        } else {
+            25
+        };
+    }
+}
+
 /// One type OID per column, consistent across every row (binary encoding
 /// needs that). Integers widen to int8, mixed numbers to float8; a binary
 /// column that is neither number nor bool is sent as text.
 fn column_oids(rows: &[Vec<serde_json::Value>], ncols: usize, formats: &[i16]) -> Vec<i32> {
-    (0..ncols)
-        .map(|c| {
-            let (mut ints, mut nums, mut bools, mut other, mut wide) = (0, 0, 0, 0, false);
-            let mut first_other: Option<&serde_json::Value> = None;
-            for r in rows {
-                match r.get(c) {
-                    None | Some(serde_json::Value::Null) => {}
-                    Some(serde_json::Value::Bool(_)) => bools += 1,
-                    Some(serde_json::Value::Number(n)) => {
-                        if let Some(i) = n.as_i64() {
-                            ints += 1;
-                            wide |= i32::try_from(i).is_err();
-                        } else {
-                            nums += 1;
-                        }
-                    }
-                    Some(v) => {
-                        other += 1;
-                        first_other.get_or_insert(v);
-                    }
-                }
-            }
-            let binary = result_format(formats, c) == 1;
-            if other == 0 && bools == 0 && nums == 0 && ints > 0 {
-                if wide { 20 } else { 23 }
-            } else if other == 0 && bools == 0 && nums > 0 {
-                701
-            } else if other == 0 && bools > 0 && ints + nums == 0 {
-                16
-            } else if other > 0 && ints + nums + bools == 0 && !binary {
-                first_other.map(value_to_pg_oid).unwrap_or(25)
-            } else {
-                25
-            }
-        })
-        .collect()
+    let mut out = vec![25i32; ncols];
+    fill_column_oids(rows, ncols, formats, &mut out);
+    out
 }
 
 async fn write_row_description_fmt<W: AsyncWriteExt + Unpin>(

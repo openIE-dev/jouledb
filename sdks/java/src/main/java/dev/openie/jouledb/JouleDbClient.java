@@ -10,10 +10,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 
 /**
- * Official zero-dependency Java 17+ SDK for JouleDB v0.43.0.
+ * Official zero-dependency Java 17+ SDK for JouleDB v0.44.0.
  */
 public final class JouleDbClient {
-    public static final String VERSION = "0.43.0";
+    public static final String VERSION = "0.44.0";
     private final String baseUrl;
     private final String bearerToken;
     private final HttpClient http;
@@ -387,6 +387,35 @@ public final class JouleDbClient {
         int ms = maxSpans > 0 ? maxSpans : 64;
         String body = "{\"world\":\"" + escapeJson(w) + "\",\"path\":\"" + escapeJson(path) + "\",\"max_spans\":" + ms + "}";
         return postJson("/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", body);
+    }
+
+    public String floodBuildRawJson(String name, int gridBins0, int gridBins1, int epsilon, String pointsJson) throws IOException, InterruptedException {
+        int b0 = gridBins0 > 0 ? gridBins0 : 16;
+        int b1 = gridBins1 > 0 ? gridBins1 : 16;
+        int eps = epsilon > 0 ? epsilon : 32;
+        String pts = (pointsJson == null || pointsJson.isEmpty()) ? "[]" : pointsJson;
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"grid_bins_0\":" + b0 + ",\"grid_bins_1\":" + b1 + ",\"epsilon\":" + eps + ",\"points\":" + pts + "}";
+        return postJson("/api/v1/index/flood/build", body);
+    }
+
+    public String floodQueryRawJson(String name, long xLo, long xHi, long yLo, long yHi, long zLo, long zHi) throws IOException, InterruptedException {
+        String body = "{\"name\":\"" + escapeJson(name) + "\",\"x_lo\":" + xLo + ",\"x_hi\":" + xHi + ",\"y_lo\":" + yLo + ",\"y_hi\":" + yHi + ",\"z_lo\":" + zLo + ",\"z_hi\":" + zHi + "}";
+        return postJson("/api/v1/index/flood/query", body);
+    }
+
+    public String jcolV3ScanRawJson(String handle, String action, String valuesJson, int segRows, long lo, long hi) throws IOException, InterruptedException {
+        String act = (action == null || action.isEmpty()) ? "encode_and_scan" : action;
+        String vals = (valuesJson == null || valuesJson.isEmpty()) ? "[]" : valuesJson;
+        int sr = segRows > 0 ? segRows : 16384;
+        String body = "{\"handle\":\"" + escapeJson(handle) + "\",\"action\":\"" + escapeJson(act) + "\",\"values\":" + vals + ",\"seg_rows\":" + sr + ",\"lo\":" + lo + ",\"hi\":" + hi + "}";
+        return postJson("/api/v1/index/jcol-v3/scan", body);
+    }
+
+    public String inspectQuantumCadProteomicsSpansRawJson(String world, String path, int maxSpans) throws IOException, InterruptedException {
+        String w = (world == null || world.isEmpty()) ? "main" : world;
+        int ms = maxSpans > 0 ? maxSpans : 64;
+        String body = "{\"world\":\"" + escapeJson(w) + "\",\"path\":\"" + escapeJson(path) + "\",\"max_spans\":" + ms + "}";
+        return postJson("/api/v1/worlds/media/inspect-quantum-cad-proteomics", body);
     }
 
     private static String escapeJson(String s) {

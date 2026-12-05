@@ -818,6 +818,68 @@ fn read_fl_block1024(buf: &[u8], pos: &mut usize) -> Result<FastLanesBlock1024, 
 }
 
 impl FastLanesCascadeColumn {
+    /// Lightweight encoder skipping baseline pure-FOR comparison (used for `.jcol` `I64` pages).
+    pub fn encode_fast(handle: impl Into<String>, values: &[i64]) -> Self {
+        let mut blocks = Vec::with_capacity(values.len().div_ceil(FASTLANES_BLOCK_LEN));
+        let mut gmin = i64::MAX;
+        let mut gmax = i64::MIN;
+        for chunk in values.chunks(FASTLANES_BLOCK_LEN) {
+            let blk = FastLanesCascadeBlock::encode_optimal(chunk);
+            if blk.len > 0 {
+                gmin = gmin.min(blk.base_min);
+                gmax = gmax.max(blk.block_max);
+            }
+            blocks.push(blk);
+        }
+        if values.is_empty() {
+            gmin = 0;
+            gmax = 0;
+        }
+        Self {
+            handle: handle.into(),
+            total_rows: values.len(),
+            global_min: gmin,
+            global_max: gmax,
+            blocks,
+        }
+    }
+
+    /// Count blocks per cascade mode `[Constant, RLE, DictFastLanes, DeltaFastLanes, ForFastLanes]`.
+    pub fn mode_counts(&self) -> [u32; 5] {
+        let mut counts = [0u32; 5];
+        for blk in &self.blocks {
+            match &blk.mode {
+                CascadeBlockMode::Constant => counts[0] += 1,
+                CascadeBlockMode::Rle { .. } => counts[1] += 1,
+                CascadeBlockMode::DictFastLanes { .. } => counts[2] += 1,
+                CascadeBlockMode::DeltaFastLanes { .. } => counts[3] += 1,
+                CascadeBlockMode::ForFastLanes(_) => counts[4] += 1,
+            }
+        }
+        counts
+    }
+
+    /// Decode a subset of sorted or unsorted row indices from `self.blocks`.
+    pub fn decode_selected(&self, rows: &[u32]) -> Vec<i64> {
+        let mut out = vec![0i64; self.total_rows];
+        let mut cur_blk_idx = usize::MAX;
+        let mut scratch = Vec::with_capacity(FASTLANES_BLOCK_LEN);
+        for &r_u32 in rows {
+            let ri = r_u32 as usize;
+            if ri >= self.total_rows {
+                continue;
+            }
+            let b_idx = ri >> 10;
+            if b_idx != cur_blk_idx {
+                scratch.clear();
+                self.blocks[b_idx].decode_into(&mut scratch);
+                cur_blk_idx = b_idx;
+            }
+            out[ri] = scratch[ri & 1023];
+        }
+        out
+    }
+
     /// Compress `values` into a `FastLanesCascadeColumn` + wire-verified `JFL3\x01` receipt.
     pub fn encode(
         handle: impl Into<String>,
@@ -1296,5 +1358,322 @@ mod tests {
 
         wire[20] ^= 0xFF;
         assert!(FastLanesCascadeColumn::from_jfl3_bytes(&wire).is_err());
+    }
+
+    #[test]
+    fn test_jcol_v3_out_of_core_cascade_store_and_exact_scans() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut vals = Vec::with_capacity(49_152);
+        for seg in 0..6i64 {
+            let base = seg * 100_000;
+            for i in 0..8_192i64 {
+                if seg == 0 {
+                    vals.push(base + 42);
+                } else if seg == 1 {
+                    vals.push(base + (i / 512) * 1000);
+                } else if seg == 2 {
+                    vals.push(base + 1_000_000_000 + ((i % 8) * 100_000_000));
+                } else if seg == 3 {
+                    vals.push(base + i * 3);
+                } else {
+                    vals.push(base + ((i * 29 + 7) % 64));
+                }
+            }
+        }
+
+        let (store, enc) =
+            JcolV3CascadeStore::build_to_dir("v044_jcol_v3_test", dir.path(), &vals, 8_192, false)
+                .expect("JcolV3CascadeStore build");
+        assert_eq!(enc.total_rows, vals.len());
+        assert_eq!(enc.total_segments, 6);
+        assert!(enc.disk_compression_ratio > 10.0);
+
+        for &(lo, hi) in &[
+            (100_000i64, 102_500i64),
+            (300_000, 305_000),
+            (1_000_200_000, 1_400_200_000),
+            (-100, 2_000_000_000),
+            (999_999, 999_999),
+        ] {
+            let sr = store.scan_between_out_of_core(lo, hi).expect("scan");
+            let mut oc = 0u64;
+            let mut os = 0i128;
+            for &v in &vals {
+                if v >= lo && v <= hi {
+                    oc += 1;
+                    os += i128::from(v);
+                }
+            }
+            assert_eq!(sr.matched_rows, oc, "count mismatch on [{lo}, {hi}]");
+            assert_eq!(sr.matched_sum, os, "sum mismatch on [{lo}, {hi}]");
+        }
+
+        // Verify ZoneMap skip + O(1) full-cover zero-pread behavior!
+        let partial = store
+            .scan_between_out_of_core(301_000, 302_000)
+            .expect("partial scan");
+        assert!(partial.segments_zone_skipped >= 4);
+        assert_eq!(partial.segments_pread, 1);
+
+        let full = store
+            .scan_between_out_of_core(-10, 2_000_000_000)
+            .expect("full scan");
+        assert_eq!(full.segments_full_covered, enc.total_segments);
+        assert_eq!(full.segments_pread, 0);
+        assert_eq!(full.bytes_pread, 0);
+    }
+}
+
+// ============================================================================
+// Out-of-Core `.jcol` v3 Multi-Segment `JFL3\x01` Cascade Store (`JCL3\x01`)
+// ============================================================================
+
+/// ZoneMap + encoding header for a single immutable `.jcol` v3 `JFL3\x01` disk segment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JcolV3SegHeader {
+    pub seg_idx: usize,
+    pub file_name: String,
+    pub row_count: usize,
+    pub seg_min: i64,
+    pub seg_max: i64,
+    pub seg_sum: i128,
+    pub jfl3_bytes: usize,
+    pub crc32: u32,
+    /// Block counts: `[constant, rle, dict_fastlanes, delta_fastlanes, for_fastlanes]`.
+    pub mode_counts: [u32; 5],
+}
+
+/// Encode receipt for [`JcolV3CascadeStore`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JcolV3EncodeReceipt {
+    pub handle: String,
+    pub segment_dir: String,
+    pub total_rows: usize,
+    pub segment_rows_cap: usize,
+    pub total_segments: usize,
+    pub constant_blocks: u32,
+    pub rle_blocks: u32,
+    pub dict_blocks: u32,
+    pub delta_blocks: u32,
+    pub for_blocks: u32,
+    pub raw_i64_bytes: usize,
+    pub total_disk_bytes: usize,
+    pub disk_compression_ratio: f64,
+}
+
+/// Out-of-core range scan receipt returning ZoneMap skip, full-cover $O(1)$, and `pread` stats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JcolV3ScanReceipt {
+    pub handle: String,
+    pub query_lo: i64,
+    pub query_hi: i64,
+    pub total_rows: usize,
+    pub total_segments: usize,
+    pub segments_zone_skipped: usize,
+    pub segments_full_covered: usize,
+    pub segments_pread: usize,
+    pub bytes_pread: usize,
+    pub blocks_skipped_disjoint: usize,
+    pub blocks_full_cover_o1: usize,
+    pub blocks_boundary_evaluated: usize,
+    pub matched_rows: u64,
+    pub matched_sum: i128,
+    pub total_disk_bytes: usize,
+    pub disk_compression_ratio: f64,
+}
+
+/// Out-of-core disk-backed `.jcol` v3 `JFL3\x01` column store keeping only compact ZoneMaps in RAM.
+#[derive(Debug)]
+pub struct JcolV3CascadeStore {
+    pub handle: String,
+    pub dir: std::path::PathBuf,
+    pub segment_rows_cap: usize,
+    pub total_rows: usize,
+    pub total_disk_bytes: usize,
+    pub segments: Vec<JcolV3SegHeader>,
+    pub cleanup_on_drop: bool,
+}
+
+impl Drop for JcolV3CascadeStore {
+    fn drop(&mut self) {
+        if self.cleanup_on_drop {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+impl JcolV3CascadeStore {
+    /// Persist `values` into immutable per-segment `.jfl3` files (`JFL3\x01` + `CRC-32`) under `dir`.
+    pub fn build_to_dir(
+        handle: impl Into<String>,
+        dir: &std::path::Path,
+        values: &[i64],
+        segment_rows_cap: usize,
+        cleanup_on_drop: bool,
+    ) -> Result<(Self, JcolV3EncodeReceipt), String> {
+        let handle = handle.into();
+        let seg_cap = segment_rows_cap.clamp(1_024, 262_144);
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("failed to create .jcol v3 dir '{}': {e}", dir.display()))?;
+
+        let mut segments = Vec::with_capacity(values.len().div_ceil(seg_cap));
+        let mut total_disk_bytes = 0usize;
+        let mut mode_totals = [0u32; 5];
+
+        for (seg_idx, chunk) in values.chunks(seg_cap).enumerate() {
+            let seg_handle = format!("{handle}#seg_{seg_idx:06}");
+            let jfl3 = FastLanesCascadeColumn::encode_fast(seg_handle, chunk);
+            let counts = jfl3.mode_counts();
+            for (i, &c) in counts.iter().enumerate() {
+                mode_totals[i] = mode_totals[i].saturating_add(c);
+            }
+            let seg_sum: i128 = jfl3.blocks.iter().map(|b| b.block_sum).sum();
+            let seg_min = jfl3.global_min;
+            let seg_max = jfl3.global_max;
+            let wire = jfl3.to_jfl3_bytes();
+            let crc32 = jfl3_crc32(&wire);
+            let file_name = format!("seg_{seg_idx:06}.jfl3");
+            let fpath = dir.join(&file_name);
+            std::fs::write(&fpath, &wire)
+                .map_err(|e| format!("failed to write '{}': {e}", fpath.display()))?;
+            total_disk_bytes += wire.len();
+            segments.push(JcolV3SegHeader {
+                seg_idx,
+                file_name,
+                row_count: chunk.len(),
+                seg_min,
+                seg_max,
+                seg_sum,
+                jfl3_bytes: wire.len(),
+                crc32,
+                mode_counts: counts,
+            });
+        }
+
+        let raw_i64_bytes = values.len() * 8;
+        let ratio = if total_disk_bytes > 0 && raw_i64_bytes > 0 {
+            raw_i64_bytes as f64 / total_disk_bytes as f64
+        } else {
+            1.0
+        };
+
+        let store = Self {
+            handle: handle.clone(),
+            dir: dir.to_path_buf(),
+            segment_rows_cap: seg_cap,
+            total_rows: values.len(),
+            total_disk_bytes,
+            segments,
+            cleanup_on_drop,
+        };
+        let rcpt = JcolV3EncodeReceipt {
+            handle,
+            segment_dir: dir.to_string_lossy().to_string(),
+            total_rows: values.len(),
+            segment_rows_cap: seg_cap,
+            total_segments: store.segments.len(),
+            constant_blocks: mode_totals[0],
+            rle_blocks: mode_totals[1],
+            dict_blocks: mode_totals[2],
+            delta_blocks: mode_totals[3],
+            for_blocks: mode_totals[4],
+            raw_i64_bytes,
+            total_disk_bytes,
+            disk_compression_ratio: ratio,
+        };
+        Ok((store, rcpt))
+    }
+
+    /// Out-of-core `BETWEEN lo AND hi` scan: ZoneMap-skips disjoint segments (`0` disk I/O),
+    /// short-circuits fully covered segments in $O(1)$ (`0` disk I/O), and `pread`s + CRC-verifies
+    /// ONLY boundary `.jfl3` segment files!
+    pub fn scan_between_out_of_core(&self, lo: i64, hi: i64) -> Result<JcolV3ScanReceipt, String> {
+        let total_segments = self.segments.len();
+        let raw_bytes = self.total_rows * 8;
+        let ratio = if self.total_disk_bytes > 0 && raw_bytes > 0 {
+            raw_bytes as f64 / self.total_disk_bytes as f64
+        } else {
+            1.0
+        };
+        if total_segments == 0 || lo > hi {
+            return Ok(JcolV3ScanReceipt {
+                handle: self.handle.clone(),
+                query_lo: lo,
+                query_hi: hi,
+                total_rows: self.total_rows,
+                total_segments,
+                segments_zone_skipped: total_segments,
+                segments_full_covered: 0,
+                segments_pread: 0,
+                bytes_pread: 0,
+                blocks_skipped_disjoint: 0,
+                blocks_full_cover_o1: 0,
+                blocks_boundary_evaluated: 0,
+                matched_rows: 0,
+                matched_sum: 0,
+                total_disk_bytes: self.total_disk_bytes,
+                disk_compression_ratio: ratio,
+            });
+        }
+
+        let mut seg_skip = 0usize;
+        let mut seg_full = 0usize;
+        let mut seg_pread = 0usize;
+        let mut bytes_pread = 0usize;
+        let mut blk_skip = 0usize;
+        let mut blk_full = 0usize;
+        let mut blk_bound = 0usize;
+        let mut matched_rows = 0u64;
+        let mut matched_sum = 0i128;
+
+        for seg in &self.segments {
+            if seg.row_count == 0 || hi < seg.seg_min || lo > seg.seg_max {
+                seg_skip += 1;
+                continue;
+            }
+            if lo <= seg.seg_min && seg.seg_max <= hi {
+                seg_full += 1;
+                matched_rows += seg.row_count as u64;
+                matched_sum += seg.seg_sum;
+                continue;
+            }
+            let fpath = self.dir.join(&seg.file_name);
+            let wire = std::fs::read(&fpath)
+                .map_err(|e| format!("failed to read '{}': {e}", fpath.display()))?;
+            if jfl3_crc32(&wire) != seg.crc32 {
+                return Err(format!(
+                    "corrupt .jcol v3 segment '{}' (CRC-32 mismatch)",
+                    fpath.display()
+                ));
+            }
+            seg_pread += 1;
+            bytes_pread += wire.len();
+            let col = FastLanesCascadeColumn::from_jfl3_bytes(&wire)?;
+            let sr = col.scan_between(lo, hi);
+            blk_skip += sr.blocks_skipped_disjoint;
+            blk_full += sr.blocks_full_cover_o1;
+            blk_bound += sr.blocks_boundary_evaluated;
+            matched_rows += sr.matched_rows;
+            matched_sum += sr.matched_sum;
+        }
+
+        Ok(JcolV3ScanReceipt {
+            handle: self.handle.clone(),
+            query_lo: lo,
+            query_hi: hi,
+            total_rows: self.total_rows,
+            total_segments,
+            segments_zone_skipped: seg_skip,
+            segments_full_covered: seg_full,
+            segments_pread: seg_pread,
+            bytes_pread,
+            blocks_skipped_disjoint: blk_skip,
+            blocks_full_cover_o1: blk_full,
+            blocks_boundary_evaluated: blk_bound,
+            matched_rows,
+            matched_sum,
+            total_disk_bytes: self.total_disk_bytes,
+            disk_compression_ratio: ratio,
+        })
     }
 }

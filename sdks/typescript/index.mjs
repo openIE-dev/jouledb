@@ -1,9 +1,9 @@
 /**
- * @openie/jouledb v0.43.0
+ * @openie/jouledb v0.44.0
  * Universal Fetch-native client for Node.js (>=18), Deno, Bun, Cloudflare Workers & Browsers.
  */
 
-export const VERSION = "0.43.0";
+export const VERSION = "0.44.0";
 
 export class JouleDBError extends Error {
   constructor(message, status = 0) {
@@ -866,9 +866,64 @@ export class JouleDBClient {
     });
   }
 
-  /** Inspect zero-ETL headers and HTTP 206 spans across the 91-format Universal Binary CAS. */
+  /** Inspect zero-ETL headers and HTTP 206 spans across the 100-format Universal Binary CAS. */
   async inspectProtobufOpenvdbEbpfSpans(path, options = {}) {
     return this._request("POST", "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", {
+      world: options.world ?? "main",
+      path,
+      max_spans: options.maxSpans ?? options.max_spans ?? 64,
+    });
+  }
+
+  /** Build a SIGMOD 2020 Flood multi-dimensional learned grid + PLA spatial index. */
+  async floodBuild(name, options = {}) {
+    return this._request("POST", "/api/v1/index/flood/build", {
+      name,
+      grid_bins_0: options.gridBins0 ?? options.grid_bins_0 ?? 16,
+      grid_bins_1: options.gridBins1 ?? options.grid_bins_1 ?? 16,
+      sort_axis: options.sortAxis ?? options.sort_axis ?? null,
+      epsilon: options.epsilon ?? 32,
+      points: options.points ?? [],
+      table: options.table ?? null,
+      x_column: options.xColumn ?? options.x_column ?? null,
+      y_column: options.yColumn ?? options.y_column ?? null,
+      z_column: options.zColumn ?? options.z_column ?? null,
+      value_column: options.valueColumn ?? options.value_column ?? null,
+      session_id: options.sessionId ?? options.session_id ?? null,
+    });
+  }
+
+  /** Query a FloodIndex over an exact 3D orthogonal box [xLo..xHi] × [yLo..yHi] × [zLo..zHi]. */
+  async floodQuery(name, xLo, xHi, yLo, yHi, zLo, zHi) {
+    return this._request("POST", "/api/v1/index/flood/query", {
+      name,
+      x_lo: xLo,
+      x_hi: xHi,
+      y_lo: yLo,
+      y_hi: yHi,
+      z_lo: zLo,
+      z_hi: zHi,
+    });
+  }
+
+  /** Encode into or out-of-core range-scan a .jcol v3 (JCL3\x01 + JFL3\x01) column. */
+  async jcolV3Scan(handle, options = {}) {
+    return this._request("POST", "/api/v1/index/jcol-v3/scan", {
+      handle,
+      action: options.action ?? "encode_and_scan",
+      values: options.values ?? [],
+      table: options.table ?? null,
+      column: options.column ?? null,
+      seg_rows: options.segRows ?? options.seg_rows ?? 16384,
+      lo: options.lo ?? 0,
+      hi: options.hi ?? 0,
+      session_id: options.sessionId ?? options.session_id ?? null,
+    });
+  }
+
+  /** Inspect zero-ETL headers and HTTP 206 spans across the 100-format Universal Binary CAS (v0.44.0). */
+  async inspectQuantumCadProteomicsSpans(path, options = {}) {
+    return this._request("POST", "/api/v1/worlds/media/inspect-quantum-cad-proteomics", {
       world: options.world ?? "main",
       path,
       max_spans: options.maxSpans ?? options.max_spans ?? 64,

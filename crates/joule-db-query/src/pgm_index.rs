@@ -2463,4 +2463,843 @@ mod tests {
         wire[20] ^= 0x5A;
         assert!(MultiDimPgmIndex::from_bytes(&wire).is_err());
     }
+
+    #[test]
+    fn test_flood_index_anisotropic_queries_and_jfld_roundtrip() {
+        let mut pts = Vec::with_capacity(24_000);
+        for i in 0..24_000i64 {
+            let tenant_region = (i * 17 + 3) % 64; // 0..=63
+            let service_tier = ((i / 64) * 11 + 5) % 32; // 0..=31
+            let ts = 1_700_000_000_000i64 + i * 1_000; // sorted high-cardinality dimension
+            let val = ((i % 128) as f64) * 0.25 + 0.5;
+            pts.push((tenant_region, service_tier, ts, val));
+        }
+
+        let flood = FloodIndex::build(&pts, 16, 16, None, 32);
+        let st = flood.stats();
+        assert_eq!(st.total_rows, 24_000);
+        assert_eq!(st.sort_axis, 2); // auto-selects high-cardinality `ts` axis!
+        assert_eq!(st.grid_bins, [16, 16]);
+        assert!(st.model_compression_vs_raw_points > 30.0);
+
+        // Include anisotropic 1D-thin, full-grid, multi-cell, & disjoint boxes + duplicate-key stress
+        for &(xr, yr, zr) in &[
+            ((10, 18), (0, 31), (1_700_005_000_000, 1_700_018_000_000)),
+            ((0, 63), (8, 8), (1_700_000_000_000, 1_700_023_999_000)),
+            ((3, 55), (2, 28), (1_700_002_000_000, 1_700_020_000_000)),
+            ((900, 999), (0, 10), (1_700_000_000_000, 1_700_024_000_000)),
+            ((16, 15), (0, 31), (0, i64::MAX)),
+        ] {
+            let res = flood.query_box(xr, yr, zr);
+            let mut ref_cnt = 0u64;
+            let mut ref_sum = 0.0f64;
+            for &(x, y, z, v) in &pts {
+                if x >= xr.0 && x <= xr.1 && y >= yr.0 && y <= yr.1 && z >= zr.0 && z <= zr.1 {
+                    ref_cnt += 1;
+                    ref_sum += v;
+                }
+            }
+            assert_eq!(res.matched_rows, ref_cnt);
+            assert!((res.sum_values - ref_sum).abs() <= 1e-6);
+        }
+
+        let mut wire = flood.to_bytes().expect("JFLD encode");
+        let restored = FloodIndex::from_bytes(&wire).expect("JFLD decode");
+        assert_eq!(restored, flood);
+        wire[16] ^= 0x5A;
+        assert!(FloodIndex::from_bytes(&wire).is_err());
+    }
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// `FloodIndex` — Learning Multi-Dimensional Indexes (`SIGMOD 2020`, `JFLD\x01`)
+// ═════════════════════════════════════════════════════════════════════════════
+
+const JFLD_WIRE_MAGIC: &[u8; 5] = b"JFLD\x01";
+
+/// Per-cell bounding-box, sort-key PLA model, and aggregate metadata for [`FloodIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloodCellMeta {
+    pub start: u32,
+    pub len: u32,
+    pub psum_start: u32,
+    pub min_g0: i64,
+    pub max_g0: i64,
+    pub min_g1: i64,
+    pub max_g1: i64,
+    pub min_s: i64,
+    pub max_s: i64,
+    pub cell_sum: f64,
+    pub pla_level: PgmLevel,
+}
+
+/// Statistics for a built [`FloodIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloodIndexStats {
+    pub total_rows: usize,
+    pub sort_axis: u8,
+    pub grid_axes: [u8; 2],
+    pub grid_bins: [usize; 2],
+    pub total_cells: usize,
+    pub non_empty_cells: usize,
+    pub epsilon: usize,
+    pub total_pla_segments: usize,
+    pub max_observed_pla_error: usize,
+    pub model_only_bytes: usize,
+    pub serialized_bytes: usize,
+    pub raw_point_bytes: usize,
+    pub model_compression_vs_raw_points: f64,
+}
+
+/// Exact aggregate & pruning telemetry for a 3D box query over [`FloodIndex`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloodQueryResult {
+    pub x_range: [i64; 2],
+    pub y_range: [i64; 2],
+    pub z_range: [i64; 2],
+    pub matched_rows: u64,
+    pub sum_values: f64,
+    pub cells_visited: usize,
+    pub cells_full_covered: usize,
+    pub cells_sort_sliced_o1: usize,
+    pub cells_skipped: usize,
+    pub pla_window_probes: usize,
+    pub points_scanned: usize,
+}
+
+/// `SIGMOD 2020 Flood` Learned Multi-Dimensional Grid + Piecewise-Linear Index (`JFLD\x01`).
+///
+/// Selects the highest-cardinality sort dimension `s` automatically (or uses an explicit axis),
+/// partitions the remaining 2 dimensions via quantile-learned grid splitters `(B0 × B1)`,
+/// sorts each physical cell by `s`, and accelerates in-cell range slicing with a shrinking-cone
+/// `PgmLevel` PLA model + cell-local $O(1)$ prefix sums (`0.0` drift vs SQL 3D `BETWEEN`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FloodIndex {
+    pub sort_axis: u8,
+    pub grid_bins: [usize; 2],
+    pub epsilon: usize,
+    pub total_rows: usize,
+    pub splitters_0: Vec<i64>,
+    pub splitters_1: Vec<i64>,
+    pub cells: Vec<FloodCellMeta>,
+    pub sort_keys: Vec<i64>,
+    pub g0_vals: Vec<i64>,
+    pub g1_vals: Vec<i64>,
+    pub values: Vec<f64>,
+    pub cell_prefix_sums: Vec<f64>,
+    pub max_observed_pla_error: usize,
+}
+
+#[inline]
+fn neumaier_step(sum: &mut f64, comp: &mut f64, val: f64) {
+    let t = *sum + val;
+    if sum.abs() >= val.abs() {
+        *comp += (*sum - t) + val;
+    } else {
+        *comp += (val - t) + *sum;
+    }
+    *sum = t;
+}
+
+#[inline]
+fn flood_grid_axes(sort_axis: u8) -> (usize, usize, usize) {
+    match sort_axis % 3 {
+        0 => (0, 1, 2),
+        1 => (1, 0, 2),
+        _ => (2, 0, 1),
+    }
+}
+
+fn compute_quantile_splitters(sorted_vals: &[i64], bins: usize) -> Vec<i64> {
+    if bins <= 1 || sorted_vals.is_empty() {
+        return Vec::new();
+    }
+    let n = sorted_vals.len();
+    let mut splitters = Vec::with_capacity(bins - 1);
+    for b in 1..bins {
+        let idx = ((b * n) / bins).min(n - 1);
+        splitters.push(sorted_vals[idx]);
+    }
+    splitters
+}
+
+#[inline]
+fn locate_pla_range_in_slice(
+    slice: &[i64],
+    pla: &PgmLevel,
+    s_lo: i64,
+    s_hi: i64,
+) -> (usize, usize, usize) {
+    let n = slice.len();
+    if n == 0 || s_lo > s_hi || s_hi < slice[0] || s_lo > slice[n - 1] {
+        return (n, n, 1);
+    }
+    if pla.segments.is_empty() || n <= 2 * pla.epsilon.max(1) {
+        let lo = slice.partition_point(|&k| k < s_lo);
+        let hi = lo + slice[lo..].partition_point(|&k| k <= s_hi);
+        let probes = (n.ilog2() as usize + 1).saturating_mul(2);
+        return (lo, hi, probes);
+    }
+
+    let rad = pla.effective_radius.max(pla.epsilon).max(1);
+    let mut probes = 0usize;
+
+    let lo = if s_lo <= slice[0] {
+        0
+    } else {
+        let seg_idx = pla.segments.partition_point(|seg| seg.key <= s_lo).saturating_sub(1);
+        probes += pla.segments.len().ilog2() as usize + 1;
+        let pred = pla.segments[seg_idx].predict(s_lo, n);
+        let mut w_lo = pred.saturating_sub(rad);
+        let mut w_hi = pred.saturating_add(rad + 1).min(n);
+        let mut step = 1usize;
+        while w_lo > 0 && slice[w_lo] >= s_lo {
+            w_hi = (w_lo + 1).min(n);
+            w_lo = w_lo.saturating_sub(step);
+            step = step.saturating_mul(2);
+            probes += 1;
+        }
+        step = 1usize;
+        while w_hi < n && slice[w_hi.saturating_sub(1)] < s_lo {
+            w_lo = w_hi.saturating_sub(1);
+            w_hi = w_hi.saturating_add(step).min(n);
+            step = step.saturating_mul(2);
+            probes += 1;
+        }
+        probes += ((w_hi - w_lo).max(1).ilog2() as usize) + 1;
+        w_lo + slice[w_lo..w_hi].partition_point(|&k| k < s_lo)
+    };
+
+    let hi = if lo >= n || s_hi < slice[lo] {
+        lo
+    } else if s_hi >= slice[n - 1] {
+        n
+    } else {
+        let seg_idx = pla.segments.partition_point(|seg| seg.key <= s_hi).saturating_sub(1);
+        probes += pla.segments.len().ilog2() as usize + 1;
+        let pred = pla.segments[seg_idx].predict(s_hi, n).max(lo);
+        let mut w_lo = pred.saturating_sub(rad).max(lo);
+        let mut w_hi = pred.saturating_add(rad + 1).min(n);
+        let mut step = 1usize;
+        while w_lo > lo && slice[w_lo] > s_hi {
+            w_hi = (w_lo + 1).min(n);
+            w_lo = w_lo.saturating_sub(step).max(lo);
+            step = step.saturating_mul(2);
+            probes += 1;
+        }
+        step = 1usize;
+        while w_hi < n && slice[w_hi.saturating_sub(1)] <= s_hi {
+            w_lo = w_hi.saturating_sub(1).max(lo);
+            w_hi = w_hi.saturating_add(step).min(n);
+            step = step.saturating_mul(2);
+            probes += 1;
+        }
+        probes += ((w_hi - w_lo).max(1).ilog2() as usize) + 1;
+        w_lo + slice[w_lo..w_hi].partition_point(|&k| k <= s_hi)
+    };
+
+    (lo, hi, probes)
+}
+
+impl FloodIndex {
+    /// Build a `SIGMOD 2020 Flood` 2D quantile grid + 1D PLA learned multi-dimensional index.
+    pub fn build(
+        points: &[(i64, i64, i64, f64)],
+        grid_bins_0: usize,
+        grid_bins_1: usize,
+        sort_axis: Option<u8>,
+        epsilon: usize,
+    ) -> Self {
+        let b0 = grid_bins_0.clamp(1, 256);
+        let b1 = grid_bins_1.clamp(1, 256);
+        let eps = epsilon.clamp(1, 4096);
+        let n = points.len();
+        let chosen_sort_axis = match sort_axis {
+            Some(ax) => ax % 3,
+            None => {
+                if n == 0 {
+                    2
+                } else {
+                    let step = (n / 2048).max(1);
+                    let mut best_ax = 2u8;
+                    let mut best_score = (0usize, 0u128);
+                    for d in 0..3u8 {
+                        let mut sample = Vec::with_capacity(n.div_ceil(step));
+                        let mut lo = i64::MAX;
+                        let mut hi = i64::MIN;
+                        for &(x, y, z, _) in points.iter().step_by(step) {
+                            let v = match d {
+                                0 => x,
+                                1 => y,
+                                _ => z,
+                            };
+                            lo = lo.min(v);
+                            hi = hi.max(v);
+                            sample.push(v);
+                        }
+                        sample.sort_unstable();
+                        sample.dedup();
+                        let score = (sample.len(), u128::from(lo.abs_diff(hi)));
+                        if score > best_score {
+                            best_score = score;
+                            best_ax = d;
+                        }
+                    }
+                    best_ax
+                }
+            }
+        };
+
+        let (_, ax_g0, ax_g1) = flood_grid_axes(chosen_sort_axis);
+        let total_cells = b0 * b1;
+        if n == 0 {
+            let empty_cells = (0..total_cells)
+                .map(|_| FloodCellMeta {
+                    start: 0,
+                    len: 0,
+                    psum_start: 0,
+                    min_g0: 0,
+                    max_g0: 0,
+                    min_g1: 0,
+                    max_g1: 0,
+                    min_s: 0,
+                    max_s: 0,
+                    cell_sum: 0.0,
+                    pla_level: PgmLevel {
+                        epsilon: eps,
+                        effective_radius: 0,
+                        domain_len: 0,
+                        segments: Vec::new(),
+                    },
+                })
+                .collect();
+            return Self {
+                sort_axis: chosen_sort_axis,
+                grid_bins: [b0, b1],
+                epsilon: eps,
+                total_rows: 0,
+                splitters_0: Vec::new(),
+                splitters_1: Vec::new(),
+                cells: empty_cells,
+                sort_keys: Vec::new(),
+                g0_vals: Vec::new(),
+                g1_vals: Vec::new(),
+                values: Vec::new(),
+                cell_prefix_sums: Vec::new(),
+                max_observed_pla_error: 0,
+            };
+        }
+
+        let pick_axis = |pt: &(i64, i64, i64, f64), ax: usize| -> i64 {
+            match ax {
+                0 => pt.0,
+                1 => pt.1,
+                _ => pt.2,
+            }
+        };
+        let sort_ax_idx = usize::from(chosen_sort_axis);
+
+        let mut col_g0 = Vec::with_capacity(n);
+        let mut col_g1 = Vec::with_capacity(n);
+        for pt in points {
+            col_g0.push(pick_axis(pt, ax_g0));
+            col_g1.push(pick_axis(pt, ax_g1));
+        }
+        col_g0.sort_unstable();
+        col_g1.sort_unstable();
+        let splitters_0 = compute_quantile_splitters(&col_g0, b0);
+        let splitters_1 = compute_quantile_splitters(&col_g1, b1);
+
+        let mut buckets: Vec<Vec<(i64, i64, i64, f64)>> =
+            vec![Vec::new(); total_cells];
+        for pt in points {
+            let g0 = pick_axis(pt, ax_g0);
+            let g1 = pick_axis(pt, ax_g1);
+            let sk = pick_axis(pt, sort_ax_idx);
+            let c0 = splitters_0.partition_point(|&sp| sp < g0).min(b0 - 1);
+            let c1 = splitters_1.partition_point(|&sp| sp < g1).min(b1 - 1);
+            buckets[c0 * b1 + c1].push((sk, g0, g1, pt.3));
+        }
+
+        let mut sort_keys = Vec::with_capacity(n);
+        let mut g0_vals = Vec::with_capacity(n);
+        let mut g1_vals = Vec::with_capacity(n);
+        let mut values = Vec::with_capacity(n);
+        let mut cell_prefix_sums = Vec::with_capacity(n + total_cells);
+        let mut cells = Vec::with_capacity(total_cells);
+        let mut max_pla_err = 0usize;
+
+        for mut bucket in buckets {
+            let start = sort_keys.len() as u32;
+            let len = bucket.len() as u32;
+            let psum_start = cell_prefix_sums.len() as u32;
+            if bucket.is_empty() {
+                cells.push(FloodCellMeta {
+                    start,
+                    len: 0,
+                    psum_start,
+                    min_g0: 0,
+                    max_g0: 0,
+                    min_g1: 0,
+                    max_g1: 0,
+                    min_s: 0,
+                    max_s: 0,
+                    cell_sum: 0.0,
+                    pla_level: PgmLevel {
+                        epsilon: eps,
+                        effective_radius: 0,
+                        domain_len: 0,
+                        segments: Vec::new(),
+                    },
+                });
+                continue;
+            }
+            bucket.sort_unstable_by(|a, b| (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)));
+
+            let mut min_g0 = i64::MAX;
+            let mut max_g0 = i64::MIN;
+            let mut min_g1 = i64::MAX;
+            let mut max_g1 = i64::MIN;
+            let min_s = bucket[0].0;
+            let max_s = bucket[bucket.len() - 1].0;
+            let mut csum = 0.0f64;
+            let mut ccomp = 0.0f64;
+            cell_prefix_sums.push(0.0);
+
+            for (sk, g0, g1, val) in bucket {
+                min_g0 = min_g0.min(g0);
+                max_g0 = max_g0.max(g0);
+                min_g1 = min_g1.min(g1);
+                max_g1 = max_g1.max(g1);
+                neumaier_step(&mut csum, &mut ccomp, val);
+                cell_prefix_sums.push(csum + ccomp);
+                sort_keys.push(sk);
+                g0_vals.push(g0);
+                g1_vals.push(g1);
+                values.push(val);
+            }
+
+            let cell_slice = &sort_keys[start as usize..(start as usize + len as usize)];
+            let (pla_level, obs_err) = if (len as usize) > 2 * eps {
+                build_pla_level(cell_slice, eps)
+            } else {
+                (
+                    PgmLevel {
+                        epsilon: eps,
+                        effective_radius: 0,
+                        domain_len: len as usize,
+                        segments: Vec::new(),
+                    },
+                    0,
+                )
+            };
+            max_pla_err = max_pla_err.max(obs_err);
+            cells.push(FloodCellMeta {
+                start,
+                len,
+                psum_start,
+                min_g0,
+                max_g0,
+                min_g1,
+                max_g1,
+                min_s,
+                max_s,
+                cell_sum: csum + ccomp,
+                pla_level,
+            });
+        }
+
+        Self {
+            sort_axis: chosen_sort_axis,
+            grid_bins: [b0, b1],
+            epsilon: eps,
+            total_rows: n,
+            splitters_0,
+            splitters_1,
+            cells,
+            sort_keys,
+            g0_vals,
+            g1_vals,
+            values,
+            cell_prefix_sums,
+            max_observed_pla_error: max_pla_err,
+        }
+    }
+
+    /// Model footprint & compression statistics for this `SIGMOD 2020 Flood` index.
+    pub fn stats(&self) -> FloodIndexStats {
+        let (_, ax_g0, ax_g1) = flood_grid_axes(self.sort_axis);
+        let non_empty_cells = self.cells.iter().filter(|c| c.len > 0).count();
+        let total_pla_segments: usize = self.cells.iter().map(|c| c.pla_level.segments.len()).sum();
+        let model_only_bytes = 64
+            + (self.splitters_0.len() + self.splitters_1.len()) * 8
+            + self.cells.len() * 68
+            + total_pla_segments * 20;
+        let serialized_bytes = self.to_bytes().map_or(model_only_bytes, |b| b.len());
+        let raw_point_bytes = self.total_rows * 32;
+        FloodIndexStats {
+            total_rows: self.total_rows,
+            sort_axis: self.sort_axis,
+            grid_axes: [ax_g0 as u8, ax_g1 as u8],
+            grid_bins: self.grid_bins,
+            total_cells: self.cells.len(),
+            non_empty_cells,
+            epsilon: self.epsilon,
+            total_pla_segments,
+            max_observed_pla_error: self.max_observed_pla_error,
+            model_only_bytes,
+            serialized_bytes,
+            raw_point_bytes,
+            model_compression_vs_raw_points: if self.total_rows == 0 {
+                1.0
+            } else {
+                (raw_point_bytes as f64) / (model_only_bytes.max(1) as f64)
+            },
+        }
+    }
+
+    /// Execute an exact 3D orthogonal box `[x_lo..=x_hi] × [y_lo..=y_hi] × [z_lo..=z_hi]` `COUNT + SUM` query.
+    pub fn query_box(
+        &self,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> FloodQueryResult {
+        let (x_lo, x_hi) = x_range;
+        let (y_lo, y_hi) = y_range;
+        let (z_lo, z_hi) = z_range;
+        if self.total_rows == 0 || x_lo > x_hi || y_lo > y_hi || z_lo > z_hi {
+            return FloodQueryResult {
+                x_range: [x_lo, x_hi],
+                y_range: [y_lo, y_hi],
+                z_range: [z_lo, z_hi],
+                matched_rows: 0,
+                sum_values: 0.0,
+                cells_visited: 0,
+                cells_full_covered: 0,
+                cells_sort_sliced_o1: 0,
+                cells_skipped: self.cells.len(),
+                pla_window_probes: 0,
+                points_scanned: 0,
+            };
+        }
+
+        let (ax_s, ax_g0, ax_g1) = flood_grid_axes(self.sort_axis);
+        let ranges = [x_range, y_range, z_range];
+        let (s_lo, s_hi) = ranges[ax_s];
+        let (g0_lo, g0_hi) = ranges[ax_g0];
+        let (g1_lo, g1_hi) = ranges[ax_g1];
+
+        let b0_count = self.grid_bins[0];
+        let b1_count = self.grid_bins[1];
+        let b0_lo = self.splitters_0.partition_point(|&sp| sp < g0_lo).min(b0_count - 1);
+        let b0_hi = self.splitters_0.partition_point(|&sp| sp < g0_hi).min(b0_count - 1);
+        let b1_lo = self.splitters_1.partition_point(|&sp| sp < g1_lo).min(b1_count - 1);
+        let b1_hi = self.splitters_1.partition_point(|&sp| sp < g1_hi).min(b1_count - 1);
+
+        let active_cells = (b0_hi - b0_lo + 1) * (b1_hi - b1_lo + 1);
+        let mut cells_skipped = self.cells.len().saturating_sub(active_cells);
+        let mut cells_visited = 0usize;
+        let mut cells_full_covered = 0usize;
+        let mut cells_sort_sliced_o1 = 0usize;
+        let mut pla_window_probes = 0usize;
+        let mut points_scanned = 0usize;
+        let mut matched_rows = 0u64;
+        let mut sum = 0.0f64;
+        let mut comp = 0.0f64;
+
+        for b0 in b0_lo..=b0_hi {
+            let row_base = b0 * b1_count;
+            for b1 in b1_lo..=b1_hi {
+                let cell = &self.cells[row_base + b1];
+                if cell.len == 0
+                    || cell.max_g0 < g0_lo
+                    || cell.min_g0 > g0_hi
+                    || cell.max_g1 < g1_lo
+                    || cell.min_g1 > g1_hi
+                    || cell.max_s < s_lo
+                    || cell.min_s > s_hi
+                {
+                    cells_skipped += 1;
+                    continue;
+                }
+                cells_visited += 1;
+
+                let full_g0 = g0_lo <= cell.min_g0 && cell.max_g0 <= g0_hi;
+                let full_g1 = g1_lo <= cell.min_g1 && cell.max_g1 <= g1_hi;
+                let full_s = s_lo <= cell.min_s && cell.max_s <= s_hi;
+                if full_g0 && full_g1 && full_s {
+                    cells_full_covered += 1;
+                    matched_rows += u64::from(cell.len);
+                    neumaier_step(&mut sum, &mut comp, cell.cell_sum);
+                    continue;
+                }
+
+                let c_start = cell.start as usize;
+                let c_len = cell.len as usize;
+                let (local_lo, local_hi, probes) = locate_pla_range_in_slice(
+                    &self.sort_keys[c_start..c_start + c_len],
+                    &cell.pla_level,
+                    s_lo,
+                    s_hi,
+                );
+                pla_window_probes += probes;
+                if local_lo >= local_hi {
+                    continue;
+                }
+
+                if full_g0 && full_g1 {
+                    cells_sort_sliced_o1 += 1;
+                    matched_rows += (local_hi - local_lo) as u64;
+                    let pb = cell.psum_start as usize;
+                    let slice_sum =
+                        self.cell_prefix_sums[pb + local_hi] - self.cell_prefix_sums[pb + local_lo];
+                    neumaier_step(&mut sum, &mut comp, slice_sum);
+                    continue;
+                }
+
+                let abs_lo = c_start + local_lo;
+                let abs_hi = c_start + local_hi;
+                points_scanned += abs_hi - abs_lo;
+                for i in abs_lo..abs_hi {
+                    let g0 = self.g0_vals[i];
+                    let g1 = self.g1_vals[i];
+                    if g0 >= g0_lo && g0 <= g0_hi && g1 >= g1_lo && g1 <= g1_hi {
+                        matched_rows += 1;
+                        neumaier_step(&mut sum, &mut comp, self.values[i]);
+                    }
+                }
+            }
+        }
+
+        FloodQueryResult {
+            x_range: [x_lo, x_hi],
+            y_range: [y_lo, y_hi],
+            z_range: [z_lo, z_hi],
+            matched_rows,
+            sum_values: sum + comp,
+            cells_visited,
+            cells_full_covered,
+            cells_sort_sliced_o1,
+            cells_skipped,
+            pla_window_probes,
+            points_scanned,
+        }
+    }
+
+    /// Serialize into self-framing `JFLD\x01` + `CRC-32` bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
+        let n = self.total_rows;
+        let mut body = Vec::with_capacity(64 + self.cells.len() * 80 + n * 40);
+        body.push(self.sort_axis);
+        body.extend_from_slice(&(self.grid_bins[0] as u32).to_le_bytes());
+        body.extend_from_slice(&(self.grid_bins[1] as u32).to_le_bytes());
+        body.extend_from_slice(&(self.epsilon as u32).to_le_bytes());
+        body.extend_from_slice(&(n as u64).to_le_bytes());
+        body.extend_from_slice(&(self.max_observed_pla_error as u64).to_le_bytes());
+
+        body.extend_from_slice(&(self.splitters_0.len() as u32).to_le_bytes());
+        for &sp in &self.splitters_0 {
+            body.extend_from_slice(&sp.to_le_bytes());
+        }
+        body.extend_from_slice(&(self.splitters_1.len() as u32).to_le_bytes());
+        for &sp in &self.splitters_1 {
+            body.extend_from_slice(&sp.to_le_bytes());
+        }
+
+        body.extend_from_slice(&(self.cells.len() as u32).to_le_bytes());
+        for c in &self.cells {
+            body.extend_from_slice(&c.start.to_le_bytes());
+            body.extend_from_slice(&c.len.to_le_bytes());
+            body.extend_from_slice(&c.psum_start.to_le_bytes());
+            body.extend_from_slice(&c.min_g0.to_le_bytes());
+            body.extend_from_slice(&c.max_g0.to_le_bytes());
+            body.extend_from_slice(&c.min_g1.to_le_bytes());
+            body.extend_from_slice(&c.max_g1.to_le_bytes());
+            body.extend_from_slice(&c.min_s.to_le_bytes());
+            body.extend_from_slice(&c.max_s.to_le_bytes());
+            body.extend_from_slice(&c.cell_sum.to_bits().to_le_bytes());
+            body.extend_from_slice(&(c.pla_level.epsilon as u32).to_le_bytes());
+            body.extend_from_slice(&(c.pla_level.effective_radius as u32).to_le_bytes());
+            body.extend_from_slice(&(c.pla_level.domain_len as u32).to_le_bytes());
+            body.extend_from_slice(&(c.pla_level.segments.len() as u32).to_le_bytes());
+            for seg in &c.pla_level.segments {
+                body.extend_from_slice(&seg.key.to_le_bytes());
+                body.extend_from_slice(&seg.slope.to_bits().to_le_bytes());
+                body.extend_from_slice(&seg.intercept.to_le_bytes());
+            }
+        }
+
+        for &sk in &self.sort_keys {
+            body.extend_from_slice(&sk.to_le_bytes());
+        }
+        for &g0 in &self.g0_vals {
+            body.extend_from_slice(&g0.to_le_bytes());
+        }
+        for &g1 in &self.g1_vals {
+            body.extend_from_slice(&g1.to_le_bytes());
+        }
+        for &v in &self.values {
+            body.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        body.extend_from_slice(&(self.cell_prefix_sums.len() as u64).to_le_bytes());
+        for &ps in &self.cell_prefix_sums {
+            body.extend_from_slice(&ps.to_bits().to_le_bytes());
+        }
+
+        let crc = crc32_ieee(&body);
+        let mut out = Vec::with_capacity(13 + body.len());
+        out.extend_from_slice(JFLD_WIRE_MAGIC);
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+
+    /// Deserialize from `JFLD\x01` + `CRC-32` bytes, rejecting tampered or truncated payloads.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
+        if bytes.len() < 13 || &bytes[..5] != JFLD_WIRE_MAGIC {
+            return Err("invalid JFLD\\x01 magic header".to_string());
+        }
+        let expected_crc = u32::from_le_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]);
+        let body_len = u32::from_le_bytes([bytes[9], bytes[10], bytes[11], bytes[12]]) as usize;
+        if bytes.len() != 13 + body_len {
+            return Err("JFLD\\x01 frame length mismatch".to_string());
+        }
+        let body = &bytes[13..];
+        let actual_crc = crc32_ieee(body);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "JFLD\\x01 CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+            ));
+        }
+
+        let read_u32 = |buf: &[u8], pos: &mut usize| -> Result<u32, String> {
+            let s = buf
+                .get(*pos..*pos + 4)
+                .ok_or_else(|| "unexpected EOF reading u32 in JFLD".to_string())?;
+            *pos += 4;
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        };
+        let read_u64 = |buf: &[u8], pos: &mut usize| -> Result<u64, String> {
+            let s = buf
+                .get(*pos..*pos + 8)
+                .ok_or_else(|| "unexpected EOF reading u64 in JFLD".to_string())?;
+            *pos += 8;
+            Ok(u64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
+        };
+
+        let mut pos = 0usize;
+        let sort_axis = *body
+            .get(pos)
+            .ok_or_else(|| "unexpected EOF reading JFLD sort_axis".to_string())?;
+        pos += 1;
+        let b0 = read_u32(body, &mut pos)? as usize;
+        let b1 = read_u32(body, &mut pos)? as usize;
+        let epsilon = read_u32(body, &mut pos)? as usize;
+        let total_rows = read_u64(body, &mut pos)? as usize;
+        let max_observed_pla_error = read_u64(body, &mut pos)? as usize;
+
+        let sp0_len = read_u32(body, &mut pos)? as usize;
+        let mut splitters_0 = Vec::with_capacity(sp0_len);
+        for _ in 0..sp0_len {
+            splitters_0.push(read_u64(body, &mut pos)? as i64);
+        }
+        let sp1_len = read_u32(body, &mut pos)? as usize;
+        let mut splitters_1 = Vec::with_capacity(sp1_len);
+        for _ in 0..sp1_len {
+            splitters_1.push(read_u64(body, &mut pos)? as i64);
+        }
+
+        let c_len = read_u32(body, &mut pos)? as usize;
+        let mut cells = Vec::with_capacity(c_len);
+        for _ in 0..c_len {
+            let start = read_u32(body, &mut pos)?;
+            let len = read_u32(body, &mut pos)?;
+            let psum_start = read_u32(body, &mut pos)?;
+            let min_g0 = read_u64(body, &mut pos)? as i64;
+            let max_g0 = read_u64(body, &mut pos)? as i64;
+            let min_g1 = read_u64(body, &mut pos)? as i64;
+            let max_g1 = read_u64(body, &mut pos)? as i64;
+            let min_s = read_u64(body, &mut pos)? as i64;
+            let max_s = read_u64(body, &mut pos)? as i64;
+            let cell_sum = f64::from_bits(read_u64(body, &mut pos)?);
+            let peps = read_u32(body, &mut pos)? as usize;
+            let prad = read_u32(body, &mut pos)? as usize;
+            let pdom = read_u32(body, &mut pos)? as usize;
+            let psegs_len = read_u32(body, &mut pos)? as usize;
+            let mut segments = Vec::with_capacity(psegs_len);
+            for _ in 0..psegs_len {
+                let key = read_u64(body, &mut pos)? as i64;
+                let slope = f64::from_bits(read_u64(body, &mut pos)?);
+                let intercept = read_u32(body, &mut pos)?;
+                segments.push(PgmSegment {
+                    key,
+                    slope,
+                    intercept,
+                });
+            }
+            cells.push(FloodCellMeta {
+                start,
+                len,
+                psum_start,
+                min_g0,
+                max_g0,
+                min_g1,
+                max_g1,
+                min_s,
+                max_s,
+                cell_sum,
+                pla_level: PgmLevel {
+                    epsilon: peps,
+                    effective_radius: prad,
+                    domain_len: pdom,
+                    segments,
+                },
+            });
+        }
+
+        let mut sort_keys = Vec::with_capacity(total_rows);
+        for _ in 0..total_rows {
+            sort_keys.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut g0_vals = Vec::with_capacity(total_rows);
+        for _ in 0..total_rows {
+            g0_vals.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut g1_vals = Vec::with_capacity(total_rows);
+        for _ in 0..total_rows {
+            g1_vals.push(read_u64(body, &mut pos)? as i64);
+        }
+        let mut values = Vec::with_capacity(total_rows);
+        for _ in 0..total_rows {
+            values.push(f64::from_bits(read_u64(body, &mut pos)?));
+        }
+        let ps_len = read_u64(body, &mut pos)? as usize;
+        let mut cell_prefix_sums = Vec::with_capacity(ps_len);
+        for _ in 0..ps_len {
+            cell_prefix_sums.push(f64::from_bits(read_u64(body, &mut pos)?));
+        }
+        if pos != body.len() {
+            return Err("trailing unparsed bytes in JFLD body".to_string());
+        }
+
+        Ok(Self {
+            sort_axis,
+            grid_bins: [b0, b1],
+            epsilon,
+            total_rows,
+            splitters_0,
+            splitters_1,
+            cells,
+            sort_keys,
+            g0_vals,
+            g1_vals,
+            values,
+            cell_prefix_sums,
+            max_observed_pla_error,
+        })
+    }
 }

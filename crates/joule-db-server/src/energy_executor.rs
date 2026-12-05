@@ -496,6 +496,67 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_flood_index(
+        &self,
+        name: &str,
+        grid_bins_0: usize,
+        grid_bins_1: usize,
+        sort_axis: Option<u8>,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.build_flood_index(
+            name,
+            grid_bins_0,
+            grid_bins_1,
+            sort_axis,
+            epsilon,
+            points,
+            table,
+            x_column,
+            y_column,
+            z_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_flood_index(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::FloodQueryResult, QueryErrorResponse> {
+        self.inner
+            .query_flood_index(name, x_range, y_range, z_range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_jcol_v3_cascade(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        seg_rows: usize,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.inner.scan_jcol_v3_cascade(
+            handle, action, values, table, column, seg_rows, lo, hi, session_id,
+        )
+    }
+
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         if self.ledger_collector.is_some() {
             return self.execute(request);
@@ -517,6 +578,20 @@ impl<E: QueryExecutor> QueryExecutor for EnergyAwareExecutor<E> {
             return None;
         }
         self.inner.try_commit_wire_deferred(request)
+    }
+
+    fn try_commit_session_deferred(
+        &self,
+        session_id: &str,
+        query_timeout_ms: Option<u64>,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        if self.ledger_collector.is_some() {
+            return None;
+        }
+        self.inner
+            .try_commit_session_deferred(session_id, query_timeout_ms)
     }
 
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {

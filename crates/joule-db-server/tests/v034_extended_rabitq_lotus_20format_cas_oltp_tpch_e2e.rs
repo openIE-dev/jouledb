@@ -297,6 +297,7 @@ async fn test_v034_extended_rabitq_lotus_cascade_20_format_cas_named_pgwire_and_
             || studio_html.contains("v0.38.0")
             || studio_html.contains("v0.39.0")
             || studio_html.contains("v0.43.0")
+            || studio_html.contains("v0.44.0")
     );
     assert!(
         studio_html.contains("108 Tools")
@@ -306,6 +307,7 @@ async fn test_v034_extended_rabitq_lotus_cascade_20_format_cas_named_pgwire_and_
             || studio_html.contains("124 Tools")
             || studio_html.contains("128 Tools")
             || studio_html.contains("144 Tools")
+            || studio_html.contains("148 Tools")
     );
     assert!(studio_html.contains("btn-world-bin-formats"));
     assert!(
@@ -316,6 +318,7 @@ async fn test_v034_extended_rabitq_lotus_cascade_20_format_cas_named_pgwire_and_
             || studio_html.contains("51 formats")
             || studio_html.contains("59 formats")
             || studio_html.contains("91 formats")
+            || studio_html.contains("100 formats")
     );
 
     let dir = tempfile::tempdir().expect("tempdir");

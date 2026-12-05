@@ -5,11 +5,11 @@ using System.Text.Json;
 namespace OpenIE.JouleDB;
 
 /// <summary>
-/// Official async .NET client for JouleDB v0.43.0.
+/// Official async .NET client for JouleDB v0.44.0.
 /// </summary>
 public sealed class JouleDbClient : IDisposable
 {
-    public const string SdkVersion = "0.43.0";
+    public const string SdkVersion = "0.44.0";
     private readonly HttpClient _http;
     private readonly bool _ownsClient;
 
@@ -197,6 +197,18 @@ public sealed class JouleDbClient : IDisposable
 
     public async Task<JsonDocument> InspectProtobufOpenvdbEbpfSpansAsync(string path, string world = "main", int maxSpans = 64, CancellationToken ct = default)
         => await PostJsonAsync("api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", new { world, path, max_spans = maxSpans }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FloodBuildAsync(string name, int gridBins0 = 16, int gridBins1 = 16, int? sortAxis = null, int epsilon = 32, object? points = null, string? table = null, string? xColumn = null, string? yColumn = null, string? zColumn = null, string? valueColumn = null, string? sessionId = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/flood/build", new { name, grid_bins_0 = gridBins0, grid_bins_1 = gridBins1, sort_axis = sortAxis, epsilon, points = points ?? Array.Empty<object>(), table, x_column = xColumn, y_column = yColumn, z_column = zColumn, value_column = valueColumn, session_id = sessionId }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> FloodQueryAsync(string name, long xLo, long xHi, long yLo, long yHi, long zLo, long zHi, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/flood/query", new { name, x_lo = xLo, x_hi = xHi, y_lo = yLo, y_hi = yHi, z_lo = zLo, z_hi = zHi }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> JcolV3ScanAsync(string handle, string action = "encode_and_scan", long[]? values = null, string? table = null, string? column = null, int segRows = 16384, long lo = 0, long hi = 0, string? sessionId = null, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/index/jcol-v3/scan", new { handle, action, values = values ?? Array.Empty<long>(), table, column, seg_rows = segRows, lo, hi, session_id = sessionId }, ct).ConfigureAwait(false);
+
+    public async Task<JsonDocument> InspectQuantumCadProteomicsSpansAsync(string path, string world = "main", int maxSpans = 64, CancellationToken ct = default)
+        => await PostJsonAsync("api/v1/worlds/media/inspect-quantum-cad-proteomics", new { world, path, max_spans = maxSpans }, ct).ConfigureAwait(false);
 
     private async Task<JsonDocument> GetJsonAsync(string relativePath, CancellationToken ct)
     {

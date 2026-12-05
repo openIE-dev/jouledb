@@ -208,7 +208,7 @@ fn build_synthetic_gerber_def_btf_redis_grib2() -> (
 async fn test_v043_multidim_pgm_jfl3_cascade_91format_cas_and_tpch_e2e() {
     // 1. Verify `144` SOTA MCP tools & Responsive Studio UI (`v0.43.0 · 144 Tools · 91 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 144);
+    assert_eq!(tools.len(), 148);
     for expected in [
         "index.multidim_pgm_build",
         "index.multidim_pgm_query",
@@ -221,10 +221,10 @@ async fn test_v043_multidim_pgm_jfl3_cascade_91format_cas_and_tpch_e2e() {
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.43.0"));
-    assert!(studio_html.contains("144 Tools"));
-    assert!(studio_html.contains("91 Formats"));
-    assert!(studio_html.contains("91 formats"));
+    assert!(studio_html.contains("v0.44.0"));
+    assert!(studio_html.contains("148 Tools"));
+    assert!(studio_html.contains("100 Formats"));
+    assert!(studio_html.contains("100 formats"));
     assert!(studio_html.contains("MULTIDIM_PGM_QUERY"));
     assert!(studio_html.contains("FASTLANES_CASCADE_SCAN"));
 
@@ -243,8 +243,8 @@ async fn test_v043_multidim_pgm_jfl3_cascade_91format_cas_and_tpch_e2e() {
 
     // 2. Verify Universal `91`-Format Zero-Tag Binary CAS (`8` new format families, `13` artifacts + `HTTP 206`)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(91));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 91);
+    assert_eq!(catalog["format_count"].as_u64(), Some(100));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 100);
 
     let (pb_b, desc_b, pt_b, npz_b) = build_synthetic_protobuf_and_torch();
     let ((vdb_b, vdb_off, vdb_snip), bphys_b) = build_synthetic_openvdb_and_bphys();
@@ -330,7 +330,7 @@ async fn test_v043_multidim_pgm_jfl3_cascade_91format_cas_and_tpch_e2e() {
     );
     assert_eq!(
         vdb_res["supported_format_catalog_count"].as_u64(),
-        Some(91)
+        Some(100)
     );
 
     let btf_rest = router

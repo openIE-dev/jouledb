@@ -1,5 +1,5 @@
 /*
- * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.43.0
+ * jouledb_universal.h — Official Single-Header C99 / C++20 SDK for JouleDB v0.44.0
  * Dual-licensed under Apache-2.0 OR MIT. Zero external dependencies.
  */
 #ifndef JOULEDB_UNIVERSAL_H
@@ -23,7 +23,7 @@
 extern "C" {
 #endif
 
-#define JOULEDB_SDK_VERSION "0.43.0"
+#define JOULEDB_SDK_VERSION "0.44.0"
 
 /* Sends an HTTP/1.1 POST JSON request to 127.0.0.1:`port` and writes response body into `out_buf`. */
 static inline int jouledb_http_post_local(
@@ -837,6 +837,125 @@ static inline int jouledb_fastlanes_cascade_scan_local(
     );
     if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
     return jouledb_http_post_local(port, "/api/v1/index/fastlanes-cascade/scan", body, out_buf, out_cap);
+}
+
+/* Builds a SIGMOD 2020 Flood multi-dimensional grid + PLA spatial index on 127.0.0.1:`port`. */
+static inline int jouledb_flood_build_local(
+    unsigned short port,
+    const char *name,
+    unsigned int grid_bins_0,
+    unsigned int grid_bins_1,
+    unsigned int epsilon,
+    const char *points_json,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    if (grid_bins_0 == 0) grid_bins_0 = 16;
+    if (grid_bins_1 == 0) grid_bins_1 = 16;
+    if (epsilon == 0) epsilon = 32;
+    if (!points_json) points_json = "[]";
+    char body[4096];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"grid_bins_0\":%u,\"grid_bins_1\":%u,\"epsilon\":%u,\"points\":%s}",
+        name,
+        grid_bins_0,
+        grid_bins_1,
+        epsilon,
+        points_json
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/flood/build", body, out_buf, out_cap);
+}
+
+/* Queries a FloodIndex over [x_lo..x_hi] x [y_lo..y_hi] x [z_lo..z_hi] on 127.0.0.1:`port`. */
+static inline int jouledb_flood_query_local(
+    unsigned short port,
+    const char *name,
+    long long x_lo,
+    long long x_hi,
+    long long y_lo,
+    long long y_hi,
+    long long z_lo,
+    long long z_hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!name) return -1;
+    char body[512];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"name\":\"%s\",\"x_lo\":%lld,\"x_hi\":%lld,\"y_lo\":%lld,\"y_hi\":%lld,\"z_lo\":%lld,\"z_hi\":%lld}",
+        name,
+        x_lo,
+        x_hi,
+        y_lo,
+        y_hi,
+        z_lo,
+        z_hi
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/flood/query", body, out_buf, out_cap);
+}
+
+/* Encodes into or out-of-core scans a .jcol v3 (JCL3\x01 + JFL3\x01) column on 127.0.0.1:`port`. */
+static inline int jouledb_jcol_v3_scan_local(
+    unsigned short port,
+    const char *handle,
+    const char *action,
+    const char *values_json,
+    unsigned int seg_rows,
+    long long lo,
+    long long hi,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!handle) return -1;
+    if (!action) action = "encode_and_scan";
+    if (!values_json) values_json = "[]";
+    if (seg_rows == 0) seg_rows = 16384;
+    char body[4096];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"handle\":\"%s\",\"action\":\"%s\",\"values\":%s,\"seg_rows\":%u,\"lo\":%lld,\"hi\":%lld}",
+        handle,
+        action,
+        values_json,
+        seg_rows,
+        lo,
+        hi
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/index/jcol-v3/scan", body, out_buf, out_cap);
+}
+
+/* Inspects zero-ETL headers and HTTP 206 byte spans across the 100-format Binary CAS on 127.0.0.1:`port`. */
+static inline int jouledb_inspect_quantum_cad_proteomics_spans_local(
+    unsigned short port,
+    const char *world,
+    const char *path,
+    unsigned int max_spans,
+    char *out_buf,
+    size_t out_cap
+) {
+    if (!path) return -1;
+    if (!world) world = "main";
+    if (max_spans == 0) max_spans = 64;
+    char body[1024];
+    int bn = snprintf(
+        body,
+        sizeof(body),
+        "{\"world\":\"%s\",\"path\":\"%s\",\"max_spans\":%u}",
+        world,
+        path,
+        max_spans
+    );
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) return -4;
+    return jouledb_http_post_local(port, "/api/v1/worlds/media/inspect-quantum-cad-proteomics", body, out_buf, out_cap);
 }
 
 #ifdef __cplusplus

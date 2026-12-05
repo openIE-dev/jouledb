@@ -32,8 +32,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		if err != nil {
 			t.Fatalf("live ListWorldBinaryFormats failed: %v", err)
 		}
-		if fc, _ := fmts["format_count"].(float64); int(fc) != 91 {
-			t.Fatalf("expected format_count=91, got %v", fmts["format_count"])
+		if fc, _ := fmts["format_count"].(float64); int(fc) != 100 {
+			t.Fatalf("expected format_count=100, got %v", fmts["format_count"])
 		}
 		if _, err := c.PgmBuild(ctx, "go_pgm_live", 8, []int64{10, 20, 30, 40}, "", ""); err != nil {
 			t.Fatalf("live PgmBuild failed: %v", err)
@@ -93,7 +93,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/worlds/w1/fs/stat-tree":
 			_, _ = w.Write([]byte(`{"ok":true,"world":"w1","file_count":12}`))
 		case "/api/v1/worlds/formats":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":91}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":100}`))
 		case "/api/v1/dbsp/cdc-watchers/stats":
 			_, _ = w.Write([]byte(`{"ok":true,"watched_table_count":2}`))
 		case "/api/v1/index/range-filter/build":
@@ -101,7 +101,7 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/range-filter/probe":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"may_contain":true,"pruned_partitions":7}}`))
 		case "/api/v1/world/binary-cas/domain-summary":
-			_, _ = w.Write([]byte(`{"ok":true,"format_count":91,"domain_count":27}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format_count":100,"domain_count":30}`))
 		case "/api/v1/index/multidim-pgm/build":
 			_, _ = w.Write([]byte(`{"ok":true,"mpg1_wire_bytes":512,"stats":{"leaf_segments":3}}`))
 		case "/api/v1/index/multidim-pgm/query":
@@ -109,7 +109,15 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 		case "/api/v1/index/fastlanes-cascade/scan":
 			_, _ = w.Write([]byte(`{"ok":true,"scan_receipt":{"matched_rows":32,"compression_ratio":14.2}}`))
 		case "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf":
-			_, _ = w.Write([]byte(`{"ok":true,"format":"blender_bphys_openvdb","supported_format_catalog_count":91}`))
+			_, _ = w.Write([]byte(`{"ok":true,"format":"blender_bphys_openvdb","supported_format_catalog_count":100}`))
+		case "/api/v1/index/flood/build":
+			_, _ = w.Write([]byte(`{"ok":true,"jfld_wire_bytes":640,"stats":{"nonempty_cells":8,"sort_axis":2}}`))
+		case "/api/v1/index/flood/query":
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"matched_rows":16,"sum_values":320.0}}`))
+		case "/api/v1/index/jcol-v3/scan":
+			_, _ = w.Write([]byte(`{"ok":true,"scan_receipt":{"matched_rows":32,"segments_full_covered_o1":1}}`))
+		case "/api/v1/worlds/media/inspect-quantum-cad-proteomics":
+			_, _ = w.Write([]byte(`{"ok":true,"detected_format":"openqasm_qpy_quantum","supported_format_catalog_count":100}`))
 		case "/api/v1/index/fastlanes/encode":
 			_, _ = w.Write([]byte(`{"ok":true,"receipt":{"compression_ratio_vs_i64":6.4}}`))
 		case "/api/v1/index/fastlanes/scan":
@@ -166,8 +174,8 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	if Version != "0.43.0" {
-		t.Fatalf("expected Version 0.43.0, got %s", Version)
+	if Version != "0.44.0" {
+		t.Fatalf("expected Version 0.44.0, got %s", Version)
 	}
 	c := NewClient(ts.URL, "test-token")
 	res, err := c.Query(ctx, "SELECT 42 AS product")
@@ -360,6 +368,22 @@ func TestJouleDBClientQueryAndPowerhouse(t *testing.T) {
 	vdb, err := c.InspectProtobufOpenvdbEbpfSpans(ctx, "w1", "/sim/smoke.vdb", 64)
 	if err != nil || vdb["ok"] != true {
 		t.Fatalf("inspect protobuf openvdb ebpf spans error: %v", err)
+	}
+	flb, err := c.FloodBuild(ctx, "flood_go", 8, 8, 32, [][4]float64{{1, 2, 3, 10.0}})
+	if err != nil || flb["ok"] != true {
+		t.Fatalf("flood build error: %v", err)
+	}
+	flq, err := c.FloodQuery(ctx, "flood_go", 0, 10, 0, 10, 0, 10)
+	if err != nil || flq["ok"] != true {
+		t.Fatalf("flood query error: %v", err)
+	}
+	j3, err := c.JcolV3Scan(ctx, "j3_go", "encode_and_scan", []int64{7, 7, 7, 8}, 16384, 7, 7)
+	if err != nil || j3["ok"] != true {
+		t.Fatalf("jcol v3 scan error: %v", err)
+	}
+	qpy, err := c.InspectQuantumCadProteomicsSpans(ctx, "w1", "/quantum/bell.qpy", 64)
+	if err != nil || qpy["ok"] != true {
+		t.Fatalf("inspect quantum cad proteomics spans error: %v", err)
 	}
 	ph, err := c.PowerhouseSuite(ctx)
 	if err != nil {

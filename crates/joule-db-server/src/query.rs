@@ -475,6 +475,57 @@ pub trait QueryExecutor: Send + Sync {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_flood_index(
+        &self,
+        _name: &str,
+        _grid_bins_0: usize,
+        _grid_bins_1: usize,
+        _sort_axis: Option<u8>,
+        _epsilon: usize,
+        _points: &[(i64, i64, i64, f64)],
+        _table: Option<&str>,
+        _x_column: Option<&str>,
+        _y_column: Option<&str>,
+        _z_column: Option<&str>,
+        _value_column: Option<&str>,
+        _session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "build_flood_index unsupported on this executor",
+        ))
+    }
+
+    fn query_flood_index(
+        &self,
+        _name: &str,
+        _x_range: (i64, i64),
+        _y_range: (i64, i64),
+        _z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::FloodQueryResult, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "query_flood_index unsupported on this executor",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_jcol_v3_cascade(
+        &self,
+        _handle: &str,
+        _action: &str,
+        _values: &[i64],
+        _table: Option<&str>,
+        _column: Option<&str>,
+        _seg_rows: usize,
+        _lo: i64,
+        _hi: i64,
+        _session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        Err(QueryErrorResponse::execution_error(
+            "scan_jcol_v3_cascade unsupported on this executor",
+        ))
+    }
+
     /// Lightweight execution path for wire protocols (`pgwire`) that discard JSON
     /// Vega-Lite visualization hints and per-query hardware receipt metadata.
     fn execute_wire(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
@@ -487,6 +538,17 @@ pub trait QueryExecutor: Send + Sync {
     fn try_commit_wire_deferred(
         &self,
         _request: &QueryRequest,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        None
+    }
+
+    /// Allocation-free `COMMIT` preparation from a wire session ID (skips `QueryRequest` allocs).
+    fn try_commit_session_deferred(
+        &self,
+        _session_id: &str,
+        _query_timeout_ms: Option<u64>,
     ) -> Option<
         Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
     > {
@@ -790,6 +852,9 @@ pub struct SotaFrontierRuntime {
     pub fastlanes_cascade_cols: std::sync::RwLock<
         HashMap<String, joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn>,
     >,
+    pub flood_indexes: std::sync::RwLock<HashMap<String, joule_db_query::pgm_index::FloodIndex>>,
+    pub jcol_v3_stores:
+        std::sync::RwLock<HashMap<String, joule_db_query::fastlanes_bitpack::JcolV3CascadeStore>>,
 }
 
 impl SimpleQueryExecutor {
@@ -4767,6 +4832,455 @@ impl SimpleQueryExecutor {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_flood_index_impl(
+        &self,
+        name: &str,
+        grid_bins_0: usize,
+        grid_bins_1: usize,
+        sort_axis: Option<u8>,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let idx_name = name.trim();
+        if idx_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "FloodIndex `name` must be non-empty",
+            ));
+        }
+        let eps = epsilon.max(1);
+        let loaded_points: Vec<(i64, i64, i64, f64)> = if let (Some(rt), Some(rx), Some(ry), Some(rz)) =
+            (table, x_column, y_column, z_column)
+            && !rt.trim().is_empty()
+            && !rx.trim().is_empty()
+            && !ry.trim().is_empty()
+            && !rz.trim().is_empty()
+        {
+            let clean = |raw: &str| -> String {
+                raw.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect()
+            };
+            let tbl = clean(rt);
+            let xc = clean(rx);
+            let yc = clean(ry);
+            let zc = clean(rz);
+            let vc_opt = value_column.map(clean).filter(|s| !s.is_empty());
+            if tbl.is_empty() || xc.is_empty() || yc.is_empty() || zc.is_empty() {
+                return Err(QueryErrorResponse::execution_error(
+                    "FloodIndex table and coordinate columns must be valid SQL identifiers",
+                ));
+            }
+            let sql = if let Some(ref vc) = vc_opt {
+                format!("SELECT {xc}, {yc}, {zc}, {vc} FROM {tbl}")
+            } else {
+                format!("SELECT {xc}, {yc}, {zc} FROM {tbl}")
+            };
+            let resp = self.execute_inner_mode(
+                &QueryRequest {
+                    sql,
+                    session_id: session_id.map(String::from),
+                    ..Default::default()
+                },
+                Instant::now(),
+                false,
+            )?;
+            let parse_i64_cell = |c: &serde_json::Value| -> Option<i64> {
+                c.as_i64()
+                    .or_else(|| c.as_f64().map(|f| f as i64))
+                    .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            };
+            let mut out = Vec::with_capacity(resp.rows.len());
+            for row in &resp.rows {
+                let (Some(x), Some(y), Some(z)) = (
+                    row.first().and_then(parse_i64_cell),
+                    row.get(1).and_then(parse_i64_cell),
+                    row.get(2).and_then(parse_i64_cell),
+                ) else {
+                    continue;
+                };
+                let v = if vc_opt.is_some() {
+                    row.get(3)
+                        .and_then(|c| {
+                            c.as_f64()
+                                .or_else(|| c.as_i64().map(|i| i as f64))
+                                .or_else(|| c.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+                        })
+                        .unwrap_or(1.0)
+                } else {
+                    1.0
+                };
+                out.push((x, y, z, v));
+            }
+            out
+        } else {
+            points.to_vec()
+        };
+
+        let idx = joule_db_query::pgm_index::FloodIndex::build(
+            &loaded_points,
+            grid_bins_0,
+            grid_bins_1,
+            sort_axis,
+            eps,
+        );
+        let stats = idx.stats();
+        let mut wmap = self
+            .sota_frontier
+            .flood_indexes
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        wmap.insert(idx_name.to_string(), idx);
+        Ok(serde_json::json!({
+            "ok": true,
+            "name": idx_name,
+            "jfld_wire_bytes": stats.serialized_bytes,
+            "stats": stats,
+        }))
+    }
+
+    pub fn query_flood_index_impl(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::FloodQueryResult, QueryErrorResponse> {
+        let idx_name = name.trim();
+        let rmap = self
+            .sota_frontier
+            .flood_indexes
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(idx) = rmap.get(idx_name) else {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "FloodIndex '{idx_name}' not found"
+            )));
+        };
+        Ok(idx.query_box(x_range, y_range, z_range))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_jcol_v3_cascade_impl(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        seg_rows: usize,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        let h_name = handle.trim();
+        if h_name.is_empty() {
+            return Err(QueryErrorResponse::execution_error(
+                "JcolV3CascadeStore `handle` must be non-empty",
+            ));
+        }
+        let norm_act = action.trim().to_ascii_lowercase();
+        let act = if norm_act.is_empty() {
+            "encode_and_scan"
+        } else {
+            norm_act.as_str()
+        };
+
+        let has_input = !values.is_empty()
+            || (table.is_some_and(|t| !t.trim().is_empty())
+                && column.is_some_and(|c| !c.trim().is_empty()));
+
+        let mut encode_receipt = None;
+        if act == "encode" || (act == "encode_and_scan" && has_input) {
+            let loaded_vals: Vec<i64> = if let (Some(rt), Some(rc)) = (table, column)
+                && !rt.trim().is_empty()
+                && !rc.trim().is_empty()
+            {
+                let clean = |raw: &str| -> String {
+                    raw.chars()
+                        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+                        .collect()
+                };
+                let tbl = clean(rt);
+                let col = clean(rc);
+                if tbl.is_empty() || col.is_empty() {
+                    return Err(QueryErrorResponse::execution_error(
+                        "JcolV3CascadeStore table and column must be valid SQL identifiers",
+                    ));
+                }
+                let resp = self.execute_inner_mode(
+                    &QueryRequest {
+                        sql: format!("SELECT {col} FROM {tbl}"),
+                        session_id: session_id.map(String::from),
+                        ..Default::default()
+                    },
+                    Instant::now(),
+                    false,
+                )?;
+                let mut out = Vec::with_capacity(resp.rows.len());
+                for row in &resp.rows {
+                    let Some(c) = row.first() else {
+                        continue;
+                    };
+                    if let Some(v) = c
+                        .as_i64()
+                        .or_else(|| c.as_f64().map(|f| f as i64))
+                        .or_else(|| c.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+                    {
+                        out.push(v);
+                    }
+                }
+                out
+            } else {
+                values.to_vec()
+            };
+            let clean_h: String = h_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let dir = std::env::temp_dir().join(format!(
+                "jouledb_jcol_v3_{clean_h}_{}",
+                uuid::Uuid::new_v4()
+            ));
+            let seg_cap = if seg_rows == 0 { 16_384 } else { seg_rows };
+            let (store, rcpt) =
+                joule_db_query::fastlanes_bitpack::JcolV3CascadeStore::build_to_dir(
+                    h_name,
+                    &dir,
+                    &loaded_vals,
+                    seg_cap,
+                    true,
+                )
+                .map_err(|e| QueryErrorResponse::execution_error(&e))?;
+            let mut wmap = self
+                .sota_frontier
+                .jcol_v3_stores
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            wmap.insert(h_name.to_string(), store);
+            encode_receipt = Some(rcpt);
+        }
+
+        if act == "encode" {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "action": "encode",
+                "handle": h_name,
+                "encode_receipt": encode_receipt,
+            }));
+        }
+
+        if act != "scan" && act != "encode_and_scan" {
+            return Err(QueryErrorResponse::execution_error(&format!(
+                "invalid JcolV3Cascade `action` '{act}': expected 'encode', 'scan', or 'encode_and_scan'"
+            )));
+        }
+
+        let scan_receipt = {
+            let rmap = self
+                .sota_frontier
+                .jcol_v3_stores
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(store) = rmap.get(h_name) else {
+                return Err(QueryErrorResponse::execution_error(&format!(
+                    "JcolV3CascadeStore '{h_name}' not found"
+                )));
+            };
+            store
+                .scan_between_out_of_core(lo, hi)
+                .map_err(|e| QueryErrorResponse::execution_error(&e))?
+        };
+        Ok(serde_json::json!({
+            "ok": true,
+            "action": act,
+            "handle": h_name,
+            "encode_receipt": encode_receipt,
+            "scan_receipt": scan_receipt,
+            "matched_sum_str": scan_receipt.matched_sum.to_string(),
+        }))
+    }
+
+    /// Execute `SIGMOD 2020 Flood` Learned Multi-Dimensional Grid + PLA 3D Box Query TVF:
+    /// `SELECT * FROM FLOOD_INDEX_QUERY('idx_name', x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)`
+    pub fn try_execute_flood_index_query_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "flood_index_query")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 7 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "FLOOD_INDEX_QUERY expects 7 arguments: FLOOD_INDEX_QUERY('index_name', x_lo, x_hi, y_lo, y_hi, z_lo, z_hi)".to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let name = raw_args[0].trim();
+        let mut parsed_coords = [0i64; 6];
+        for (idx_a, slot) in parsed_coords.iter_mut().enumerate() {
+            let Ok(v) = raw_args[idx_a + 1].trim().parse::<i64>() else {
+                return Some(Err(QueryErrorResponse::execution_error(
+                    "FLOOD_INDEX_QUERY coordinate bounds must be valid i64 integers",
+                )));
+            };
+            *slot = v;
+        }
+        let res = match self.query_flood_index_impl(
+            name,
+            (parsed_coords[0], parsed_coords[1]),
+            (parsed_coords[2], parsed_coords[3]),
+            (parsed_coords[4], parsed_coords[5]),
+        ) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "matched_rows".to_string(),
+                "sum_values".to_string(),
+                "cells_visited".to_string(),
+                "cells_full_covered".to_string(),
+                "cells_sort_sliced_o1".to_string(),
+                "cells_skipped".to_string(),
+                "pla_window_probes".to_string(),
+                "points_scanned".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(res.matched_rows as i64),
+                serde_json::json!(res.sum_values),
+                serde_json::json!(res.cells_visited as i64),
+                serde_json::json!(res.cells_full_covered as i64),
+                serde_json::json!(res.cells_sort_sliced_o1 as i64),
+                serde_json::json!(res.cells_skipped as i64),
+                serde_json::json!(res.pla_window_probes as i64),
+                serde_json::json!(res.points_scanned as i64),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("SIGMOD2020_Flood_QuantileGrid_PLA_Index".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
+    /// Execute Out-of-Core `.jcol` v3 `JFL3\x01` Multi-Segment Range Scan TVF:
+    /// `SELECT * FROM JCOL_V3_SCAN('handle', lo, hi)`
+    pub fn try_execute_jcol_v3_scan_sql(
+        &self,
+        sql: &str,
+        session_id: Option<&str>,
+        start: Instant,
+    ) -> Option<Result<QueryResponse, QueryErrorResponse>> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        if !trimmed
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("SELECT "))
+        {
+            return None;
+        }
+        let (raw_args, _) = match Self::parse_tvf_call_args(trimmed, "jcol_v3_scan")? {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        if raw_args.len() != 3 {
+            return Some(Err(QueryErrorResponse {
+                code: "42601".to_string(),
+                message: "JCOL_V3_SCAN expects 3 arguments: JCOL_V3_SCAN('handle', lo, hi)"
+                    .to_string(),
+                line: None,
+                column: None,
+            }));
+        }
+        let handle = raw_args[0].trim();
+        let Ok(lo) = raw_args[1].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "JCOL_V3_SCAN `lo` must be a valid i64 integer",
+            )));
+        };
+        let Ok(hi) = raw_args[2].trim().parse::<i64>() else {
+            return Some(Err(QueryErrorResponse::execution_error(
+                "JCOL_V3_SCAN `hi` must be a valid i64 integer",
+            )));
+        };
+        let rcpt = {
+            let rmap = self
+                .sota_frontier
+                .jcol_v3_stores
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(store) = rmap.get(handle) else {
+                return Some(Err(QueryErrorResponse::execution_error(&format!(
+                    "JcolV3CascadeStore '{handle}' not found"
+                ))));
+            };
+            match store.scan_between_out_of_core(lo, hi) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(QueryErrorResponse::execution_error(&e))),
+            }
+        };
+        let sum_json = i64::try_from(rcpt.matched_sum)
+            .map(|v| serde_json::json!(v))
+            .unwrap_or_else(|_| serde_json::json!(rcpt.matched_sum.to_string()));
+        Some(Ok(QueryResponse {
+            columns: vec![
+                "matched_rows".to_string(),
+                "sum_values".to_string(),
+                "total_segments".to_string(),
+                "segments_zone_skipped".to_string(),
+                "segments_full_covered".to_string(),
+                "segments_pread".to_string(),
+                "bytes_pread".to_string(),
+                "compression_ratio".to_string(),
+            ],
+            rows: vec![vec![
+                serde_json::json!(rcpt.matched_rows as i64),
+                sum_json,
+                serde_json::json!(rcpt.total_segments as i64),
+                serde_json::json!(rcpt.segments_zone_skipped as i64),
+                serde_json::json!(rcpt.segments_full_covered as i64),
+                serde_json::json!(rcpt.segments_pread as i64),
+                serde_json::json!(rcpt.bytes_pread as i64),
+                serde_json::json!(rcpt.disk_compression_ratio),
+            ]],
+            affected_rows: None,
+            execution_time_ms: start.elapsed().as_millis() as u64,
+            truncated: false,
+            warnings: Vec::new(),
+            energy_joules: None,
+            power_watts: None,
+            device_target: None,
+            algorithm_type: Some("JcolV3_OutOfCore_JFL3_Cascaded_Segments".to_string()),
+            session_id: session_id.map(String::from),
+            viz_hint: None,
+            energy_receipt: None,
+        }))
+    }
+
     /// Execute Zero-Scan CDC `DBSP` Z-Set Join IVM TVF:
     /// `SELECT * FROM DBSP_JOIN_SYNC('session', 'left_tbl', 'l_id', 'l_join', 'l_grp', 'l_val', 'right_tbl', 'r_id', 'r_join', 'r_grp', 'r_val', ['product|sum|left|right'], ['true|false'])`
     pub fn try_execute_dbsp_join_sync_sql(
@@ -5765,6 +6279,66 @@ impl QueryExecutor for SimpleQueryExecutor {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn build_flood_index(
+        &self,
+        name: &str,
+        grid_bins_0: usize,
+        grid_bins_1: usize,
+        sort_axis: Option<u8>,
+        epsilon: usize,
+        points: &[(i64, i64, i64, f64)],
+        table: Option<&str>,
+        x_column: Option<&str>,
+        y_column: Option<&str>,
+        z_column: Option<&str>,
+        value_column: Option<&str>,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.build_flood_index_impl(
+            name,
+            grid_bins_0,
+            grid_bins_1,
+            sort_axis,
+            epsilon,
+            points,
+            table,
+            x_column,
+            y_column,
+            z_column,
+            value_column,
+            session_id,
+        )
+    }
+
+    fn query_flood_index(
+        &self,
+        name: &str,
+        x_range: (i64, i64),
+        y_range: (i64, i64),
+        z_range: (i64, i64),
+    ) -> Result<joule_db_query::pgm_index::FloodQueryResult, QueryErrorResponse> {
+        self.query_flood_index_impl(name, x_range, y_range, z_range)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_jcol_v3_cascade(
+        &self,
+        handle: &str,
+        action: &str,
+        values: &[i64],
+        table: Option<&str>,
+        column: Option<&str>,
+        seg_rows: usize,
+        lo: i64,
+        hi: i64,
+        session_id: Option<&str>,
+    ) -> Result<serde_json::Value, QueryErrorResponse> {
+        self.scan_jcol_v3_cascade_impl(
+            handle, action, values, table, column, seg_rows, lo, hi, session_id,
+        )
+    }
+
     fn execute(&self, request: &QueryRequest) -> Result<QueryResponse, QueryErrorResponse> {
         let start = Instant::now();
 
@@ -5991,12 +6565,6 @@ impl QueryExecutor for SimpleQueryExecutor {
     ) -> Option<
         Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
     > {
-        if request
-            .query_timeout_ms
-            .is_some_and(|ms| ms > 0 && ms < 5_000)
-        {
-            return None;
-        }
         let trimmed = request.sql.trim().trim_end_matches(';').trim();
         let is_commit = trimmed.eq_ignore_ascii_case("COMMIT")
             || trimmed.eq_ignore_ascii_case("COMMIT TRANSACTION")
@@ -6007,6 +6575,19 @@ impl QueryExecutor for SimpleQueryExecutor {
             return None;
         }
         let sid = request.session_id.as_deref()?;
+        self.try_commit_session_deferred(sid, request.query_timeout_ms)
+    }
+
+    fn try_commit_session_deferred(
+        &self,
+        sid: &str,
+        query_timeout_ms: Option<u64>,
+    ) -> Option<
+        Result<(QueryResponse, crate::amorphic_adapter::DeferredBatchSync), QueryErrorResponse>,
+    > {
+        if query_timeout_ms.is_some_and(|ms| ms > 0 && ms < 5_000) {
+            return None;
+        }
         if self
             .branch_sandboxes
             .get_session_branch(sid)
@@ -7673,6 +8254,38 @@ impl SimpleQueryExecutor {
                     start,
                 ) {
                     return jfl3_res;
+                }
+            }
+
+            // Native SIGMOD 2020 `Flood` Learned Multi-Dimensional Grid + PLA 3D Box Query TVF
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"flood_index_query(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(fld_res) = self.try_execute_flood_index_query_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return fld_res;
+                }
+            }
+
+            // Native Out-of-Core `.jcol` v3 `JFL3\x01` Multi-Segment Range Scan TVF
+            if crate::pgwire::contains_ascii_ci(sql.as_bytes(), b"jcol_v3_scan(") {
+                let effective_sql: std::borrow::Cow<'_, str> = if request.args.is_empty() {
+                    std::borrow::Cow::Borrowed(sql)
+                } else {
+                    std::borrow::Cow::Owned(substitute_sql_args_fallback(sql, &request.args))
+                };
+                if let Some(v3_res) = self.try_execute_jcol_v3_scan_sql(
+                    &effective_sql,
+                    request.session_id.as_deref(),
+                    start,
+                ) {
+                    return v3_res;
                 }
             }
         }

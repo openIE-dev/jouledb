@@ -1553,8 +1553,23 @@ fn apply_raw_text_dict_filters(
     for (col, exprs) in grouped {
         let compiled: Vec<CompiledRawTextPred<'_>> =
             exprs.iter().map(|ex| CompiledRawTextPred::compile(ex)).collect();
+        let fsst_hint: Option<(&[u8], bool)> = if compiled.len() == 1 {
+            if let CompiledRawTextPred::PercentChain {
+                anchored_start: false,
+                negated,
+                ref tokens,
+                ..
+            } = compiled[0]
+            {
+                tokens.first().filter(|t| t.len() >= 2).map(|&t| (t, negated))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let eval_res = dt
-            .filter_raw_text_codes(seg_idx, &col, cur_sel.take(), |db| {
+            .filter_raw_text_codes_with_fsst_hint(seg_idx, &col, cur_sel.take(), fsst_hint, |db| {
                 compiled.iter().all(|cp| cp.eval(db))
             })
             .map_err(|_| ())?;
@@ -6297,7 +6312,7 @@ struct LeftOuterGroupedCountsRaw {
     min_k: i64,
     left_multiplicity: Vec<u16>,
     unique_keys: Vec<i64>,
-    atomic_counts: Vec<std::sync::atomic::AtomicU32>,
+    counts: Vec<u32>,
 }
 
 fn compute_left_outer_grouped_counts_raw(
@@ -6473,7 +6488,7 @@ fn compute_left_outer_grouped_counts_raw(
                     min_k: 0,
                     left_multiplicity: Vec::new(),
                     unique_keys: Vec::new(),
-                    atomic_counts: Vec::new(),
+                    counts: Vec::new(),
                 });
             }
 
@@ -6515,72 +6530,195 @@ fn compute_left_outer_grouped_counts_raw(
     let r_col_vec: Vec<String> = r_needed.into_iter().collect();
     let r_col_refs: Vec<&str> = r_col_vec.iter().map(String::as_str).collect();
 
-    let atomic_counts: Vec<std::sync::atomic::AtomicU32> = (0..span_len)
-        .into_par_iter()
-        .map(|_| std::sync::atomic::AtomicU32::new(0))
-        .collect();
-
     let n_rsegs = rels[1].rel.num_segments();
-    let ok_scan: Vec<bool> = (0..n_rsegs)
-        .into_par_iter()
-        .map(|si| {
-            let Some(opt_seg) = rels[1]
-                .rel
-                .load_filtered_segment(si, &r_col_refs, &right_filters)
-            else {
-                return false;
-            };
-            let Some((seg, sel)) = opt_seg else {
-                return true;
-            };
-            let tc = seg.tc();
-            let Some(rk_col) = tc.cols.get(&right_key) else {
-                return false;
-            };
-            if cnt_guaranteed_nonnull {
-                if let Col::Int(ints, nls) = rk_col
-                    && nls.is_empty()
-                {
+    let counts: Vec<u32> = if span_len <= 2_097_152 && n_rsegs >= 2 {
+        let fused_txt: Option<(&DiskColumnTable, String, Expression)> = match (
+            &rels[1].rel,
+            right_filters.as_slice(),
+        ) {
+            (ColRel::Disk(dt), [LocalFilter::Expr(ex)]) => {
+                extract_raw_text_filter_col(&rels[1].rel, dt, ex)
+                    .map(|tcol| (dt.as_ref(), tcol, ex.clone()))
+            }
+            _ => None,
+        };
+        let seg_indices: Vec<usize> = (0..n_rsegs).collect();
+        let n_workers = rayon::current_num_threads().clamp(1, 16).min(n_rsegs);
+        let chunk_sz = n_rsegs.div_ceil(n_workers).max(1);
+        let parts: Option<Vec<Vec<u32>>> = seg_indices
+            .par_chunks(chunk_sz)
+            .map(|chunk| {
+                let mut local_cnts = vec![0u32; span_len];
+                let compiled_opt = fused_txt
+                    .as_ref()
+                    .map(|(_, _, ex)| CompiledRawTextPred::compile(ex));
+                let fsst_hint_opt: Option<(&[u8], bool)> = compiled_opt.as_ref().and_then(|cp| {
+                    if let CompiledRawTextPred::PercentChain {
+                        anchored_start: false,
+                        negated,
+                        ref tokens,
+                        ..
+                    } = *cp
+                    {
+                        tokens.first().filter(|t| t.len() >= 2).map(|&t| (t, negated))
+                    } else {
+                        None
+                    }
+                });
+
+                for &si in chunk {
+                    if cnt_guaranteed_nonnull
+                        && let (Some((dt, tcol, _)), Some(cp)) = (&fused_txt, &compiled_opt)
+                    {
+                        match dt.accumulate_nonnull_int_counts_where_raw_text(
+                            si,
+                            &right_key,
+                            tcol,
+                            fsst_hint_opt,
+                            min_k,
+                            max_k,
+                            &mut local_cnts,
+                            |db| cp.eval(db),
+                        ) {
+                            Ok(true) => continue,
+                            Ok(false) => {}
+                            Err(_) => return None,
+                        }
+                    }
+
+                    let opt_seg =
+                        rels[1]
+                            .rel
+                            .load_filtered_segment(si, &r_col_refs, &right_filters)?;
+                    let Some((seg, sel)) = opt_seg else {
+                        continue;
+                    };
+                    let tc = seg.tc();
+                    let rk_col = tc.cols.get(&right_key)?;
+                    if cnt_guaranteed_nonnull {
+                        if let Col::Int(ints, nls) = rk_col
+                            && nls.is_empty()
+                        {
+                            for &row_u32 in &sel {
+                                let k = ints.at(row_u32 as usize);
+                                if k >= min_k && k <= max_k {
+                                    local_cnts[(k - min_k) as usize] += 1;
+                                }
+                            }
+                            continue;
+                        }
+                        for &row_u32 in &sel {
+                            if let BVal::Int(k) = read_col_bval(rk_col, row_u32 as usize)
+                                && k >= min_k
+                                && k <= max_k
+                            {
+                                local_cnts[(k - min_k) as usize] += 1;
+                            }
+                        }
+                        continue;
+                    }
+                    let rc_col = tc.cols.get(&cnt_col)?;
                     for &row_u32 in &sel {
-                        let k = ints.at(row_u32 as usize);
-                        if k >= min_k && k <= max_k {
+                        let row = row_u32 as usize;
+                        if let BVal::Int(k) = read_col_bval(rk_col, row)
+                            && k >= min_k
+                            && k <= max_k
+                            && !matches!(read_col_bval(rc_col, row), BVal::Null)
+                        {
+                            local_cnts[(k - min_k) as usize] += 1;
+                        }
+                    }
+                }
+                Some(local_cnts)
+            })
+            .collect();
+        let parts = parts?;
+        let mut merged = vec![0u32; span_len];
+        merged
+            .par_chunks_mut(65_536)
+            .enumerate()
+            .for_each(|(ci, dst)| {
+                let off = ci * 65_536;
+                let len = dst.len();
+                for p in &parts {
+                    let src = &p[off..off + len];
+                    for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                        *d += s;
+                    }
+                }
+            });
+        merged
+    } else {
+        let atomic_counts: Vec<std::sync::atomic::AtomicU32> = (0..span_len)
+            .into_par_iter()
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect();
+
+        let ok_scan: Vec<bool> = (0..n_rsegs)
+            .into_par_iter()
+            .map(|si| {
+                let Some(opt_seg) = rels[1]
+                    .rel
+                    .load_filtered_segment(si, &r_col_refs, &right_filters)
+                else {
+                    return false;
+                };
+                let Some((seg, sel)) = opt_seg else {
+                    return true;
+                };
+                let tc = seg.tc();
+                let Some(rk_col) = tc.cols.get(&right_key) else {
+                    return false;
+                };
+                if cnt_guaranteed_nonnull {
+                    if let Col::Int(ints, nls) = rk_col
+                        && nls.is_empty()
+                    {
+                        for &row_u32 in &sel {
+                            let k = ints.at(row_u32 as usize);
+                            if k >= min_k && k <= max_k {
+                                atomic_counts[(k - min_k) as usize]
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                        return true;
+                    }
+                    for &row_u32 in &sel {
+                        if let BVal::Int(k) = read_col_bval(rk_col, row_u32 as usize)
+                            && k >= min_k
+                            && k <= max_k
+                        {
                             atomic_counts[(k - min_k) as usize]
                                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                     }
                     return true;
                 }
+                let Some(rc_col) = tc.cols.get(&cnt_col) else {
+                    return false;
+                };
                 for &row_u32 in &sel {
-                    if let BVal::Int(k) = read_col_bval(rk_col, row_u32 as usize)
+                    let row = row_u32 as usize;
+                    if let BVal::Int(k) = read_col_bval(rk_col, row)
                         && k >= min_k
                         && k <= max_k
+                        && !matches!(read_col_bval(rc_col, row), BVal::Null)
                     {
                         atomic_counts[(k - min_k) as usize]
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                return true;
-            }
-            let Some(rc_col) = tc.cols.get(&cnt_col) else {
-                return false;
-            };
-            for &row_u32 in &sel {
-                let row = row_u32 as usize;
-                if let BVal::Int(k) = read_col_bval(rk_col, row)
-                    && k >= min_k
-                    && k <= max_k
-                    && !matches!(read_col_bval(rc_col, row), BVal::Null)
-                {
-                    atomic_counts[(k - min_k) as usize]
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                }
-            }
-            true
-        })
-        .collect();
-    if ok_scan.iter().any(|&ok| !ok) {
-        return None;
-    }
+                true
+            })
+            .collect();
+        if ok_scan.iter().any(|&ok| !ok) {
+            return None;
+        }
+        atomic_counts
+            .into_iter()
+            .map(std::sync::atomic::AtomicU32::into_inner)
+            .collect()
+    };
 
     Some(LeftOuterGroupedCountsRaw {
         out_col_names,
@@ -6588,7 +6726,7 @@ fn compute_left_outer_grouped_counts_raw(
         min_k,
         left_multiplicity,
         unique_keys,
-        atomic_counts,
+        counts,
     })
 }
 
@@ -6703,13 +6841,13 @@ fn try_exec_fused_left_outer_count_histogram(
 
     if raw.is_dense_contiguous {
         let partials: Vec<([u64; 128], rustc_hash::FxHashMap<i64, u64>)> = raw
-            .atomic_counts
+            .counts
             .par_chunks(65_536)
             .map(|chunk| {
                 let mut loc_small = [0u64; 128];
                 let mut loc_big: rustc_hash::FxHashMap<i64, u64> = rustc_hash::FxHashMap::default();
-                for a in chunk {
-                    let c = a.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                for &cv in chunk {
+                    let c = cv as usize;
                     if c < 128 {
                         loc_small[c] += 1;
                     } else {
@@ -6737,8 +6875,7 @@ fn try_exec_fused_left_outer_count_histogram(
                 for &k in chunk {
                     let idx = (k - raw.min_k) as usize;
                     let mult = raw.left_multiplicity[idx] as i64;
-                    let rc =
-                        raw.atomic_counts[idx].load(std::sync::atomic::Ordering::Relaxed) as i64;
+                    let rc = raw.counts[idx] as i64;
                     let c = mult * rc;
                     if (0..128).contains(&c) {
                         loc_small[c as usize] += 1;
@@ -6829,7 +6966,7 @@ fn exec_left_outer_grouped_to_tc(
     let raw = compute_left_outer_grouped_counts_raw(query, rename_cols, amorphic, cte_rels)?;
     let out_col_names = raw.out_col_names;
     if raw.is_dense_contiguous {
-        let n_groups = raw.atomic_counts.len();
+        let n_groups = raw.counts.len();
         let min_k = raw.min_k;
         let max_k = min_k + (n_groups as i64) - 1;
         let keys_col = if min_k >= i32::MIN as i64 && max_k <= i32::MAX as i64 {
@@ -6846,9 +6983,9 @@ fn exec_left_outer_grouped_to_tc(
             Col::Int(crate::columnar_exec::Ints::I64(kv), Vec::new())
         };
         let counts_i32: Vec<i32> = raw
-            .atomic_counts
+            .counts
             .into_par_iter()
-            .map(|a| a.into_inner() as i32)
+            .map(|c| c as i32)
             .collect();
         let mut tc = TableColumns::empty_with_len(n_groups, out_col_names.clone());
         tc.insert_decoded_columns(
@@ -6889,7 +7026,7 @@ fn exec_left_outer_grouped_to_tc(
         .map(|&k| {
             let idx = (k - raw.min_k) as usize;
             let mult = raw.left_multiplicity[idx] as i64;
-            let rc = raw.atomic_counts[idx].load(std::sync::atomic::Ordering::Relaxed) as i64;
+            let rc = raw.counts[idx] as i64;
             mult * rc
         })
         .collect();
@@ -11849,6 +11986,27 @@ fn build_snowflake_branch(
         if n_segs >= 1 && all_children_unique_1 {
             type SegMatEntry = (usize, Vec<Col>, Vec<Vec<u32>>);
             let build_one_seg = |si: usize| -> Option<Option<SegMatEntry>> {
+                if local_filters[node].is_empty() && built_children.is_empty() {
+                    let mut seg = rels[node].rel.load_segment(si, &keep_refs)?;
+                    let seg_len = seg.tc().len;
+                    if seg_len == 0 {
+                        return Some(None);
+                    }
+                    let mut out_c = Vec::with_capacity(keep_node_cols.len());
+                    match &mut seg {
+                        SegData::Owned(tc) => {
+                            for kc in &keep_node_cols {
+                                out_c.push(tc.cols.remove(kc)?);
+                            }
+                        }
+                        SegData::Borrowed(tc) => {
+                            for kc in &keep_node_cols {
+                                out_c.push(tc.cols.get(kc)?.clone());
+                            }
+                        }
+                    }
+                    return Some(Some((seg_len, out_c, Vec::new())));
+                }
                 let Some((seg, sel)) =
                     rels[node]
                         .rel
@@ -12011,10 +12169,15 @@ fn build_snowflake_branch(
                             let any_null = seg_entries.iter().any(|(_, cols, _)| {
                                 matches!(&cols[ci], Col::Int(_, nl) if !nl.is_empty())
                             });
-                            let atomic_vals: Vec<std::sync::atomic::AtomicI64> = (0..total_rows)
-                                .into_par_iter()
-                                .map(|_| std::sync::atomic::AtomicI64::new(0))
-                                .collect();
+                            let all_fit_i32 = seg_entries.iter().all(|(_, cols, _)| {
+                                matches!(
+                                    &cols[ci],
+                                    Col::Int(
+                                        Ints::I8(_) | Ints::I16(_) | Ints::I32(_),
+                                        _
+                                    )
+                                )
+                            });
                             let atomic_nulls: Vec<std::sync::atomic::AtomicBool> = if any_null {
                                 (0..total_rows)
                                     .into_par_iter()
@@ -12023,33 +12186,68 @@ fn build_snowflake_branch(
                             } else {
                                 Vec::new()
                             };
-                            seg_entries.par_iter().zip(offsets.par_iter()).for_each(
-                                |((slen, cols, _), &off)| {
-                                    if let Col::Int(ints, nls) = &cols[ci] {
-                                        for r in 0..*slen {
-                                            atomic_vals[off + r].store(
-                                                ints.at(r),
-                                                std::sync::atomic::Ordering::Relaxed,
-                                            );
-                                            if any_null && !nls.is_empty() && nls[r] {
-                                                atomic_nulls[off + r].store(
-                                                    true,
+                            let merged_ints = if all_fit_i32 {
+                                let atomic_vals: Vec<std::sync::atomic::AtomicI32> = (0..total_rows)
+                                    .into_par_iter()
+                                    .map(|_| std::sync::atomic::AtomicI32::new(0))
+                                    .collect();
+                                seg_entries.par_iter().zip(offsets.par_iter()).for_each(
+                                    |((slen, cols, _), &off)| {
+                                        if let Col::Int(ints, nls) = &cols[ci] {
+                                            for r in 0..*slen {
+                                                atomic_vals[off + r].store(
+                                                    ints.at(r) as i32,
                                                     std::sync::atomic::Ordering::Relaxed,
                                                 );
+                                                if any_null && !nls.is_empty() && nls[r] {
+                                                    atomic_nulls[off + r].store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
                                             }
                                         }
-                                    }
-                                },
-                            );
-                            let vals: Vec<i64> = atomic_vals
-                                .into_iter()
-                                .map(std::sync::atomic::AtomicI64::into_inner)
-                                .collect();
+                                    },
+                                );
+                                let vals: Vec<i32> = atomic_vals
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicI32::into_inner)
+                                    .collect();
+                                Ints::I32(vals)
+                            } else {
+                                let atomic_vals: Vec<std::sync::atomic::AtomicI64> = (0..total_rows)
+                                    .into_par_iter()
+                                    .map(|_| std::sync::atomic::AtomicI64::new(0))
+                                    .collect();
+                                seg_entries.par_iter().zip(offsets.par_iter()).for_each(
+                                    |((slen, cols, _), &off)| {
+                                        if let Col::Int(ints, nls) = &cols[ci] {
+                                            for r in 0..*slen {
+                                                atomic_vals[off + r].store(
+                                                    ints.at(r),
+                                                    std::sync::atomic::Ordering::Relaxed,
+                                                );
+                                                if any_null && !nls.is_empty() && nls[r] {
+                                                    atomic_nulls[off + r].store(
+                                                        true,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    },
+                                );
+                                let vals: Vec<i64> = atomic_vals
+                                    .into_iter()
+                                    .map(std::sync::atomic::AtomicI64::into_inner)
+                                    .collect();
+                                Ints::I64(vals)
+                            };
                             let nulls: Vec<bool> = atomic_nulls
                                 .into_iter()
                                 .map(std::sync::atomic::AtomicBool::into_inner)
                                 .collect();
-                            Col::Int(Ints::I64(vals), nulls)
+                            Col::Int(merged_ints, nulls)
                         }
                         Col::Float(..) => {
                             let any_null = seg_entries.iter().any(|(_, cols, _)| {
@@ -14398,6 +14596,15 @@ fn exec_bushy_plan(
                     let mut tuple = vec![BVal::Null; n_slots];
 
                     if ungrouped_all_unique {
+                        let fast_branch_res = if !compiled_residuals.is_empty() {
+                            try_compile_fast_branch_residuals(
+                                &compiled_residuals,
+                                &slot_srcs,
+                                &branches,
+                            )
+                        } else {
+                            Some(Vec::new())
+                        };
                         let flat_aggs =
                             try_compile_join_flat_aggs(&agg_specs, &slot_srcs, &pcols, &branches);
                         'uflat: for &r_u32 in &sel {
@@ -14412,13 +14619,19 @@ fn exec_bushy_plan(
                                 continue;
                             }
                             if !compiled_residuals.is_empty() {
-                                for &si_slot in &ungrouped_res_slots {
-                                    tuple[si_slot] = slot_srcs[si_slot]
-                                        .read_val(r_idx, &pcols, &branches, &chosen_b);
-                                }
-                                for res in &compiled_residuals {
-                                    if !matches!(res.eval(&tuple), BVal::Bool(true)) {
+                                if let Some(ref fbr) = fast_branch_res {
+                                    if !eval_fast_branch_residuals(fbr, &chosen_b) {
                                         continue 'uflat;
+                                    }
+                                } else {
+                                    for &si_slot in &ungrouped_res_slots {
+                                        tuple[si_slot] = slot_srcs[si_slot]
+                                            .read_val(r_idx, &pcols, &branches, &chosen_b);
+                                    }
+                                    for res in &compiled_residuals {
+                                        if !matches!(res.eval(&tuple), BVal::Bool(true)) {
+                                            continue 'uflat;
+                                        }
                                     }
                                 }
                             }

@@ -244,7 +244,7 @@ fn build_synthetic_midi() -> Vec<u8> {
 async fn test_v036_acorn_rabitq_inc_ppr_35_format_cas_sync_modes_and_tpch_e2e() {
     // 1. Verify `116` SOTA MCP tools & Responsive Studio UI (`v0.36.0 · 116 Tools`, `35 Formats`)
     let tools = all_sota_tool_definitions();
-    assert_eq!(tools.len(), 144);
+    assert_eq!(tools.len(), 148);
     for expected in [
         "vector.acorn_rabitq_upsert",
         "vector.acorn_rabitq_search",
@@ -257,10 +257,10 @@ async fn test_v036_acorn_rabitq_inc_ppr_35_format_cas_sync_modes_and_tpch_e2e() 
         );
     }
     let studio_html = joule_db_server::mcp_app_ui::studio_app_html();
-    assert!(studio_html.contains("v0.43.0"));
-    assert!(studio_html.contains("144 Tools"));
-    assert!(studio_html.contains("91 Formats"));
-    assert!(studio_html.contains("91 formats"));
+    assert!(studio_html.contains("v0.44.0"));
+    assert!(studio_html.contains("148 Tools"));
+    assert!(studio_html.contains("100 Formats"));
+    assert!(studio_html.contains("100 formats"));
     assert!(studio_html.contains("ACORN-RaBitQ"));
     assert!(studio_html.contains("GRAPH_PPR_DELTA"));
 
@@ -270,8 +270,8 @@ async fn test_v036_acorn_rabitq_inc_ppr_35_format_cas_sync_modes_and_tpch_e2e() 
 
     // 2. Verify Universal `43`-Format Zero-Tag Binary CAS (`8` `v0.36.0` executable, science, packet, VFX, & music formats)
     let catalog = joule_db_server::binary_media_cas::list_supported_binary_formats();
-    assert_eq!(catalog["format_count"].as_u64(), Some(91));
-    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 91);
+    assert_eq!(catalog["format_count"].as_u64(), Some(100));
+    assert_eq!(catalog["formats"].as_array().expect("formats").len(), 100);
 
     let (macho_bytes, macho_text_off, macho_text_code) = build_synthetic_macho64();
     let pe_bytes = build_synthetic_pe32_plus();

@@ -2035,7 +2035,7 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_lakehouse_firmware_bim_spans",
-        "Inspect zero-ETL binary headers, spatial BIM centroids, flash address maps, and seekable WebDAV HTTP 206 byte spans for Lance (.lance), DuckDB (.duckdb), Core ML (.mlmodel), Cinema DPX/Cineon (.dpx/.cin), 3MF & IFC BIM (.3mf/.ifc), Cap'n Proto & FlatBuffers (.capnp/.fb/.binfb), MCU Firmware (.uf2/.hex/.srec), and RRDtool/Whisper TSDB (.rrd/.wsp) across all 91 Binary CAS formats",
+        "Inspect zero-ETL binary headers, spatial BIM centroids, flash address maps, and seekable WebDAV HTTP 206 byte spans for Lance (.lance), DuckDB (.duckdb), Core ML (.mlmodel), Cinema DPX/Cineon (.dpx/.cin), 3MF & IFC BIM (.3mf/.ifc), Cap'n Proto & FlatBuffers (.capnp/.fb/.binfb), MCU Firmware (.uf2/.hex/.srec), and RRDtool/Whisper TSDB (.rrd/.wsp) across all 100 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],
@@ -2108,7 +2108,84 @@ pub fn all_sota_tool_definitions() -> Vec<McpToolDef> {
     ));
     tools.push(plain_tool(
         "world.inspect_protobuf_openvdb_ebpf_spans",
-        "Inspect zero-ETL binary headers, voxel tree topologies, raw EXIF sensor frames, and seekable WebDAV HTTP 206 byte spans for Protobuf (.pb/.desc/.fds), PyTorch/NPZ (.pt/.pth/.ckpt/.npz), OpenVDB & Blender BPHYS (.vdb/.bphys), Camera RAW (.dng/.cr3/.arw/.nef), PCB Gerber/DEF/LEF (.gbr/.gtl/.def/.lef), Linux eBPF/BTF (.btf/.bpf), Redis RDB/AOF (.rdb/.aof), and WMO GRIB2 (.grib2/.grb2) across all 91 Binary CAS formats",
+        "Inspect zero-ETL binary headers, voxel tree topologies, raw EXIF sensor frames, and seekable WebDAV HTTP 206 byte spans for Protobuf (.pb/.desc/.fds), PyTorch/NPZ (.pt/.pth/.ckpt/.npz), OpenVDB & Blender BPHYS (.vdb/.bphys), Camera RAW (.dng/.cr3/.arw/.nef), PCB Gerber/DEF/LEF (.gbr/.gtl/.def/.lef), Linux eBPF/BTF (.btf/.bpf), Redis RDB/AOF (.rdb/.aof), and WMO GRIB2 (.grib2/.grb2) across all 100 Binary CAS formats",
+        serde_json::json!({
+            "type": "object",
+            "required": ["path"],
+            "properties": {
+                "world": { "type": "string", "description": "World branch name (default 'main')" },
+                "path": { "type": "string", "description": "Virtual file path inside WorldCommit CAS" },
+                "max_spans": { "type": "integer", "description": "Maximum spans to extract (default 64)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.flood_build",
+        "Build a SIGMOD 2020 Flood 2D Quantile Grid + 1D Shrinking-Cone PLA Learned Multi-Dimensional Index (auto-selects sort axis, JFLD\\x01 + CRC-32 serialization)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name"],
+            "properties": {
+                "name": { "type": "string", "description": "FloodIndex handle name" },
+                "grid_bins_0": { "type": "integer", "description": "Grid bins along first partition axis (default 16, 1..=256)" },
+                "grid_bins_1": { "type": "integer", "description": "Grid bins along second partition axis (default 16, 1..=256)" },
+                "sort_axis": { "type": "integer", "description": "Optional explicit sort axis (0=X, 1=Y, 2=Z); omit for auto cardinality selection" },
+                "epsilon": { "type": "integer", "description": "Per-cell PLA rank prediction error bound epsilon >= 1 (default 32)" },
+                "points": {
+                    "type": "array",
+                    "description": "Array of [x_i64, y_i64, z_i64, value_f64] 3D points",
+                    "items": { "type": "array" }
+                },
+                "table": { "type": "string", "description": "Optional SQL table name to populate 3D points from" },
+                "x_column": { "type": "string", "description": "Optional SQL X integer column name" },
+                "y_column": { "type": "string", "description": "Optional SQL Y integer column name" },
+                "z_column": { "type": "string", "description": "Optional SQL Z integer column name" },
+                "value_column": { "type": "string", "description": "Optional SQL numeric measure column name (defaults to 1.0)" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.flood_query",
+        "Execute an exact 3D orthogonal box [x_lo..=x_hi] x [y_lo..=y_hi] x [z_lo..=z_hi] COUNT + SUM query on a SIGMOD 2020 FloodIndex with O(1) interior sort-slice prefix sums (0.0 drift vs SQL 3D BETWEEN)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["name", "x_lo", "x_hi", "y_lo", "y_hi", "z_lo", "z_hi"],
+            "properties": {
+                "name": { "type": "string", "description": "Registered FloodIndex handle name" },
+                "x_lo": { "type": "integer", "description": "Inclusive lower X bound" },
+                "x_hi": { "type": "integer", "description": "Inclusive upper X bound" },
+                "y_lo": { "type": "integer", "description": "Inclusive lower Y bound" },
+                "y_hi": { "type": "integer", "description": "Inclusive upper Y bound" },
+                "z_lo": { "type": "integer", "description": "Inclusive lower Z bound" },
+                "z_hi": { "type": "integer", "description": "Inclusive upper Z bound" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "index.jcol_v3_scan",
+        "Persist into or out-of-core range-scan a .jcol v3 Multi-Segment JFL3\\x01 Cascaded Store (ZoneMap segment skip, O(1) full-cover zero-pread short-circuit, & boundary-only JFL3\\x01 pread + CRC-32 verification)",
+        serde_json::json!({
+            "type": "object",
+            "required": ["handle"],
+            "properties": {
+                "handle": { "type": "string", "description": "JcolV3CascadeStore handle name" },
+                "action": { "type": "string", "description": "encode | scan | encode_and_scan (default 'encode_and_scan')" },
+                "values": {
+                    "type": "array",
+                    "description": "Optional array of i64 values to persist into .jcol v3 JFL3\\x01 segments",
+                    "items": { "type": "integer" }
+                },
+                "table": { "type": "string", "description": "Optional SQL table name to read column values from" },
+                "column": { "type": "string", "description": "Optional SQL integer column name" },
+                "seg_rows": { "type": "integer", "description": "Rows per immutable .jfl3 disk segment (default 16384)" },
+                "lo": { "type": "integer", "description": "Inclusive lower i64 bound for out-of-core scan" },
+                "hi": { "type": "integer", "description": "Inclusive upper i64 bound for out-of-core scan" }
+            }
+        }),
+    ));
+    tools.push(plain_tool(
+        "world.inspect_quantum_cad_proteomics_spans",
+        "Inspect zero-ETL binary headers, 3D molecular centroids, QPY circuits, and seekable WebDAV HTTP 206 byte spans for Quantum QPY/Stim (.qpy/.stim), Tandem MS mzML/MGF (.mzml/.imzml/.mgf), Molecular SDF/PDB/mmCIF (.sdf/.mol/.pdb/.mmcif), RF Touchstone/SPICE (.s2p/.s4p/.rawspice), Parasolid/IGES CAD (.x_b/.x_t/.igs/.iges), CAN BLF/MDF4 (.blf/.mf4), Seismic SEG-Y/miniSEED (.sgy/.segy/.mseed), Continuous Profiling JFR/pprof (.jfr/.pprof), and Forensic EVTX/systemd journal (.evtx/.journal) across all 100 Binary CAS formats",
         serde_json::json!({
             "type": "object",
             "required": ["path"],

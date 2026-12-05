@@ -26,7 +26,7 @@ from ._native import __version__ as _native_version
 from ._native import decode as _decode
 
 __all__ = ["connect", "Connection", "Result", "JouleDBError", "__version__"]
-__version__ = "0.43.0"
+__version__ = "0.44.0"
 
 
 class JouleDBError(RuntimeError):
@@ -1930,10 +1930,118 @@ class Connection:
         world: str = "main",
         max_spans: int = 64,
     ) -> Dict[str, Any]:
-        """Inspect zero-ETL binary headers and HTTP 206 byte spans across the 91-format Binary CAS."""
+        """Inspect zero-ETL binary headers and HTTP 206 byte spans across the 100-format Binary CAS."""
         return self._json_request(
             "POST",
             "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf",
+            {"world": world, "path": path, "max_spans": int(max_spans)},
+        )
+
+    # ── v0.44.0: SIGMOD 2020 FloodIndex, Out-of-Core .jcol v3 (JFL3\\x01), & 100-Format Binary CAS ──
+
+    def flood_build(
+        self,
+        name: str,
+        grid_bins_0: int = 16,
+        grid_bins_1: int = 16,
+        sort_axis: Optional[int] = None,
+        epsilon: int = 32,
+        points: Optional[List[List[float]]] = None,
+        table: Optional[str] = None,
+        x_column: Optional[str] = None,
+        y_column: Optional[str] = None,
+        z_column: Optional[str] = None,
+        value_column: Optional[str] = None,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Build a SIGMOD 2020 Flood multi-dimensional learned grid + PLA spatial index."""
+        pts = [
+            [int(p[0]), int(p[1]), int(p[2]), float(p[3]) if len(p) > 3 else 1.0]
+            for p in (points or [])
+        ]
+        return self._json_request(
+            "POST",
+            "/api/v1/index/flood/build",
+            {
+                "name": name,
+                "grid_bins_0": int(grid_bins_0),
+                "grid_bins_1": int(grid_bins_1),
+                "sort_axis": sort_axis,
+                "epsilon": int(epsilon),
+                "points": pts,
+                "table": table,
+                "x_column": x_column,
+                "y_column": y_column,
+                "z_column": z_column,
+                "value_column": value_column,
+                "session_id": session_id,
+            },
+        )
+
+    def flood_query(
+        self,
+        name: str,
+        x_lo: int,
+        x_hi: int,
+        y_lo: int,
+        y_hi: int,
+        z_lo: int,
+        z_hi: int,
+    ) -> Dict[str, Any]:
+        """Execute an exact 3D orthogonal box COUNT + SUM query on a FloodIndex."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/flood/query",
+            {
+                "name": name,
+                "x_lo": int(x_lo),
+                "x_hi": int(x_hi),
+                "y_lo": int(y_lo),
+                "y_hi": int(y_hi),
+                "z_lo": int(z_lo),
+                "z_hi": int(z_hi),
+            },
+        )
+
+    def jcol_v3_scan(
+        self,
+        handle: str,
+        action: str = "encode_and_scan",
+        values: Optional[List[int]] = None,
+        table: Optional[str] = None,
+        column: Optional[str] = None,
+        seg_rows: int = 16384,
+        lo: int = 0,
+        hi: int = 0,
+        session_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Encode into or out-of-core range-scan a .jcol v3 (JCL3\\x01 + JFL3\\x01) cascade column."""
+        return self._json_request(
+            "POST",
+            "/api/v1/index/jcol-v3/scan",
+            {
+                "handle": handle,
+                "action": action,
+                "values": [int(v) for v in (values or [])],
+                "table": table,
+                "column": column,
+                "seg_rows": int(seg_rows),
+                "lo": int(lo),
+                "hi": int(hi),
+                "session_id": session_id,
+            },
+        )
+
+    def inspect_quantum_cad_proteomics_spans(
+        self,
+        path: str,
+        world: str = "main",
+        max_spans: int = 64,
+    ) -> Dict[str, Any]:
+        """Inspect zero-ETL binary headers and HTTP 206 spans across the 100-format Binary CAS."""
+        return self._json_request(
+            "POST",
+            "/api/v1/worlds/media/inspect-quantum-cad-proteomics",
             {"world": world, "path": path, "max_spans": int(max_spans)},
         )
 

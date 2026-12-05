@@ -1,9 +1,9 @@
 [package]
 name = "jouledb"
-version = "0.43.0"
+version = "0.44.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Energy-metered multi-model Rust database (0.43.0 pre-1.0 preview) — 91-Format Universal Binary CAS (.pb, .pt/.ckpt, .vdb, .dng/.cr3, .gbr/.def/.lef, .btf/.bpf, .rdb/.aof, .grib2, .lance, .duckdb, .mlmodel, .dpx, .3mf/.ifc, .capnp/.fb, .uf2/.hex, .rrd, .vortex, .shp/.fgb, .tflite, .mdb/.bolt, .abc/.drc, .jxl, .mkv/.webm, .avif/.heic, .vmdk/.qcow2, .sqfs, .sst, .blosc, .cbor/.msgpack, .psd, .woff2, .dwg, .onnx/.safetensors/.gguf, .fbx/.blend/.usdc/GLB, .mcap/.las/.ply, .bam/.bcf, .h5/.nc/.fits/.dcm, .parquet/.orc/.arrow/.avro, .wasm/.elf/.macho/.exe, .mp4/.flac, .pdf, .sqlite), MultiDimPGM + DynamicPGM + PGM-Index, JFL3 Cascaded FastLanes-1024, JMDL + JMJD DBSP, ACORN-RaBitQ, 144-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, & 5-Sort WorldCommit. `cargo binstall jouledb` fetches the binary."
+description = "Energy-metered multi-model Rust database (0.44.0 pre-1.0 preview) — 100-Format Universal Binary CAS (.qpy/.stim, .mzml/.mgf, .pdb/.mmcif/.sdf, .s2p, .x_b/.igs, .blf/.mf4, .sgy/.mseed, .pprof/.jfr, .evtx, .pb, .pt, .vdb, .dng, .gbr, .btf, .rdb, .grib2, .lance, .duckdb, .mlmodel, .3mf/.ifc, .capnp/.fb, .vortex, .shp, .tflite, .abc, .mkv, .vmdk/.qcow2, .sst, .blosc, .psd, .dwg, .onnx/.gguf, .fbx/.blend/.usdc, .mcap/.las/.ply, .bam, .h5/.nc/.fits/.dcm, .parquet/.orc/.arrow, .wasm/.elf/.macho, .mp4/.flac, .pdf, .sqlite), FloodIndex + MultiDimPGM + DynamicPGM, .jcol v3 JFL3 Cascaded FastLanes-1024, JMDL + JMJD DBSP, ACORN-RaBitQ, 148-Tool MCP Studio, Scholar JMS1 + COSE_Sign1 Receipts, & 5-Sort WorldCommit. `cargo binstall jouledb` fetches the binary."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/openIE-dev/jouledb"
 homepage = "https://jouledb.org"

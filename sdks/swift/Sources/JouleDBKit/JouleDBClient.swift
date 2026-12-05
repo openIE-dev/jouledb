@@ -3,9 +3,9 @@ import Foundation
 import FoundationNetworking
 #endif
 
-/// Official Swift async/await client for JouleDB v0.43.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
+/// Official Swift async/await client for JouleDB v0.44.0 (macOS, iOS, iPadOS, tvOS, visionOS, Linux).
 public actor JouleDBClient {
-    public static let version = "0.43.0"
+    public static let version = "0.44.0"
     private let baseURL: URL
     private let token: String?
 
@@ -433,6 +433,52 @@ public actor JouleDBClient {
 
     public func inspectProtobufOpenvdbEbpfSpans(path: String, world: String = "main", maxSpans: Int = 64) async throws -> [String: Any] {
         try await postJSON(path: "/api/v1/worlds/media/inspect-protobuf-openvdb-ebpf", body: [
+            "world": world,
+            "path": path,
+            "max_spans": maxSpans,
+        ])
+    }
+
+    public func floodBuild(name: String, gridBins0: Int = 16, gridBins1: Int = 16, epsilon: Int = 32, points: [[Double]] = []) async throws -> [String: Any] {
+        let formattedPoints: [[Any]] = points.compactMap { pt in
+            guard pt.count >= 3 else { return nil }
+            let val = pt.count >= 4 ? pt[3] : 1.0
+            return [Int64(pt[0]), Int64(pt[1]), Int64(pt[2]), val]
+        }
+        return try await postJSON(path: "/api/v1/index/flood/build", body: [
+            "name": name,
+            "grid_bins_0": gridBins0,
+            "grid_bins_1": gridBins1,
+            "epsilon": epsilon,
+            "points": formattedPoints,
+        ])
+    }
+
+    public func floodQuery(name: String, xLo: Int64, xHi: Int64, yLo: Int64, yHi: Int64, zLo: Int64, zHi: Int64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/flood/query", body: [
+            "name": name,
+            "x_lo": xLo,
+            "x_hi": xHi,
+            "y_lo": yLo,
+            "y_hi": yHi,
+            "z_lo": zLo,
+            "z_hi": zHi,
+        ])
+    }
+
+    public func jcolV3Scan(handle: String, action: String = "encode_and_scan", values: [Int64] = [], segRows: Int = 16384, lo: Int64 = 0, hi: Int64 = 0) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/index/jcol-v3/scan", body: [
+            "handle": handle,
+            "action": action,
+            "values": values,
+            "seg_rows": segRows,
+            "lo": lo,
+            "hi": hi,
+        ])
+    }
+
+    public func inspectQuantumCadProteomicsSpans(path: String, world: String = "main", maxSpans: Int = 64) async throws -> [String: Any] {
+        try await postJSON(path: "/api/v1/worlds/media/inspect-quantum-cad-proteomics", body: [
             "world": world,
             "path": path,
             "max_spans": maxSpans,

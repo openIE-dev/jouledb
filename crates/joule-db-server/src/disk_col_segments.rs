@@ -849,7 +849,55 @@ fn encode_int_values(vals: &[i64], nulls: &[bool]) -> EncodedCol {
         None
     };
 
-    let payload = if let Some(p) = jfl_payload {
+    // Out-of-core `.jcol` v3 `JFL3\x01` cascaded blocks for `I64` columns when >= 2.0x smaller
+    let jfl3_payload = if jfl_payload.is_none() && kind == DiskColKind::I64 && len >= 1024 {
+        let pn = len.min(1024);
+        let pilot = &vals[..pn];
+        let mut p_min = pilot[0];
+        let mut p_max = pilot[0];
+        let mut runs = 1usize;
+        let mut max_adj_delta = 0u64;
+        for w in pilot.windows(2) {
+            p_min = p_min.min(w[1]);
+            p_max = p_max.max(w[1]);
+            if w[1] != w[0] {
+                runs += 1;
+            }
+            max_adj_delta = max_adj_delta.max(w[1].abs_diff(w[0]));
+        }
+        let mut p_uniq: [i64; 65] = [0; 65];
+        let mut p_uniq_len = 0usize;
+        for &pv in pilot {
+            if !p_uniq[..p_uniq_len].contains(&pv) {
+                p_uniq[p_uniq_len] = pv;
+                p_uniq_len += 1;
+                if p_uniq_len > 64 {
+                    break;
+                }
+            }
+        }
+        let likely_compressible =
+            p_min == p_max || runs <= 128 || p_uniq_len <= 64 || max_adj_delta <= (1u64 << 20);
+        if likely_compressible {
+            let wire =
+                joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn::encode_fast("jcol", vals)
+                    .to_jfl3_bytes();
+            if null_bytes.len().saturating_add(wire.len()).saturating_mul(2) <= raw_int_bytes {
+                let mut p = Vec::with_capacity(null_bytes.len() + wire.len());
+                p.extend_from_slice(&null_bytes);
+                p.extend_from_slice(&wire);
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let payload = if let Some(p) = jfl_payload.or(jfl3_payload) {
         p
     } else {
         let mut payload = Vec::with_capacity(null_bytes.len() + raw_int_bytes);
@@ -1302,7 +1350,23 @@ fn decode_col_payload(
                 DiskColKind::I32 => 4usize,
                 _ => 8usize,
             };
-            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL3\x01") {
+                let col = joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn::from_jfl3_bytes(body)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if col.total_rows != seg_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "JFL3 segment row count mismatch",
+                    ));
+                }
+                let decoded = col.decode_all();
+                match meta.kind {
+                    DiskColKind::I8 => Ints::I8(decoded.into_iter().map(|x| x as i8).collect()),
+                    DiskColKind::I16 => Ints::I16(decoded.into_iter().map(|x| x as i16).collect()),
+                    DiskColKind::I32 => Ints::I32(decoded.into_iter().map(|x| x as i32).collect()),
+                    _ => Ints::I64(decoded),
+                }
+            } else if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
                 if body.len() < 13 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1912,7 +1976,23 @@ fn decode_col_payload_selected(
             } else {
                 Vec::new()
             };
-            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
+            let ints = if body.len() < seg_len * fixed_w && body.starts_with(b"JFL3\x01") {
+                let col = joule_db_query::fastlanes_bitpack::FastLanesCascadeColumn::from_jfl3_bytes(body)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if col.total_rows != seg_len {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "JFL3 segment row count mismatch",
+                    ));
+                }
+                let decoded = col.decode_selected(rows);
+                match meta.kind {
+                    DiskColKind::I8 => Ints::I8(decoded.into_iter().map(|x| x as i8).collect()),
+                    DiskColKind::I16 => Ints::I16(decoded.into_iter().map(|x| x as i16).collect()),
+                    DiskColKind::I32 => Ints::I32(decoded.into_iter().map(|x| x as i32).collect()),
+                    _ => Ints::I64(decoded),
+                }
+            } else if body.len() < seg_len * fixed_w && body.starts_with(b"JFL2") {
                 // O(|rows|) direct 8-lane FOR random-access decode for `JFL2` (`<= 25%` selectivity)!
                 if body.len() < 13 {
                     return Err(io::Error::new(
@@ -2911,31 +2991,18 @@ impl DiskColumnTable {
     where
         F: Fn(&[u8]) -> bool,
     {
-        let seg = self
-            .segments
-            .get(seg_idx)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment index OOB"))?;
-        let seg_len = seg.len as usize;
-        if seg_len == 0 {
-            return Ok(Some(None));
-        }
-        let Some(&ci) = self.col_index.get(col_name) else {
-            return Ok(None);
-        };
-        let meta = &seg.cols[ci];
-        match meta.kind {
-            DiskColKind::AllNull => return Ok(Some(None)),
-            DiskColKind::Text => {}
-            _ => return Ok(None),
-        }
-        let file = open_jcol_cached(&seg.path)?;
-        let raw = read_slice_at(&file, meta.offset, meta.byte_len as usize)?;
-        if crc32_bytes(&raw) != meta.crc32 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "corrupt .jcol text slice (CRC32 mismatch)",
-            ));
-        }
+        self.filter_raw_text_codes_with_fsst_hint(seg_idx, col_name, prev_sel, None, pred)
+    }
+
+    fn eval_raw_text_dict_bitmap<F>(
+        raw: &[u8],
+        seg_len: usize,
+        fsst_hint: Option<(&[u8], bool)>,
+        pred: &F,
+    ) -> io::Result<(usize, u8, Vec<u64>, bool, bool, usize, usize)>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
         if raw.len() < 9 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -2943,13 +3010,13 @@ impl DiskColumnTable {
             ));
         }
         let dict_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-        if dict_len == 0 {
-            return Ok(Some(None));
-        }
         let raw_cw = raw[4];
         let is_fsst = (raw_cw & TEXT_FLAG_FSST) != 0;
         let code_width = raw_cw & 0x7F;
         let need_codes = seg_len * (code_width as usize);
+        if dict_len == 0 {
+            return Ok((0, code_width, Vec::new(), false, false, raw.len(), 0));
+        }
 
         let mut ok_bits = vec![0u64; dict_len.div_ceil(64)];
         let mut any_match = false;
@@ -2998,7 +3065,7 @@ impl DiskColumnTable {
             }
             arena_end
         } else {
-            let (ft, offs_start) = FsstTable::from_slice(&raw, 5)?;
+            let (ft, offs_start) = FsstTable::from_slice(raw, 5)?;
             let offs_end = offs_start + (dict_len + 1) * 4;
             if raw.len() < offs_end {
                 return Err(io::Error::new(
@@ -3017,6 +3084,35 @@ impl DiskColumnTable {
                     "short FSST text arena or codes",
                 ));
             }
+            // Precompute exact 2-bit FSST symbol trigger mask (`bit 0 = can_start`, `bit 1 = can_end`)
+            // so negative dictionary entries lacking any start/end symbol of `needle` skip decoding!
+            let hint_flags: Option<([u8; 256], bool)> =
+                fsst_hint.filter(|(ndl, _)| ndl.len() >= 2).map(|(needle, when_absent)| {
+                    let mut flags = [0u8; 256];
+                    flags[FSST_ESCAPE as usize] = 0b11;
+                    let nlen = needle.len();
+                    for si in 0..ft.count {
+                        let slen = ft.lens[si] as usize;
+                        let sb = &ft.syms[si][..slen];
+                        if slen >= nlen && sb.windows(nlen).any(|w| w == needle) {
+                            flags[si] = 0b11;
+                            continue;
+                        }
+                        let mut f = 0u8;
+                        let max_r = slen.min(nlen - 1);
+                        for r in 1..=max_r {
+                            if &sb[slen - r..] == &needle[..r] {
+                                f |= 0b01;
+                            }
+                            if &sb[..r] == &needle[nlen - r..] {
+                                f |= 0b10;
+                            }
+                        }
+                        flags[si] = f;
+                    }
+                    (flags, when_absent)
+                });
+
             let comp_arena = &raw[offs_end..comp_arena_end];
             let mut scratch = vec![0u8; 1024];
             let mut a =
@@ -3031,8 +3127,22 @@ impl DiskColumnTable {
                         "invalid FSST dictionary offset",
                     ));
                 }
-                let decoded = ft.decode_to_slice(&comp_arena[a..b], &mut scratch)?;
-                let m = pred(decoded);
+                let comp = &comp_arena[a..b];
+                let m = if let Some((ref sym_flags, when_absent)) = hint_flags {
+                    let mut seen = 0u8;
+                    for &c in comp {
+                        seen |= sym_flags[c as usize];
+                    }
+                    if seen != 0b11 {
+                        when_absent
+                    } else {
+                        let decoded = ft.decode_to_slice(comp, &mut scratch)?;
+                        pred(decoded)
+                    }
+                } else {
+                    let decoded = ft.decode_to_slice(comp, &mut scratch)?;
+                    pred(decoded)
+                };
                 if m {
                     ok_bits[i >> 6] |= 1u64 << (i & 63);
                     any_match = true;
@@ -3043,8 +3153,49 @@ impl DiskColumnTable {
             }
             comp_arena_end
         };
+        Ok((dict_len, code_width, ok_bits, any_match, all_match, codes_off, need_codes))
+    }
 
-        if !any_match {
+    /// FSST symbol-trigger accelerated variant of [`Self::filter_raw_text_codes`].
+    pub fn filter_raw_text_codes_with_fsst_hint<F>(
+        &self,
+        seg_idx: usize,
+        col_name: &str,
+        prev_sel: Option<Vec<u32>>,
+        fsst_hint: Option<(&[u8], bool)>,
+        pred: F,
+    ) -> io::Result<Option<Option<Vec<u32>>>>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        let seg = self
+            .segments
+            .get(seg_idx)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "segment index OOB"))?;
+        let seg_len = seg.len as usize;
+        if seg_len == 0 {
+            return Ok(Some(None));
+        }
+        let Some(&ci) = self.col_index.get(col_name) else {
+            return Ok(None);
+        };
+        let meta = &seg.cols[ci];
+        match meta.kind {
+            DiskColKind::AllNull => return Ok(Some(None)),
+            DiskColKind::Text => {}
+            _ => return Ok(None),
+        }
+        let file = open_jcol_cached(&seg.path)?;
+        let raw = read_slice_at(&file, meta.offset, meta.byte_len as usize)?;
+        if crc32_bytes(&raw) != meta.crc32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt .jcol text slice (CRC32 mismatch)",
+            ));
+        }
+        let (dict_len, code_width, ok_bits, any_match, all_match, codes_off, need_codes) =
+            Self::eval_raw_text_dict_bitmap(&raw, seg_len, fsst_hint, &pred)?;
+        if dict_len == 0 || !any_match {
             return Ok(Some(None));
         }
         if all_match && meta.null_count == 0 {
@@ -3146,6 +3297,221 @@ impl DiskColumnTable {
         } else {
             Ok(Some(Some(next)))
         }
+    }
+
+    /// Fused zero-allocation key-histogram accumulator (`TPC-H Q13` `orders.o_custkey` + `o_comment`):
+    /// evaluates `ok_bits` over `text_col` and directly increments worker-local `counts[k - min_k]`
+    /// without allocating `Vec<u32>` selection vectors, `TableColumns`, or atomic contention!
+    #[allow(clippy::too_many_arguments)]
+    pub fn accumulate_nonnull_int_counts_where_raw_text<F>(
+        &self,
+        seg_idx: usize,
+        int_col: &str,
+        text_col: &str,
+        fsst_hint: Option<(&[u8], bool)>,
+        min_k: i64,
+        max_k: i64,
+        counts: &mut [u32],
+        pred: F,
+    ) -> io::Result<bool>
+    where
+        F: Fn(&[u8]) -> bool,
+    {
+        let Some(seg) = self.segments.get(seg_idx) else {
+            return Ok(false);
+        };
+        let seg_len = seg.len as usize;
+        if seg_len == 0 {
+            return Ok(true);
+        }
+        let Some(&tci) = self.col_index.get(text_col) else {
+            return Ok(false);
+        };
+        let Some(&ici) = self.col_index.get(int_col) else {
+            return Ok(false);
+        };
+        let tmeta = &seg.cols[tci];
+        let imeta = &seg.cols[ici];
+        if tmeta.kind == DiskColKind::AllNull {
+            return Ok(true);
+        }
+        if tmeta.kind != DiskColKind::Text
+            || imeta.has_nulls
+            || !matches!(imeta.kind, DiskColKind::I32 | DiskColKind::I64)
+        {
+            return Ok(false);
+        }
+        let fixed_w = if imeta.kind == DiskColKind::I32 { 4usize } else { 8usize };
+        if (imeta.byte_len as usize) < seg_len * fixed_w {
+            return Ok(false);
+        }
+
+        let file = open_jcol_cached(&seg.path)?;
+        let raw_t = read_slice_at(&file, tmeta.offset, tmeta.byte_len as usize)?;
+        if crc32_bytes(&raw_t) != tmeta.crc32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt .jcol text slice (CRC32 mismatch)",
+            ));
+        }
+        let (dict_len, code_width, ok_bits, any_match, all_match, codes_off, need_codes) =
+            Self::eval_raw_text_dict_bitmap(&raw_t, seg_len, fsst_hint, &pred)?;
+        if dict_len == 0 || !any_match {
+            return Ok(true);
+        }
+
+        let raw_i = read_slice_at(&file, imeta.offset, imeta.byte_len as usize)?;
+        if crc32_bytes(&raw_i) != imeta.crc32 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt .jcol int slice (CRC32 mismatch)",
+            ));
+        }
+        if raw_i.len() < seg_len * fixed_w {
+            return Ok(false);
+        }
+
+        let inc_k = |k: i64, cnts: &mut [u32]| {
+            if k >= min_k && k <= max_k {
+                let idx = (k - min_k) as usize;
+                if let Some(slot) = cnts.get_mut(idx) {
+                    *slot += 1;
+                }
+            }
+        };
+
+        if all_match && tmeta.null_count == 0 {
+            if imeta.kind == DiskColKind::I32 {
+                for ch in raw_i[..seg_len * 4].chunks_exact(4) {
+                    let k = i32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]) as i64;
+                    inc_k(k, counts);
+                }
+            } else {
+                for ch in raw_i[..seg_len * 8].chunks_exact(8) {
+                    let k = i64::from_le_bytes([
+                        ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
+                    ]);
+                    inc_k(k, counts);
+                }
+            }
+            return Ok(true);
+        }
+
+        let codes_raw = &raw_t[codes_off..codes_off + need_codes];
+        match (code_width, imeta.kind) {
+            (1, DiskColKind::I32) => {
+                for (ri, &b) in codes_raw[..seg_len].iter().enumerate() {
+                    let c = b as usize;
+                    if c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                        let o = ri * 4;
+                        let k = i32::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                        ]) as i64;
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            (2, DiskColKind::I32) => {
+                for (ri, ch) in codes_raw[..seg_len * 2].chunks_exact(2).enumerate() {
+                    let c = u16::from_le_bytes([ch[0], ch[1]]) as usize;
+                    if c != 0xFFFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                        let o = ri * 4;
+                        let k = i32::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                        ]) as i64;
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            (4, DiskColKind::I32) => {
+                for (ri, ch) in codes_raw[..seg_len * 4].chunks_exact(4).enumerate() {
+                    let u = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let c = u as usize;
+                    if u != NULL_CODE_U32
+                        && c < dict_len
+                        && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                    {
+                        let o = ri * 4;
+                        let k = i32::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                        ]) as i64;
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            (1, DiskColKind::I64) => {
+                for (ri, &b) in codes_raw[..seg_len].iter().enumerate() {
+                    let c = b as usize;
+                    if c != 0xFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                        let o = ri * 8;
+                        let k = i64::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                            raw_i[o + 4],
+                            raw_i[o + 5],
+                            raw_i[o + 6],
+                            raw_i[o + 7],
+                        ]);
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            (2, DiskColKind::I64) => {
+                for (ri, ch) in codes_raw[..seg_len * 2].chunks_exact(2).enumerate() {
+                    let c = u16::from_le_bytes([ch[0], ch[1]]) as usize;
+                    if c != 0xFFFF && c < dict_len && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0 {
+                        let o = ri * 8;
+                        let k = i64::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                            raw_i[o + 4],
+                            raw_i[o + 5],
+                            raw_i[o + 6],
+                            raw_i[o + 7],
+                        ]);
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            (4, DiskColKind::I64) => {
+                for (ri, ch) in codes_raw[..seg_len * 4].chunks_exact(4).enumerate() {
+                    let u = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                    let c = u as usize;
+                    if u != NULL_CODE_U32
+                        && c < dict_len
+                        && ((ok_bits[c >> 6] >> (c & 63)) & 1) != 0
+                    {
+                        let o = ri * 8;
+                        let k = i64::from_le_bytes([
+                            raw_i[o],
+                            raw_i[o + 1],
+                            raw_i[o + 2],
+                            raw_i[o + 3],
+                            raw_i[o + 4],
+                            raw_i[o + 5],
+                            raw_i[o + 6],
+                            raw_i[o + 7],
+                        ]);
+                        inc_k(k, counts);
+                    }
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
     }
 
     /// Read a `.jcol` `Text` column slice in zero-`Arc<str>` raw byte-arena form
